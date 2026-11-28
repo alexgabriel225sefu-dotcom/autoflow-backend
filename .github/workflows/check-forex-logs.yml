@@ -8,26 +8,49 @@ on:
         required: true
         type: string
 
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      # The dispatch input reaches the shell as an environment variable, never
+      # pasted into the script text, so it cannot add commands.
+      VM_IP: ${{ github.event.inputs.vm_ip }}
 
     steps:
-      - name: Setup SSH key
+      - name: Validate the VM address
         run: |
+          if ! [[ "$VM_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+            echo "vm_ip must be an IPv4 address" >&2
+            exit 1
+          fi
+
+      - name: Setup SSH key and pinned host key
+        env:
+          ORACLE_SSH_KEY: ${{ secrets.ORACLE_SSH_KEY }}
+          # Output of `ssh-keyscan -t ed25519 <vm_ip>` taken once from a trusted
+          # network, stored as a repository secret. Without it the job fails
+          # instead of trusting whatever answers at that address.
+          ORACLE_KNOWN_HOSTS: ${{ secrets.ORACLE_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          test -n "$ORACLE_KNOWN_HOSTS" || { echo "ORACLE_KNOWN_HOSTS secret is not set" >&2; exit 1; }
           mkdir -p ~/.ssh
-          printf '%s\n' "${{ secrets.ORACLE_SSH_KEY }}" > ~/.ssh/deploy_key
+          printf '%s\n' "$ORACLE_SSH_KEY" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -H "${{ github.event.inputs.vm_ip }}" >> ~/.ssh/known_hosts 2>/dev/null || true
+          printf '%s\n' "$ORACLE_KNOWN_HOSTS" > ~/.ssh/known_hosts
 
       - name: Check service status + last 60 log lines
         run: |
           ssh -i ~/.ssh/deploy_key \
-            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=$HOME/.ssh/known_hosts \
+            -o StrictHostKeyChecking=yes \
             -o BatchMode=yes \
             -o ConnectTimeout=20 \
-            opc@${{ github.event.inputs.vm_ip }} bash -s << 'REMOTE'
+            "opc@${VM_IP}" bash -s << 'REMOTE'
           echo "=== SERVICE STATUS ==="
           sudo systemctl status apex-forex --no-pager
           echo ""
