@@ -41,6 +41,17 @@ export function safeNext(value: string | null | undefined): string {
   // Protocol-relative ("//host") and the backslash spelling browsers also
   // accept ("/\\host").
   if (raw.startsWith("//") || raw.startsWith("/\\")) return "/dashboard";
+  // Browsers delete tab, LF and CR from a URL before parsing it, so
+  // "/\t/evil.example" is navigated to as "//evil.example" — the check above
+  // never sees it. No legitimate target contains a control character or
+  // whitespace (a space in a path is "%20"), so refuse them everywhere.
+  if (/[\x00-\x20\x7f-\x9f]/.test(raw) || raw.includes("\u2028") || raw.includes("\u2029")) return "/dashboard";
+  // Belt and braces: whatever the parser makes of it must stay on this origin.
+  try {
+    if (new URL(raw, "https://origin.invalid").origin !== "https://origin.invalid") return "/dashboard";
+  } catch {
+    return "/dashboard";
+  }
   return raw;
 }
 
