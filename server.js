@@ -1246,11 +1246,21 @@ app.post('/api/ai/chat', auth, _aiLimiter, async (req, res) => {
 // MAKE.COM INTEGRATION ROUTES
 // ════════════════════════════════════════
 
+// Make.com zone allowlist. `zone` comes from the request body and decides which
+// host the server calls with the caller's API key, so it is matched against the
+// real zones, not parsed: no ports, paths, credentials, IPs or lookalike domains.
+const _MAKE_ZONE_RE = /^(eu[12]|us[12])\.make\.(com|celonis\.com)$/;
+function _makeHost(zone) {
+  const host = String(zone || 'eu1.make.com').replace(/^https:\/\//, '');
+  return _MAKE_ZONE_RE.test(host) ? host : null;
+}
+
 // POST /api/make/connect — verify API key and return teams
 app.post('/api/make/connect', auth, async (req, res) => {
   const { apiKey, zone } = req.body;
   if (!apiKey) return res.status(400).json({ error: 'API key required' });
-  const host = (zone || 'eu1.make.com').replace(/^https?:\/\//, '');
+  const host = _makeHost(zone);
+  if (!host) return res.status(400).json({ error: 'Unsupported Make.com zone' });
   const headers = { 'Authorization': `Token ${apiKey}`, 'Content-Type': 'application/json' };
   const safeJson = async (response) => {
     const text = await response.text();
@@ -1272,7 +1282,7 @@ app.post('/api/make/connect', auth, async (req, res) => {
     // Step 3: collect teams from each org
     let teams = [];
     for (const org of orgs) {
-      const tR = await fetch(`https://${host}/api/v2/teams?organizationId=${org.id}`, { headers });
+      const tR = await fetch(`https://${host}/api/v2/teams?organizationId=${encodeURIComponent(org.id)}`, { headers });
       if (tR.ok) {
         const tData = await safeJson(tR);
         teams = teams.concat(tData.teams || []);
@@ -1292,7 +1302,8 @@ app.post('/api/make/connect', auth, async (req, res) => {
     addLog('Make.com account connected', 'make', 'success');
     res.json({ teams, user: meData });
   } catch (e) {
-    res.status(500).json({ error: 'Cannot reach Make.com: ' + e.message });
+    console.error('[Make] connect failed:', e.message);
+    res.status(500).json({ error: 'Cannot reach Make.com.', id: _errId(e) });
   }
 });
 
@@ -1301,7 +1312,8 @@ app.post('/api/make/create', auth, async (req, res) => {
   const { apiKey, zone, teamId, blueprintFile, scenarioName } = req.body;
   if (!apiKey || !teamId || !blueprintFile) return res.status(400).json({ error: 'apiKey, teamId and blueprintFile required' });
 
-  const host = (zone || 'eu1.make.com').replace(/^https?:\/\//, '');
+  const host = _makeHost(zone);
+  if (!host) return res.status(400).json({ error: 'Unsupported Make.com zone' });
   const fs = require('fs');
   const BLUEPRINTS_DIR = path.join(__dirname, 'public', 'blueprints');
   const safeName = path.basename(blueprintFile).replace(/[^a-zA-Z0-9._-]/g, '');
@@ -1341,7 +1353,7 @@ app.post('/api/make/create', auth, async (req, res) => {
     res.json({ success: true, scenarioId, scenarioName: blueprint.name, editUrl: `https://${host}/scenarios/${scenarioId}/edit` });
   } catch (e) {
     addLog('Make.com create failed: ' + e.message, 'make', 'error');
-    res.status(500).json({ error: 'Failed to create scenario: ' + e.message });
+    res.status(500).json({ error: 'Failed to create scenario.', id: _errId(e) });
   }
 });
 
@@ -3568,18 +3580,47 @@ app.post('/webhooks/meta', async (req, res) => {
 // TikTok requires a real OAuth2 authorization-code flow (no manual long-lived
 // token like Meta's Graph API Explorer) — Alex opens /auth/tiktok/start once,
 // approves, and the token lands in social_accounts.
+// The `state` is the proof that a callback belongs to a flow THIS server started.
+// It is random, kept in memory, valid for ten minutes and spent on first use.
+// (A restart or a second instance forgets it, and the failure is a refused
+// connect, never an accepted one.)
+const _tiktokStates = new Map();   // state -> expiry (ms since epoch)
+const _TIKTOK_STATE_TTL_MS = 10 * 60 * 1000;
+const _TIKTOK_STATE_MAX = 100;
+function _tiktokIssueState() {
+  const now = Date.now();
+  for (const [k, exp] of _tiktokStates) if (exp <= now) _tiktokStates.delete(k);
+  while (_tiktokStates.size >= _TIKTOK_STATE_MAX) _tiktokStates.delete(_tiktokStates.keys().next().value);
+  const state = crypto.randomBytes(16).toString('hex');
+  _tiktokStates.set(state, now + _TIKTOK_STATE_TTL_MS);
+  return state;
+}
+function _tiktokConsumeState(state) {
+  if (typeof state !== 'string' || !/^[0-9a-f]{32}$/.test(state)) return false;
+  const exp = _tiktokStates.get(state);
+  _tiktokStates.delete(state);                 // spent whether or not it was still valid
+  return typeof exp === 'number' && exp > Date.now();
+}
+
+// Starting the flow needs the owner secret (header only). A browser tab cannot
+// send that header, so this answers with the TikTok URL as JSON: fetch it with
+//   curl -H "X-Owner-Secret: $BOT_EMAIL_SECRET" https://<host>/auth/tiktok/start
+// and open the `url` it returns in the browser where you approve.
 app.get('/auth/tiktok/start', (req, res) => {
+  if (!_ownerSecretOk(req)) return _denyOwner(req, res);
   const clientKey = process.env.TIKTOK_CLIENT_KEY;
   const redirectUri = process.env.TIKTOK_REDIRECT_URI;
-  if (!clientKey || !redirectUri) return res.status(500).send('TikTok not configured — set TIKTOK_CLIENT_KEY / TIKTOK_REDIRECT_URI');
-  const state = crypto.randomBytes(16).toString('hex');
+  if (!clientKey || !redirectUri) return res.status(500).json({ error: 'TikTok not configured' });
+  const state = _tiktokIssueState();
   const url = `https://www.tiktok.com/v2/auth/authorize/?client_key=${encodeURIComponent(clientKey)}&scope=video.publish,video.upload&response_type=code&redirect_uri=${encodeURIComponent(redirectUri)}&state=${state}`;
-  res.redirect(url);
+  res.json({ url });
 });
 
-app.get('/auth/tiktok/callback', async (req, res) => {
-  const { code } = req.query;
+app.get('/auth/tiktok/callback', _webhookLimiter, async (req, res) => {
+  const { code, state } = req.query;
   if (!code) return res.status(400).send('Missing code');
+  // Checked before anything is sent to TikTok: no issued state, no token exchange.
+  if (!_tiktokConsumeState(state)) return res.status(400).send('Invalid or expired state. Start again.');
   try {
     const r = await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
       method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -3592,7 +3633,10 @@ app.get('/auth/tiktok/callback', async (req, res) => {
       }),
     });
     const data = await r.json();
-    if (data.error) return res.status(500).send('TikTok auth failed: ' + (data.error_description || data.error));
+    if (data.error) {
+      console.error('[TikTok] token exchange refused:', String(data.error).slice(0, 80));
+      return res.status(502).send('TikTok auth failed.');
+    }
     if (supabase) {
       await supabase.from('social_accounts').upsert([{
         platform: 'tiktok', account_id: data.open_id,
@@ -3601,7 +3645,7 @@ app.get('/auth/tiktok/callback', async (req, res) => {
       }], { onConflict: 'platform,account_id' });
     }
     res.send('TikTok connected! You can close this tab.');
-  } catch (e) { res.status(500).send('TikTok auth error: ' + e.message); }
+  } catch (e) { res.status(500).send('TikTok auth error. Ref: ' + _errId(e)); }
 });
 
 // POST /api/admin/social/tiktok/post — { content } — posts a text-caption video
