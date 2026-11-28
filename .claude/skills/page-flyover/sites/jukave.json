@@ -1,0 +1,41 @@
+{
+ "match": "jukave-ofertas.vercel.app",
+ "_note": "Per-site overrides for jukave-ofertas.vercel.app: hand-tuned layout of the pinned services strip + the two intro paragraphs that fly out sideways.",
+ "css": "[class*=services-module__][class*=__services]{height:auto!important}\n[class*=services-module__][class*=__pin]{position:relative!important;height:auto!important;padding-bottom:110px}\n[class*=services-module__][class*=__strip]{position:relative!important;transform:none!important;width:1440px!important;display:grid!important;grid-template-columns:repeat(4,minmax(0,1fr))!important;grid-template-rows:auto auto;column-gap:24px;row-gap:22px;left:0!important;top:0!important;padding:90px 58px 0;box-sizing:border-box;height:auto!important}\n[class*=services-module__][class*=__strip]>:nth-child(even){grid-row:1;font-size:46px!important;width:auto!important;align-self:end}\n[class*=services-module__][class*=__strip]>:nth-child(odd){grid-row:2;width:auto!important}\n[class*=services-module__][class*=__strip]>:nth-child(1),[class*=services-module__][class*=__strip]>:nth-child(2){grid-column:1}\n[class*=services-module__][class*=__strip]>:nth-child(3),[class*=services-module__][class*=__strip]>:nth-child(4){grid-column:2}\n[class*=services-module__][class*=__strip]>:nth-child(5),[class*=services-module__][class*=__strip]>:nth-child(6){grid-column:3}\n[class*=services-module__][class*=__strip]>:nth-child(7),[class*=services-module__][class*=__strip]>:nth-child(8){grid-column:4}",
+ "pieces": [
+  {
+   "sel": "#servicios p",
+   "pick": "leftmost",
+   "id": "introChipL",
+   "role": "chip",
+   "fx": {
+    "z0": 4,
+    "z1": 200,
+    "a1": 54,
+    "win": [
+     1.35,
+     2.5
+    ],
+    "dx": -1,
+    "edgeX": 0
+   }
+  },
+  {
+   "sel": "#servicios p",
+   "pick": "rightmost",
+   "id": "introChipR",
+   "role": "chip",
+   "fx": {
+    "z0": 4,
+    "z1": 196,
+    "a1": 54,
+    "win": [
+     1.35,
+     2.5
+    ],
+    "dx": 1,
+    "edgeX": 1440
+   }
+  }
+ ]
+}
