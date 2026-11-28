@@ -348,7 +348,8 @@ check("nothing else leaks into the body",
 
 st, b = post("http@example.com", "landing", ip="203.0.113.2")
 check("a repeat is a 200, not an error", st == 200, f"{st} {json.dumps(b)}")
-check("and says so", b.get("status") == "already", json.dumps(b))
+check("and is indistinguishable from a first sign-up (no membership oracle)",
+      b.get("status") == "added", json.dumps(b))
 
 st, b = post("not-an-email", ip="203.0.113.3")
 check("a bad address is a 400", st == 400, f"{st} {json.dumps(b)}")

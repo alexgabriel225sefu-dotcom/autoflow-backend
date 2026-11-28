@@ -267,9 +267,9 @@ def join(email, *, source="direct", platform=None, broker=None, now=None):
     must not read as one, and telling somebody "you are already on the list"
     is friendlier than silently doing nothing.
 
-    It is NOT treated as a disclosure risk. The endpoint is rate limited, and
-    a visitor who can already type an address into a form learns nothing from
-    being told it is on a list they just asked to join.
+    The distinction stays internal. `public_result()` answers "added" for both,
+    because a browser told "already" is a membership oracle for any address
+    typed into the form; the rate limit slows that down but does not remove it.
     """
     address = normalise(email)
     src = (source or "direct").strip().lower()[:MAX_SOURCE]
@@ -447,5 +447,11 @@ def tally():
 
 
 def public_result(outcome):
-    """What may be returned to a browser. Carries no address, ever."""
-    return {"status": outcome.get("status")}
+    """What may be returned to a browser. Carries no address, ever.
+
+    A repeat sign-up answers exactly like a first one. `join()` still tells the
+    two apart internally (the first sends the confirmation mail, the repeat does
+    not), but the public route may not: "added" versus "already" let anyone ask
+    whether a given person is on the list.
+    """
+    return {"status": "added"}

@@ -250,6 +250,13 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "apex4traders-api"
     sys_version = ""
 
+    # Socket timeout in seconds. Without one, a client that opens a connection
+    # and sends nothing (or a Content-Length it never fills) holds a worker
+    # thread for as long as it likes. The stdlib applies this to every read and
+    # write on the connection and closes it when it expires; no handler here
+    # waits on a client for anywhere near this long.
+    timeout = 30
+
     def log_message(self, *args):
         """Silenced. The default logs the request line, and a query string can
         carry a token; everything worth keeping is logged by the API itself."""

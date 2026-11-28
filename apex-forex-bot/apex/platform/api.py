@@ -636,7 +636,7 @@ def _dispatch(method, route, headers, body, query=None):
                 trades, account, positions=open_positions)
             return _ok(_risk_guard.evaluate(state, _risk_guard.GuardLimits(**clean)))
         except (TypeError, ValueError) as e:
-            return _err(400, "BAD_REQUEST", str(e))
+            return _err(400, "BAD_REQUEST", _safe_error(e))
 
     if route == "risk" and method == "GET":
         p = _authenticate(headers)
@@ -1100,7 +1100,7 @@ def _dispatch(method, route, headers, body, query=None):
             return _ok({"note": _jnotes.put(p.user_id, m.group(1),
                                             b.get("tags"), b.get("comment"))})
         except _jnotes.NoteInvalid as e:
-            return _err(400, "BAD_REQUEST", str(e))
+            return _err(400, "BAD_REQUEST", _safe_error(e))
 
     m = _JOURNAL_RE.match(route)
     if m and method == "GET":
