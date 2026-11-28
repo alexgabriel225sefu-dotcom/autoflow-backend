@@ -689,9 +689,47 @@ const ADMIN_CODE  = process.env.ADMIN_CODE  || '';
 if (!ADMIN_EMAIL || !ADMIN_CODE) console.warn('[WARN] ADMIN_EMAIL or ADMIN_CODE env var not set — admin login disabled');
 
 // POST /api/auth/login
+// ── LEGACY LOGIN: per-account throttle, constant-time compare, longer codes ──
+// The per-IP limiter alone leaves a distributed guesser unthrottled against one
+// account. Ten failures per account per 15 minutes is far below what 64-bit
+// codes need and far above what a person mistypes; while it is locked even the
+// right code is refused.
+const _loginFailures = new Map();                 // email -> { n, first }
+const _LOGIN_MAX_FAILS = 10;
+const _LOGIN_WINDOW_MS = 15 * 60 * 1000;
+function _loginLocked(email, now = Date.now()) {
+  const e = _loginFailures.get(email);
+  if (!e) return false;
+  if (now - e.first > _LOGIN_WINDOW_MS) { _loginFailures.delete(email); return false; }
+  return e.n >= _LOGIN_MAX_FAILS;
+}
+function _loginFailed(email, now = Date.now()) {
+  if (_loginFailures.size > 5000) {
+    for (const [k, v] of _loginFailures) if (now - v.first > _LOGIN_WINDOW_MS) _loginFailures.delete(k);
+    if (_loginFailures.size > 5000) _loginFailures.clear();
+  }
+  const e = _loginFailures.get(email);
+  if (!e || now - e.first > _LOGIN_WINDOW_MS) _loginFailures.set(email, { n: 1, first: now });
+  else e.n += 1;
+}
+function _safeEq(a, b) {
+  const ha = crypto.createHash('sha256').update(String(a)).digest();
+  const hb = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+const _newAccessCode = () => crypto.randomBytes(8).toString('hex').toUpperCase();
+
 app.post('/api/auth/login', _authLimiter, async (req, res) => {
-  const { email, code } = req.body;
-  if (!email || !code) return res.status(400).json({ error: 'Email and code required' });
+  const { email: rawEmail, code: rawCode } = req.body || {};
+  if (!rawEmail || !rawCode) return res.status(400).json({ error: 'Email and code required' });
+  if (typeof rawEmail !== 'string' || typeof rawCode !== 'string' || rawEmail.length > 254 || rawCode.length > 128) {
+    return res.status(400).json({ error: 'Email and code required' });
+  }
+  const email = rawEmail, code = rawCode;
+  const accountKey = email.trim().toLowerCase();
+  if (_loginLocked(accountKey)) {
+    return res.status(429).json({ error: 'Too many failed attempts for this account. Try again in 15 minutes.' });
+  }
 
   try {
     if (supabase) {
@@ -725,14 +763,15 @@ app.post('/api/auth/login', _authLimiter, async (req, res) => {
     }
 
     // Fallback hardcoded admin access
-    if (email.toLowerCase() === ADMIN_EMAIL && code.toUpperCase() === ADMIN_CODE.toUpperCase()) {
+    if (ADMIN_EMAIL && ADMIN_CODE && _safeEq(email.toLowerCase(), ADMIN_EMAIL) && _safeEq(code.toUpperCase(), ADMIN_CODE.toUpperCase())) {
       const user = { id: 'admin', email: email.toLowerCase(), name: 'Admin', plan: 'pro' };
       const token = createToken(user);
       addLog(`Admin logged in: ${email}`, 'auth', 'success');
       return res.json({ token, user });
     }
 
-    addLog(`Failed login attempt: ${email}`, 'auth', 'error');
+    _loginFailed(accountKey);
+    addLog(`Failed login attempt: ${_maskEmail(email)}`, 'auth', 'error');
     return res.status(401).json({ error: 'Invalid email or access code.' });
   } catch (e) {
     console.error('Login error:', e);
@@ -745,7 +784,7 @@ app.post('/api/auth/create-user', auth, _authLimiter, async (req, res) => {
   if (req.user.email !== ADMIN_EMAIL) return res.status(403).json({ error: 'Forbidden' });
   const { email, name, plan } = req.body;
   if (!email) return res.status(400).json({ error: 'Email required' });
-  const code = crypto.randomBytes(4).toString('hex').toUpperCase();
+  const code = _newAccessCode();
   try {
     if (supabase) {
       const { data, error } = await supabase.from('users').insert([{ email: email.toLowerCase(), name, code, plan: plan || 'starter' }]).select().single();
@@ -1049,6 +1088,69 @@ app.patch('/api/automations/:id/toggle', auth, async (req, res) => {
   a.active = !a.active; saveStore(); return res.json({ automation: a });
 });
 
+// ── AUTOMATION WEBHOOK: email relay and callback hardening ──
+function _renderReplyHtml(text) {
+  const esc = String(text == null ? '' : text)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  return `<div style="font-family:sans-serif;max-width:600px;margin:0 auto;padding:20px"><p>${esc.replace(/\n/g, '<br>')}</p></div>`;
+}
+// One plain address, nothing else: no lists, no display names, no header
+// injection through a newline.
+function _plainEmailAddress(v) {
+  if (typeof v !== 'string') return null;
+  const a = v.trim().toLowerCase();
+  if (a.length > 254) return null;
+  return /^[a-z0-9._%+-]{1,64}@[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(a) ? a : null;
+}
+// The webhook id is the only credential, so what it can send is capped: one mail
+// per recipient per 10 minutes and 30 mails per webhook per hour.
+const _relayRecipient = new Map();
+const _relayHook = new Map();
+function _emailRelayAllowed(webhookId, to, now = Date.now()) {
+  if (_relayRecipient.size > 10000) { _relayRecipient.clear(); _relayHook.clear(); }
+  const rk = `${webhookId}|${to}`;
+  const last = _relayRecipient.get(rk);
+  if (last !== undefined && now - last < 10 * 60 * 1000) return false;
+  const h = _relayHook.get(webhookId);
+  const w = (h && now - h.start < 60 * 60 * 1000) ? h : { start: now, count: 0 };
+  if (w.count >= 30) return false;
+  w.count += 1;
+  _relayHook.set(webhookId, w);
+  _relayRecipient.set(rk, now);
+  return true;
+}
+// assertPublicHttpUrl() resolves the name once and fetch() resolves it again, so
+// a DNS answer that changes in between (rebinding) reaches a private address.
+// This lookup runs at connect time and refuses any non-public answer.
+function _publicOnlyLookup(hostname, options, cb) {
+  if (typeof options === 'function') { cb = options; options = {}; }
+  require('node:dns').lookup(hostname, { all: true, verbatim: true }, (err, addrs) => {
+    if (err) return cb(err);
+    if (!addrs || !addrs.length || addrs.some((a) => !_isPublicIp(a.address))) {
+      const e = new Error('callback host resolves to a non-public address');
+      e.code = 'EPRIVATEADDR';
+      return cb(e);
+    }
+    if (options && options.all) return cb(null, addrs);
+    cb(null, addrs[0].address, addrs[0].family);
+  });
+}
+function _postJsonPinned(urlStr, payload, timeoutMs = 10000) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    const mod = u.protocol === 'https:' ? require('node:https') : require('node:http');
+    const data = Buffer.from(JSON.stringify(payload));
+    const r = mod.request(u, {
+      method: 'POST', lookup: _publicOnlyLookup, timeout: timeoutMs,   // redirects are never followed
+      headers: { 'Content-Type': 'application/json', 'Content-Length': data.length },
+    }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+    r.on('timeout', () => r.destroy(new Error('callback timeout')));
+    r.on('error', reject);
+    r.end(data);
+  });
+}
+
 // POST /webhook/:webhookId — PUBLIC execution endpoint
 app.post('/webhook/:webhookId', _webhookLimiter, async (req, res) => {
   const { webhookId } = req.params;
@@ -1083,13 +1185,14 @@ app.post('/webhook/:webhookId', _webhookLimiter, async (req, res) => {
       const msgVal = fields.find(f => ['LONG_TEXT','SHORT_TEXT','TEXTAREA'].includes(f.type) || (f.label||'').toLowerCase().includes('message'))?.value || body?.message || body?.Message || JSON.stringify(body).slice(0,300);
       userMessage = `Name: ${nameVal}\nMessage: ${msgVal}`;
       aiReply = await callAI(automation.system_prompt, userMessage);
-      if (transporter && emailVal) {
+      const to = _plainEmailAddress(emailVal);
+      if (transporter && to && _emailRelayAllowed(webhookId, to)) {
         await transporter.sendMail({
           from: automation.config?.from_email || SENDER_EMAIL,
-          to: emailVal,
+          to,
           subject: automation.config?.email_subject || 'Thank you for reaching out!',
           text: aiReply,
-          html: `<div style="font-family:sans-serif;max-width:600px;margin:0 auto;padding:20px"><p>${aiReply.replace(/\n/g,'<br>')}</p></div>`
+          html: _renderReplyHtml(aiReply)
         });
       }
     } else {
@@ -1099,12 +1202,10 @@ app.post('/webhook/:webhookId', _webhookLimiter, async (req, res) => {
       if (automation.config?.callback_url) {
         try {
           await assertPublicHttpUrl(automation.config.callback_url);
-          await fetch(automation.config.callback_url, {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ reply: aiReply, original: body }),
-            redirect: 'error',           // a 302 to 127.0.0.1 would bypass the check
-            signal: AbortSignal.timeout(10000),
-          });
+          // Connects through _publicOnlyLookup (checked again at connect time) and
+          // never follows a redirect, so neither a rebinding answer nor a 302 to
+          // 127.0.0.1 gets past the check above.
+          await _postJsonPinned(automation.config.callback_url, { reply: aiReply, original: body });
         } catch(cbErr) { console.error('Callback URL error:', cbErr.message); }
       }
     }
@@ -3534,8 +3635,14 @@ app.get('/webhooks/meta', (req, res) => {
   const mode = req.query['hub.mode'];
   const token = req.query['hub.verify_token'];
   const challenge = req.query['hub.challenge'];
-  if (mode === 'subscribe' && token === process.env.META_WEBHOOK_VERIFY_TOKEN) {
-    return res.status(200).send(challenge);
+  // An unset token must refuse: `undefined === undefined` is true, so with the
+  // variable missing a request with no token used to pass.
+  const expected = process.env.META_WEBHOOK_VERIFY_TOKEN || '';
+  if (expected && mode === 'subscribe' && typeof token === 'string' && _safeEq(token, expected)) {
+    // Meta sends a number. Anything else is not reflected, and what is echoed
+    // goes out as text/plain so a browser never renders it.
+    if (typeof challenge !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(challenge)) return res.sendStatus(400);
+    return res.status(200).type('text/plain').send(challenge);
   }
   res.sendStatus(403);
 });
@@ -3711,6 +3818,7 @@ module.exports = {
     assertPublicHttpUrl, _isPublicIp,
     _ownerSecretOk, _ownerSecretPresentInUrl,
     _maskLicence, _maskEmail,
+    _newAccessCode, _renderReplyHtml, _plainEmailAddress, _emailRelayAllowed, _publicOnlyLookup,
     _filterBotConfig, _BOT_CONFIG_FIELDS,
     _stripe: stripe,
     _processStripeEvent,

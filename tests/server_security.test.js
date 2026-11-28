@@ -344,14 +344,24 @@ test('a genuine public URL is allowed', async () => {
   assert.strictEqual(u.hostname, 'example.com');
 });
 
-test('the callback fetch refuses to follow a redirect', () => {
+test('the callback never follows a redirect', () => {
   // A guard that checks the URL and then follows a 302 to 127.0.0.1 has
-  // checked nothing.
-  const src = rawSource();
+  // checked nothing. The callback used to be a fetch() with redirect:'error';
+  // it is now a raw http(s).request through a connect-time lookup, which never
+  // follows a redirect (and also closes the DNS-rebinding gap between the check
+  // and the connection). Pin both halves: the guard is still called, the send
+  // goes through the pinned helper, and the helper cannot follow redirects.
+  const src = serverCode();
   const idx = src.indexOf('assertPublicHttpUrl(automation.config.callback_url)');
   assert.ok(idx > 0, 'the callback site does not use the guard');
-  assert.match(src.slice(idx, idx + 500), /redirect:\s*'error'/,
-    'the callback fetch follows redirects');
+  assert.match(src.slice(idx, idx + 800), /_postJsonPinned\(automation\.config\.callback_url/,
+    'the callback is not sent through the pinned helper');
+  const start = src.indexOf('function _postJsonPinned');
+  assert.ok(start > 0, '_postJsonPinned is missing');
+  const helper = src.slice(start, start + 900);
+  assert.match(helper, /lookup:\s*_publicOnlyLookup/, 'the connection does not validate the resolved address');
+  assert.doesNotMatch(helper, /fetch\(|follow-redirects|followRedirects|maxRedirects/,
+    'the helper uses something that can follow redirects');
 });
 
 // ── Owner-secret gate ──────────────────────────────────────────────────
