@@ -79,6 +79,32 @@ describe("but it cannot be used to send somebody off the site", () => {
     expect(safeNext("/\\evil.example")).toBe("/dashboard");
   });
 
+  it("refuses a path that a browser rewrites into a protocol-relative URL", () => {
+    // WHATWG URL parsing silently deletes tab, LF and CR, so "/\t/evil.example"
+    // is navigated to as "//evil.example". `next=%2F%09%2Fevil.example` reaches
+    // safeNext already decoded, with a real tab in it.
+    for (const bad of [
+      "/\t/evil.example", "/\n/evil.example", "/\r/evil.example",
+      "/\t\t/evil.example/phish", "/\t\\evil.example", "/ \t/evil.example",
+    ]) {
+      expect(safeNext(bad)).toBe("/dashboard");
+    }
+  });
+
+  it("refuses control characters anywhere, not just at the start", () => {
+    for (const bad of ["/connect\u0000", "/a\u0001b", "/ok\u007fpath", "/a\u2028b"]) {
+      expect(safeNext(bad)).toBe("/dashboard");
+    }
+  });
+
+  it("whatever it returns resolves to this origin", () => {
+    const origin = "https://app.example";
+    for (const v of ["/connect?n=abc", "/journal", "/\t/evil.example", "//x.example",
+                     "/\\x.example", "/%2F%2Fx.example"]) {
+      expect(new URL(safeNext(v), origin).origin).toBe(origin);
+    }
+  });
+
   it("refuses anything that is not a path at all", () => {
     for (const bad of ["javascript:alert(1)", "", "   ", "dashboard",
                        "data:text/html,<script>"]) {

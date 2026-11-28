@@ -2287,6 +2287,24 @@ Return ONLY valid JSON, no markdown:
 });
 
 // ── CREATIFY API ROUTES ──
+// ── STUDIO PROXIES (HeyGen / Creatify) ──
+// These routes spend the owner's paid vendor credits. They used to answer
+// anyone: no login, no rate limit, and `:id` was pasted into the vendor URL.
+// Now: rate limit first (so a flood of anonymous calls is cheap), then a valid
+// login, then the admin account, and `:id` must be a plain identifier.
+const _studioLimiter = rateLimit({ windowMs: 60*1000, max: 20, standardHeaders: true, legacyHeaders: false,
+  message: { error: 'Too many studio requests. Slow down.' } });
+function _studioAdminOnly(req, res, next) {
+  const email = String((req.user && req.user.email) || '').toLowerCase();
+  if (!ADMIN_EMAIL || email !== ADMIN_EMAIL) return res.status(403).json({ error: 'Forbidden' });
+  next();
+}
+function _studioId(req, res, next) {
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(String(req.params.id || ''))) return res.status(400).json({ error: 'Invalid id' });
+  next();
+}
+const _studioGuard = [_studioLimiter, auth, _studioAdminOnly];
+
 // Credentials can come from env vars OR from client headers (X-Creatify-Id / X-Creatify-Key)
 function _creatifyHdrs(req) {
   const id  = req.headers['x-creatify-id']  || CREATIFY_API_ID;
@@ -2298,7 +2316,7 @@ function _creatifyCreds(req) {
          (req.headers['x-creatify-key'] || CREATIFY_API_KEY);
 }
 
-app.get('/api/creatify/avatars', async (req, res) => {
+app.get('/api/creatify/avatars', ..._studioGuard, async (req, res) => {
   if (!_creatifyCreds(req)) return res.status(503).json({ error: 'no_creds' });
   try {
     const r = await fetch('https://api.creatify.ai/api/ai-avatars/', { headers: _creatifyHdrs(req) });
@@ -2307,7 +2325,7 @@ app.get('/api/creatify/avatars', async (req, res) => {
   } catch(e) { res.status(500).json({ error: 'Request failed.', id: _errId(e) }); }
 });
 
-app.post('/api/creatify/create', async (req, res) => {
+app.post('/api/creatify/create', ..._studioGuard, async (req, res) => {
   if (!_creatifyCreds(req)) return res.status(503).json({ error: 'no_creds' });
   const { script, persona_id, aspect_ratio, voice_id } = req.body;
   if (!script || script.length < 10) return res.status(400).json({ error: 'Script too short' });
@@ -2328,7 +2346,7 @@ app.post('/api/creatify/create', async (req, res) => {
   } catch(e) { res.status(500).json({ error: 'Request failed.', id: _errId(e) }); }
 });
 
-app.post('/api/creatify/render/:id', async (req, res) => {
+app.post('/api/creatify/render/:id', ..._studioGuard, _studioId, async (req, res) => {
   if (!_creatifyCreds(req)) return res.status(503).json({ error: 'no_creds' });
   try {
     const r = await fetch(`https://api.creatify.ai/api/ai-ads/${req.params.id}/render/`, {
@@ -2339,7 +2357,7 @@ app.post('/api/creatify/render/:id', async (req, res) => {
   } catch(e) { res.status(500).json({ error: 'Request failed.', id: _errId(e) }); }
 });
 
-app.get('/api/creatify/status/:id', async (req, res) => {
+app.get('/api/creatify/status/:id', ..._studioGuard, _studioId, async (req, res) => {
   if (!_creatifyCreds(req)) return res.status(503).json({ error: 'no_creds' });
   try {
     const r = await fetch(`https://api.creatify.ai/api/ai-ads/${req.params.id}/`, { headers: _creatifyHdrs(req) });
@@ -2350,7 +2368,7 @@ app.get('/api/creatify/status/:id', async (req, res) => {
 // ── HEYGEN API ROUTES ──
 const _heyHeaders = () => ({ 'X-Api-Key': HEYGEN_KEY, 'Content-Type': 'application/json', 'Accept': 'application/json' });
 
-app.get('/api/heygen/avatars', async (req, res) => {
+app.get('/api/heygen/avatars', ..._studioGuard, async (req, res) => {
   if (!HEYGEN_KEY) return res.status(503).json({ error: 'HeyGen key not configured' });
   try {
     const r = await fetch('https://api.heygen.com/v2/avatars', { headers: _heyHeaders() });
@@ -2359,7 +2377,7 @@ app.get('/api/heygen/avatars', async (req, res) => {
   } catch(e) { res.status(500).json({ error: 'Request failed.', id: _errId(e) }); }
 });
 
-app.get('/api/heygen/voices', async (req, res) => {
+app.get('/api/heygen/voices', ..._studioGuard, async (req, res) => {
   if (!HEYGEN_KEY) return res.status(503).json({ error: 'HeyGen key not configured' });
   try {
     const r = await fetch('https://api.heygen.com/v2/voices', { headers: _heyHeaders() });
@@ -2368,7 +2386,7 @@ app.get('/api/heygen/voices', async (req, res) => {
   } catch(e) { res.status(500).json({ error: 'Request failed.', id: _errId(e) }); }
 });
 
-app.post('/api/heygen/generate', async (req, res) => {
+app.post('/api/heygen/generate', ..._studioGuard, async (req, res) => {
   if (!HEYGEN_KEY) return res.status(503).json({ error: 'HeyGen key not configured' });
   const { script, avatar_id, voice_id } = req.body;
   if (!script || script.length < 10) return res.status(400).json({ error: 'Script too short' });
@@ -2391,7 +2409,7 @@ app.post('/api/heygen/generate', async (req, res) => {
   } catch(e) { res.status(500).json({ error: 'Request failed.', id: _errId(e) }); }
 });
 
-app.get('/api/heygen/status/:id', async (req, res) => {
+app.get('/api/heygen/status/:id', ..._studioGuard, _studioId, async (req, res) => {
   const key = req.headers['x-heygen-key'] || HEYGEN_KEY;
   if (!key) return res.status(503).json({ error: 'HeyGen key not configured' });
   const hdrs = { 'X-Api-Key': key, 'Accept': 'application/json' };
@@ -2404,7 +2422,7 @@ app.get('/api/heygen/status/:id', async (req, res) => {
 
 // POST /api/heygen/photo-generate — talking photo video from base64 image
 // Body: { image_b64, mime_type, script, voice_id }
-app.post('/api/heygen/photo-generate', async (req, res) => {
+app.post('/api/heygen/photo-generate', ..._studioGuard, async (req, res) => {
   const key = req.headers['x-heygen-key'] || HEYGEN_KEY;
   if (!key) return res.status(503).json({ error: 'HeyGen key not configured' });
   const { image_b64, mime_type = 'image/jpeg', script, voice_id } = req.body;
