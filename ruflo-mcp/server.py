@@ -17,6 +17,8 @@ Security:
 Env:
   UPSTASH_REDIS_REST_URL, UPSTASH_REDIS_REST_TOKEN   (same as the bots)
   RUFLO_MCP_SECRET                                    (path secret for the URL)
+  RUFLO_MCP_TOKEN                                     (optional: also require a Bearer header)
+  RUFLO_ALLOWED_HOSTS                                 (optional: extra hostnames, comma list)
   PORT                                                (Render sets this)
 """
 import hashlib
@@ -31,6 +33,8 @@ from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.server import TransportSecuritySettings
+
+import guard
 
 _REDIS = {
     "forex": {
@@ -139,13 +143,28 @@ def _lrange(product: str, key: str, n: int):
 # Serve the MCP endpoint natively at /<secret>/mcp — mounting FastMCP under a
 # Starlette prefix skips its lifespan, which never starts the session manager
 # (the endpoint then dies with a connect error). Setting the path here keeps the
-# lifespan intact. DNS-rebinding protection is off because the secret path is the
-# guard and the real host (…onrender.com) isn't localhost.
+# lifespan intact.
+#
+# The secret path is no longer the only control (scan finding F-11):
+#   * Host / DNS-rebinding protection is on whenever the service knows its own
+#     hostname (Render sets RENDER_EXTERNAL_HOSTNAME; RUFLO_ALLOWED_HOSTS adds
+#     more), and browser Origins are refused. With no known host it stays off,
+#     with a warning, rather than locking the connector out.
+#   * RUFLO_MCP_TOKEN, when set, must also arrive as `Authorization: Bearer`.
+_TRANSPORT = guard.transport_settings(os.environ)
+if _TRANSPORT is None:
+    print("[WARN] no RENDER_EXTERNAL_HOSTNAME or RUFLO_ALLOWED_HOSTS: Host "
+          "(DNS-rebinding) protection is OFF; the secret path is the only guard.")
+    _TRANSPORT_SETTINGS = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+else:
+    _TRANSPORT_SETTINGS = TransportSecuritySettings(**_TRANSPORT)
+if len(_SECRET) < 24 and _IS_PROD:
+    print("[WARN] RUFLO_MCP_SECRET is shorter than 24 characters; use a longer one.")
 mcp = FastMCP(
     "ruflo",
     stateless_http=True,
     streamable_http_path=f"/{_SECRET}/mcp",
-    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    transport_security=_TRANSPORT_SETTINGS,
 )
 
 
@@ -315,7 +334,13 @@ app = mcp.streamable_http_app()
 app.router.routes.append(Route("/", _health))
 app.router.routes.append(Route("/healthz", _health))
 
+_TOKEN = (os.getenv("RUFLO_MCP_TOKEN") or "").strip()
+if _TOKEN:
+    app = guard.TokenGate(app, _TOKEN)
+
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
+    # access_log=False: uvicorn's access line prints the request path, which here
+    # is the secret.
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")), access_log=False)
