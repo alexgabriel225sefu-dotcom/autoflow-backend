@@ -15,11 +15,17 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - name: Run active-safe scan
+      - name: Prepare images and output dir
         run: |
           RUN="security-audits/$(date +%Y%m%d-%H%M%S)-active"
-          mkdir -p "$RUN"
+          mkdir -p "$RUN/raw/web"
+          chmod -R a+rwX "$RUN"
           echo "RUN=$RUN" >> "$GITHUB_ENV"
+          # the :latest tag of testssl no longer exists; use a pinned tag
+          docker pull drwetter/testssl.sh:3.2
+          docker tag drwetter/testssl.sh:3.2 drwetter/testssl.sh:latest
+      - name: Run active-safe scan
+        run: |
           chmod +x .claude/skills/apex-security-audit/scripts/*.sh
           set +e
           .claude/skills/apex-security-audit/scripts/run_scan.sh \
