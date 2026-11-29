@@ -1,0 +1,44 @@
+name: security-scan-once
+
+# One-off, owner-authorized active-safe self-scan of apex4traders.com.
+# Runs only on pushes to this throw-away branch. Not merged, deleted afterwards.
+on:
+  push:
+    branches: [claude/security-scan-once]
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run active-safe scan
+        run: |
+          RUN="security-audits/$(date +%Y%m%d-%H%M%S)-active"
+          mkdir -p "$RUN"
+          echo "RUN=$RUN" >> "$GITHUB_ENV"
+          chmod +x .claude/skills/apex-security-audit/scripts/*.sh
+          set +e
+          .claude/skills/apex-security-audit/scripts/run_scan.sh \
+            --mode active-safe --i-confirm-active --i-own-apex4traders --pull \
+            --audit-dir "$RUN" --repo . --rate-limit 5
+          echo "scan exit code: $?"
+          exit 0
+      - name: Show report
+        if: always()
+        run: |
+          if [ -f "$RUN/REPORT.md" ]; then
+            cat "$RUN/REPORT.md" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "no REPORT.md produced"; ls -la "$RUN" || true
+          fi
+      - name: Upload run folder
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-scan-report
+          path: ${{ env.RUN }}
+          retention-days: 7
