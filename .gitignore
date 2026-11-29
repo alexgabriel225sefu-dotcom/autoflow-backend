@@ -49,3 +49,6 @@ ui-audit/
 
 # voce-ai skill: transcription API key, never commit
 .assemblyai-key
+
+# apex-security-audit skill: scan runs hold findings, never commit (the repo is public)
+security-audits/
