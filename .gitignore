@@ -46,3 +46,6 @@ cookies.txt
 
 # Local UI audit output (screenshots, harness results) — not part of the product.
 ui-audit/
+
+# voce-ai skill: transcription API key, never commit
+.assemblyai-key
