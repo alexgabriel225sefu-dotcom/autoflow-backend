@@ -18,6 +18,12 @@ RUN pip install --no-cache-dir -r requirements.txt
 # App code
 COPY . .
 
+# Run as an unprivileged user; it owns /app, which is where the default data
+# directory lives. Mount any volume at a path this user can write to.
+RUN useradd --system --create-home --uid 10001 app \
+    && chown -R app:app /app
+USER app
+
 # Dashboard port (Railway overrides via $PORT at runtime)
 EXPOSE 3000
 
