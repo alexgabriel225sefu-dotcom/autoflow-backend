@@ -1,0 +1,58 @@
+"""Entry signals per bar per strategy, computed as if flat.
+
+The strategy modules are the platform's own (apex.strategy_api registry), fed
+exactly what the live loop feeds them: the last 240 bars up to and including the
+signal bar, indicators and the strategy bundle from those bars only. Strategy
+exits are NOT used: every trade ends on the simulator's fixed stop, target or
+time-out, so entries are what is being judged.
+
+Not modelled here, on purpose and stated in the report: trailing and
+break-even, session/news/regime/EV filters of the live loop, the daily-loss stop.
+"""
+WINDOW = 240
+
+ALL_MODES = ["auto", "breakout", "opening_range", "session_breakout", "momentum", "mean_reversion",
+             "vol_regime", "zscore", "evc", "fibonacci", "fvg", "ifvg", "liquidity_sweep",
+             "supply_demand", "trend"]
+
+# Strategies whose input needs real volume. On data without volume they are
+# reported as not testable; volume is never replaced by a 'normal' value.
+VOLUME_DEPENDENT = {"evc"}
+
+
+def testable(mode, has_volume):
+    if mode in VOLUME_DEPENDENT and not has_volume:
+        return False, "not testable: volume unavailable"
+    return True, ""
+
+
+def generate(candles, symbol, modes, timeframe="H1", window=WINDOW):
+    """{mode: [(signal_bar_index, +1/-1, atr)]}. Needs the apex package importable."""
+    from apex import indicators, strategies, strategy_api
+    from apex.strategy_api import Market
+    strategy_api.load_builtins()
+    strats = {m: strategy_api.get(m) for m in modes}
+    missing = [m for m, s in strats.items() if s is None]
+    if missing:
+        raise RuntimeError(f"strategies not registered: {missing}")
+    out = {m: [] for m in modes}
+    for i in range(window, len(candles) - 1):
+        w = candles[i - window + 1:i + 1]
+        try:
+            ind = indicators.analyze(w, symbol)
+            strat = strategies.analyze(w)
+        except Exception:
+            continue
+        atr = float(ind.get("atr") or 0)
+        if atr <= 0:
+            continue
+        for m in modes:
+            try:
+                v = strats[m].signal(Market(w, symbol=symbol, indicators=ind, strat=strat, open_position=None,
+                                            price=w[-1]["close"], timeframe=timeframe)) or {}
+            except Exception:
+                continue
+            a = str(v.get("action") or v.get("signal") or "HOLD").upper()
+            if a in ("BUY", "SELL"):
+                out[m].append((i, 1 if a == "BUY" else -1, atr))
+    return out
