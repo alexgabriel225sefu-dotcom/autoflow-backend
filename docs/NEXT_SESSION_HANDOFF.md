@@ -1,5 +1,100 @@
 # Apex4Traders — handoff
 
+## Claude research handoff to Codex (2026-11-30)
+
+Owner's instruction: Codex takes over the remaining research and review work.
+**The goal is correct evidence, not a number.** "Good results" is not a target and
+nothing may be tuned until one appears. A finding of "no reliable advantage
+demonstrated after modelled costs" is a valid, final result.
+
+1. **Current branch:** `claude/research-sim-v2`, on top of `claude/session-gate-fix`
+   (`0946f23c8`), on top of `claude/apex4traders-platform-v1` (`3e56e72d5`).
+   Also pushed, no PR: `claude/skills-deps-dockerfile-nonroot` (`c4d8d6ba8`, skill
+   dependency bumps and a non-root bot image). Throw-away `claude/security-scan-once`
+   is still on the remote; the owner deletes it from his laptop.
+2. **Current commit:** `3c8c23db2` (earlier: `fd3598aa2`, `d6ca2e65f`). All commits
+   are unsigned, made only on the owner's explicit approval per batch.
+3. **Completed:**
+   - Session gate: `session_breakout` and `opening_range` no longer read the risk
+     state in `strat["session"]`. The session is judged at the DECISION moment
+     (bar open + timeframe) through `apex.market.session(hour)`, fail-closed on a
+     bad timestamp, with an explicit fallback to the bar-open hour when the
+     timeframe is unknown (live passes `cfg.TIMEFRAME`).
+   - Research simulator `apex-forex-bot/research/`: mid series, ask/bid fills,
+     pessimistic and optimistic intrabar bounds, costs in R per trade (normal,
+     adverse, stress), fixed-geometry cost sensitivity (monotone) separate from full
+     execution scenarios, walk-forward by year with purge and embargo of 200 bars,
+     censored positions reported, per-trade export with exit time, week-block
+     bootstrap, random baseline paired per strategy (symbol, side, entry session,
+     year; one-position rule; 2000 seeded draws), complete H4 bars only on fixed UTC
+     hours, counted exceptions, keyed signal cache, one-shot holdout guard for bars
+     after 2026-11-30.
+   - Result on 2020-2026 data (inspected many times, NOT a clean holdout): 28 cells
+     "no reliable advantage demonstrated after modelled costs", 2 not testable (`evc`,
+     no volume), 0 inconclusive. Largest cost-sensitivity t is 1.23 (H1 `fvg`) against
+     a pre-registered bar of 3.79 over 336 cells.
+4. **Changed files:** `apex-forex-bot/apex/strategy_extra.py` (gate);
+   `apex-forex-bot/research/*` (simulator, 14 modules);
+   `apex-forex-bot/tests/test_session_gate.py`, `tests/test_research_sim.py`.
+   Not touched: `user_loop.py`, risk state, `live_gate`, `render.yaml`.
+5. **Tests:** `test_session_gate.py` 156 checks; `test_research_sim.py` 161 checks
+   plus 4 real-file checks (need `A4T_RESEARCH_DATA`, `_CACHE`, `_OUT`; otherwise
+   skipped); both pass under `PYTHONIOENCODING=cp1252`. Backend suite 265 files, all
+   pass except the known sandbox failure below.
+6. **Failures:** `tests/test_fernet_compat.py` fails in the Claude sandbox only
+   (known, not investigated here). No other failure.
+7. **Unverified:** cost numbers are assumptions, not broker data; the quote type of
+   the Twelve Data series (mid or other) is undocumented; H4 bars are UTC-aligned
+   from that feed and not compared with real cTrader H4 bars; that live
+   `candles[-1]` is the last CLOSED bar is inferred from logs, not read from code;
+   the holdout guard has never run on real future data; the gate change makes these
+   two strategies judge the last New York bar at 21:00 (closed), a live behaviour
+   change for them; no volume, so volume-based inputs are untested.
+8. **Security:** a Twelve Data API key was pasted into a chat during this work and
+   must be rotated (it is not in the repo). Open from the earlier audit, owner-side:
+   enable HSTS on the apex in Cloudflare; remove the unused `ORACLE_SSH_KEY` secret;
+   rotate old-project secrets only if that project is still in use.
+9. **Next concrete task (step 3):** for every signal of each strategy, measure the
+   return after 1, 3, 6, 12 and 24 bars with no stop/target optimisation, on the
+   same data and with the same cost, purge and baseline rules. If direction carries
+   no information there, stop. Only then write at most 3-5 independent hypotheses
+   with an economic rationale (volatility compression then expansion; a UTC-defined
+   session breakout with the range built from the real session hours; pullback in an
+   H4/D1 trend; mean reversion only in an identified range regime), freeze them in
+   writing, and test each once. `_session_range()` still uses a rolling 16-bar window,
+   not a real session range.
+10. **Blockers:** (a) real spreads: a read-only collector on a cTrader demo account,
+    by symbol, hour and session, labelled demo (the owner must run it; the assistant
+    does not operate his broker); commission from broker metadata; slippage stays a
+    conservative assumption. (b) a clean holdout only exists in data after
+    2026-11-30. (c) the four frozen forward-test hypotheses are `vol_regime` H4,
+    `breakout` H4, `opening_range` H4, `fvg` H1: do not optimise them.
+
+### Update: step 3a done (forward returns, no exit rule)
+- Module `research/forward.py` (+ `forward_run.py`, `forward_report.py`), 51 checks in
+  `tests/test_research_forward.py`. Run: 140 cells (14 strategies x H1/H4 x horizons
+  1, 3, 6, 12, 24). All 140: "no reliable information in the signal direction after
+  modelled costs". 0 candidates, 0 inconclusive. Largest t +2.67 (H1 `vol_regime`, h=1,
+  +0.006 R); bar for 140 cells is t >= 3.57. Three cells have naive t > 2 against
+  about 3.2 expected by chance. H1 `zscore` is negative at every horizon from h=3.
+- Conclusion for the next task: the signals carry no measurable direction
+  information, so no exit design is worth building on them. New work should start
+  from NEW, economically motivated hypotheses (item 9), not from these 14 signals.
+- Unchanged caveats: costs are assumptions, no clean holdout, feed quote type
+  undocumented, H4 bars are not the broker's.
+
+### Owner decisions already taken
+- `mean_reversion`, `trend`, `zscore` stay in code and the internal catalogue, marked
+  "No reliable advantage demonstrated after modelled costs". Not shown to clients as
+  validated strategies. No further parameter rounds without a structurally new idea.
+- `zscore` on the demo test account (user `2dfcc8a6`, XAUUSD 1h) is a frozen,
+  pre-registered forward test: 2026-11-30 to 2027-01-25, minimum 20 signals (fewer is
+  "inconclusive"), no parameter change after losses, weeks without trades reported,
+  the existing 2% daily stop is the only stop, any owner intervention logged as a
+  deviation. Do not stop or modify the automation without the owner.
+- Standing rules: demo only, live trading stays closed, no profit claims or invented
+  numbers, no design change without the owner, never the owner's main account.
+
 ## Current Codex security-fix session (2026-11-09)
 
 1. **Current branch:** `codex/security-findings-fix`, based on

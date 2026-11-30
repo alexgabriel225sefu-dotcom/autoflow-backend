@@ -17,7 +17,90 @@ Shared discipline across all of them:
   * exit() answers only "has my thesis broken", never "take profit here" —
     the stop, the target and MIN_EXIT_R are the loop's job.
 """
+import re
+from datetime import datetime, timezone
+
+from apex import market as _market
 from apex.strategy_api import Strategy, register
+
+# Sessions that make a break worth taking. The hour -> sessions mapping itself
+# lives in exactly one place, apex.market.session(hour); this only says which of
+# the names it returns count as liquid.
+_LIQUID_SESSIONS = ("London", "New York")
+
+
+def timeframe_seconds(timeframe):
+    """Candle length in seconds for the spellings in use: '5m', '1h', '4h', '1d'
+    (the live loop's cfg.TIMEFRAME) and 'M5', 'H1', 'H4', 'D1' (the research
+    code). None when it cannot be parsed. Never a silent default: a wrong guess
+    here would move the decision hour."""
+    if not isinstance(timeframe, str):
+        return None
+    s = timeframe.strip().lower()
+    m = re.fullmatch(r"(\d{1,3})([mhd])", s)
+    if m:
+        n, unit = int(m.group(1)), m.group(2)
+    else:
+        m = re.fullmatch(r"([mhd])(\d{1,3})", s)
+        if not m:
+            return None
+        n, unit = int(m.group(2)), m.group(1)
+    return n * {"m": 60, "h": 3600, "d": 86400}[unit] if n > 0 else None
+
+
+def _bar_open_epoch(candles):
+    """Open time (epoch seconds, UTC) of the LAST candle, or None when it cannot
+    be read. A 13-digit value is taken as milliseconds. Anything else, i.e. missing,
+    None, text, bool, NaN, negative, absurdly large, is None, and the caller must
+    treat None as "unknown", never as "open"."""
+    try:
+        t = candles[-1]["time"]
+    except (IndexError, KeyError, TypeError):
+        return None
+    if isinstance(t, bool) or not isinstance(t, (int, float)):
+        return None
+    if t != t or t <= 0:
+        return None
+    if t > 1e11:                      # milliseconds
+        t = t / 1000.0
+    try:
+        datetime.fromtimestamp(t, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return float(t)
+
+
+def market_session(candles, timeframe=None):
+    """The MARKET session at the moment the decision is taken, from candle["time"].
+
+    The strategy reads the bar's CLOSE, so the decision, and the order that
+    follows it, happens one bar after the bar's open: decision moment = bar open
+    + timeframe duration. A 20:00 UTC H1 bar is decided at 21:00, where the
+    mapping says closed, not at 20:00. The hour goes through
+    apex.market.session(hour), the one existing mapping.
+
+    When the timeframe is missing or unparsable the live strategy must not fail
+    closed forever (that would silently disable it): it falls back to the bar's
+    OPEN hour and says so ("basis": "bar_open_fallback", "fallback": True).
+    An unreadable timestamp still returns None, so the caller fails closed.
+    Never the wall clock, never `strat["session"]` (which holds risk state).
+    """
+    t = _bar_open_epoch(candles)
+    if t is None:
+        return None
+    secs = timeframe_seconds(timeframe)
+    fallback = secs is None
+    when = t if fallback else t + secs
+    try:
+        hour = datetime.fromtimestamp(when, tz=timezone.utc).hour
+    except (OverflowError, OSError, ValueError):
+        return None
+    sess = _market.session(hour=hour)
+    active = list(sess.get("active") or [])
+    return {"hour": hour, "label": sess.get("label") or "", "active": active,
+            "liquid": any(name in active for name in _LIQUID_SESSIONS),
+            "basis": "bar_open_fallback" if fallback else "bar_close", "fallback": fallback,
+            "bar_open_hour": datetime.fromtimestamp(t, tz=timezone.utc).hour}
 
 
 def _f(d, key, default=0.0):
@@ -47,7 +130,8 @@ class BaseExtra(Strategy):
             "rsi": ind.get("rsi"), "adx": ind.get("adx"),
             "macdHist": ind.get("macdHist"), "bb_position": ind.get("bb_position"),
             "bb_bandwidth": ind.get("bb_bandwidth"), "atrPct": ind.get("atrPct"),
-            "regime": market.regime, "session": (market.strat or {}).get("session"),
+            "regime": market.regime,
+            "session": market_session(market.candles, getattr(market, "timeframe", None)),
         })
 
     def decide(self, market, ind):
@@ -165,12 +249,22 @@ class SessionBreakoutStrategy(BaseExtra):
     BUFFER_ATR = 0.15        # how far past the edge counts as a real break
 
     def decide(self, market, ind):
-        sess = (market.strat or {}).get("session") or ""
-        live = bool(sess) and "closed" not in str(sess).lower()
-        if not live:
-            return _hold(f"no active session ({sess or 'closed'}) — a break "
-                         f"without liquidity behind it is the false one",
-                         ["session closed"])
+        # The session of the bar being evaluated, from its own timestamp. Not
+        # strat["session"] (that is risk state) and not the clock.
+        ms = market_session(market.candles, getattr(market, "timeframe", None))
+        if ms is None:
+            return _hold("session unknown (the bar has no readable UTC time) — "
+                         "failing closed rather than assuming a liquid session",
+                         ["session unknown"])
+        if not ms["liquid"]:
+            basis = ("the bar's OPEN hour, because the timeframe is unknown" if ms["fallback"]
+                     else "decision moment = bar open + one bar")
+            return _hold(f"no liquid session at {ms['hour']:02d}:00 UTC "
+                         f"({ms['label'] or 'closed'}; {basis}) — a break without "
+                         f"liquidity behind it is the false one",
+                         ["session closed"] + (["timeframe unknown: bar-open hour used"] if ms["fallback"] else []))
+        sess = ms["label"]
+        sess_flags = ["timeframe unknown: bar-open hour used"] if ms["fallback"] else []
         candles = market.candles[:-1]           # exclude the forming bar
         hi, lo = _session_range(candles, self.RANGE_BARS)
         if not hi or not lo or hi <= lo:
@@ -186,12 +280,12 @@ class SessionBreakoutStrategy(BaseExtra):
             return _verdict("BUY", conf, 3, f"Session breakout BUY: {price:.5f} cleared "
                             f"the {self.RANGE_BARS}-bar high {hi:.5f} by "
                             f"{buf:.5f} in {sess}",
-                            [f"broke {hi:.5f}", sess])
+                            [f"broke {hi:.5f}", sess] + sess_flags)
         if price < lo - buf:
             return _verdict("SELL", conf, 3, f"Session breakout SELL: {price:.5f} broke "
                             f"the {self.RANGE_BARS}-bar low {lo:.5f} by "
                             f"{buf:.5f} in {sess}",
-                            [f"broke {lo:.5f}", sess])
+                            [f"broke {lo:.5f}", sess] + sess_flags)
         return _hold(f"inside the range {lo:.5f}–{hi:.5f} — waiting for a break",
                      ["inside range"])
 
