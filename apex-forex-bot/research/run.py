@@ -24,15 +24,13 @@ os.environ.setdefault("DATA_DIR", tempfile.mkdtemp(prefix="a4t-research-"))
 import argparse  # noqa: E402
 import datetime as dt  # noqa: E402
 import json  # noqa: E402
-import pickle  # noqa: E402
 import time  # noqa: E402
-from collections import Counter  # noqa: E402
 from concurrent.futures import ProcessPoolExecutor  # noqa: E402
 
 import numpy as np  # noqa: E402
 
-from research import (baseline, costs, data, evaluate, export, holdout, report, segments,  # noqa: E402
-                      signals, sim, stats, verdict)
+from research import (baseline, cachekey, costs, data, evaluate, export, holdout, report,  # noqa: E402
+                      runstatus, segments, signals, sim, stats, verdict)
 
 SYMBOLS = ("EURUSD", "GBPUSD", "USDJPY", "XAUUSD")
 TIMEFRAMES = {"H1": 1, "H4": 4}
@@ -49,21 +47,26 @@ def _status(t, code):
 
 def task(args):
     """One (timeframe, symbol): signals, trades per scenario and family, baseline outcomes, trade file."""
-    tf, sym, candles, mode, h_start, cache_dir, out_dir = args
+    tf, sym, candles, mode, h_start, cache_dir, out_dir, n_rand, seed = args
     t0 = time.time()
+    rs_info = {}
     if TIMEFRAMES[tf] != 1:
-        candles = data.resample(candles, TIMEFRAMES[tf])      # fixed UTC clock hours
+        candles = data.resample(candles, TIMEFRAMES[tf], info=rs_info)      # fixed UTC clock hours, complete buckets only
     code, labels = segments.assign(candles, mode, h_start)
     vol = data.has_volume(candles)
     modes = [m for m in signals.ALL_MODES if signals.testable(m, vol)[0]]
-    cp = os.path.join(cache_dir, f"{tf}_{sym}_{mode}_utc_{len(candles)}_signals.pkl") if cache_dir else None
-    sigs = pickle.load(open(cp, "rb")) if cp and os.path.exists(cp) else None
-    cached = sigs is not None
-    if sigs is None:
-        sigs = signals.generate(candles, sym, modes, timeframe=tf)
-        if cp:
-            os.makedirs(cache_dir, exist_ok=True)
-            pickle.dump(sigs, open(cp, "wb"))
+    key, parts = cachekey.signal_key(candles, sym, tf, modes, signals.WINDOW, cachekey.strategy_identity(modes),
+                                     cachekey.sources_digest(cachekey.source_files()), cachekey.git_state())
+    entry = cachekey.load(cache_dir, tf, sym, key) if cache_dir else None
+    cached = entry is not None
+    cache_path = None
+    if entry is None:
+        sigs, sig_errors = signals.generate(candles, sym, modes, timeframe=tf)
+        if cache_dir:
+            cache_path = cachekey.save(cache_dir, tf, sym, key, parts, sigs, sig_errors)
+    else:
+        sigs, sig_errors = entry["signals"], entry["errors"]
+        cache_path = cachekey.path_for(cache_dir, tf, sym, key)
     sess_counts = signals.session_counts(candles, sigs, baseline.session_key)
     atr = baseline.atr_series(candles)
     cost_by = {sc: costs.get(sym, sc) for sc in costs.SCENARIOS}
@@ -101,6 +104,16 @@ def task(args):
     pool_rows = baseline.pools(candles, out, code, labels)
     cell_vals = {f: {sc: {b: {(sym,) + cell: out[f][sc][f"r_{b}"][rr] for cell, rr in pool_rows.items()}
                           for b in ("p", "o")} for sc in costs.SCENARIOS} for f in ("cs", "exec")}
+    sym_pool = {(sym,) + cell: rr for cell, rr in pool_rows.items()}
+    vkeys = {(f, sc, b): out[f][sc][f"r_{b}"] for f in ("cs", "exec") for sc in costs.SCENARIOS for b in ("p", "o")}
+    entry_row, exit_row = out["i"] + 1, out["exit"]
+    seq, unpaired = {}, 0
+    for m in modes:
+        raw_cnt, _n = baseline.raw_cell_counts(candles, sigs[m], sym, code, labels, bar_seconds=bs)
+        seq[m] = baseline.sequential_draws(sym_pool, raw_cnt, entry_row, exit_row, vkeys, f"{tf}|{m}", seed, n_rand,
+                                           symbol=sym)
+        seq[m].pop("rows", None)
+        unpaired += seq[m]["unpaired"]
     elig = np.concatenate(list(pool_rows.values())) if pool_rows else np.array([], int)
     rand_floor = {sc: {"floor_pct": float(100 * out["floor"][sc][elig].mean()) if elig.size else 0.0,
                        "collapse_pct": float(100 * out["floor_wide"][elig].mean()) if elig.size else 0.0,
@@ -111,7 +124,9 @@ def task(args):
             "rand_floor": rand_floor, "segments": labels, "signal_counts": {m: len(v) for m, v in sigs.items()},
             "session_counts": sess_counts, "gap_skipped": gap_skipped, "aligned_utc": (data.is_utc_aligned(candles, TIMEFRAMES[tf])
                                                            if TIMEFRAMES[tf] > 1 else True),
-            "cached_signals": cached, "trade_rows": n_rows, "seconds": round(time.time() - t0, 1)}
+            "cached_signals": cached, "cache_key": key, "cache_path": cache_path, "errors": sig_errors,
+            "resample": rs_info, "unpaired": unpaired, "seq": seq, "trade_rows": n_rows,
+            "seconds": round(time.time() - t0, 1)}
 
 
 def _merge_counts(rs, m, family, sc):
@@ -149,20 +164,25 @@ def main():
               "cells_tested": n_cells, "bonferroni_z": stats.bonferroni_z(n_cells), "t_bar": bar,
               "randomizations": a.randomizations, "seed": a.seed, "embargo_bars": segments.EMBARGO_BARS,
               "max_hold_bars": segments.MAX_HOLD, "freeze_date": holdout.FREEZE_DATE, "h4_alignment": data.ALIGNMENT,
-              "baseline_pairing": "symbol, side, entry-bar session, walk-forward window (calendar year)"}
+              "baseline_pairing": "symbol, side, entry-bar session, walk-forward window (calendar year); "
+                                  "same raw signal count per cell, then the one-position rule per symbol"}
     json.dump(prereg, open(os.path.join(a.out, "preregistered.json"), "w"), indent=1)
 
     raw = {s: json.load(open(os.path.join(a.data, f"{s}.json"))) for s in SYMBOLS}
     prep = holdout.prepare(raw, a.final_holdout, lock)
     t0 = time.time()
-    jobs = [(tf, s, prep["candles"][s], prep["mode"], prep["holdout_start"], a.cache, a.out) for tf in tfs for s in SYMBOLS]
+    jobs = [(tf, s, prep["candles"][s], prep["mode"], prep["holdout_start"], a.cache, a.out, a.randomizations, a.seed)
+            for tf in tfs for s in SYMBOLS]
     with ProcessPoolExecutor(max_workers=a.workers) as ex:
         results = list(ex.map(task, jobs))
 
     meta = {**prereg, "timeframes": tfs, "symbols": list(SYMBOLS), "mode": prep["mode"], "reserved_bars": prep["reserved"],
             "lock_file": lock, "tasks": [{k: r[k] for k in ("tf", "sym", "bars", "first", "last", "volume", "seconds",
-                                                             "cached_signals", "signal_counts", "trade_rows", "segments", "aligned_utc")}
+                                                             "cached_signals", "signal_counts", "trade_rows", "segments", "aligned_utc",
+                                                             "cache_key", "cache_path", "errors", "resample", "unpaired")}
                                          for r in results]}
+    status, status_reasons = runstatus.assess(meta["tasks"], [(tf, s) for tf in tfs for s in SYMBOLS])
+    meta["status"], meta["status_reasons"] = status, status_reasons
     summary = {"meta": meta, "cells": {}, "floor": {}, "session_labels": {}}
     for tf in tfs:
         rs = [r for r in results if r["tf"] == tf]
@@ -183,20 +203,17 @@ def main():
                           for f in ("cs", "exec")}
             vals = {f: {sc: {b: {c: arr for r in rs for c, arr in r["cell_vals"][f][sc][b].items()} for b in ("p", "o")}
                         for sc in costs.SCENARIOS} for f in ("cs", "exec")}
-            need = {}
-            for f in fam_trades:
-                for sc in costs.SCENARIOS:
-                    for c, k in Counter(evaluate.cells_of(fam_trades[f][sc])).items():
-                        need[c] = max(need.get(c, 0), k)
-            sizes = {c: len(v) for c, v in vals["cs"]["normal"]["p"].items()}
-            draws = baseline.draw_matrices(need, sizes, f"{tf}|{m}", a.seed, a.randomizations)
+            parts = [r["seq"][m] for r in rs]
+            base_n = baseline.summarize_counts(sum(p["n"] for p in parts), sum(p["raw"] for p in parts))
+            dists = {k: baseline.pooled(parts, k) for k in parts[0]["sums"]}
             cell = {"gap_skipped": sum(r["gap_skipped"][m] for r in rs),
                     "counts": {f: {sc: _merge_counts(rs, m, f, sc) for sc in costs.SCENARIOS} for f in ("cs", "exec")},
                     "closed_kept": {"signal_bar": sum(1 for t in fam_trades["exec"]["normal"] if t["sig_session"] == "closed"),
                                     "entry_bar": sum(1 for t in fam_trades["exec"]["normal"] if t["session"] == "closed"),
                                     "kept": len(fam_trades["exec"]["normal"])}}
             for f in ("cs", "exec"):
-                cell[f] = {sc: evaluate.cell_metrics(fam_trades[f][sc], vals[f][sc], draws, a.randomizations, a.seed,
+                cell[f] = {sc: evaluate.cell_metrics(fam_trades[f][sc], vals[f][sc],
+                                                     {b: dists[(f, sc, b)] for b in ("p", "o")}, base_n, a.seed,
                                                      f"{tf}|{m}|{f}|{sc}") for sc in costs.SCENARIOS}
             dec = cell["cs"][verdict.DECISION_COST]
             label, reasons = verdict.classify(dec["p"], dec["o"], bar)
@@ -207,8 +224,11 @@ def main():
     summary["meta"]["seconds_total"] = round(time.time() - t0, 1)
     json.dump(summary, open(os.path.join(a.out, "results.json"), "w"), indent=1, default=float)
     open(os.path.join(a.out, "report.md"), "w").write(report.render(summary))
-    print(f"done in {summary['meta']['seconds_total']}s -> {a.out}")
+    print(f"done in {summary['meta']['seconds_total']}s -> {a.out}; status {status}")
+    for why in status_reasons:
+        print(f"  {status}: {why}")
+    return runstatus.EXIT_CODE[status]
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

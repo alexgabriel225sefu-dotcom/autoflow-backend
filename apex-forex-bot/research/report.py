@@ -2,7 +2,7 @@
 pre-registered categories; nothing is described as performance."""
 import datetime as dt
 
-from research import costs, signals, verdict
+from research import costs, runstatus, signals, verdict
 
 
 def _f(x, p=3):
@@ -13,10 +13,21 @@ def _date(e):
     return dt.datetime.fromtimestamp(e, dt.timezone.utc).strftime("%Y-%m-%d")
 
 
+def _banner(meta):
+    st = meta.get("status", runstatus.COMPLETE)
+    if st == runstatus.COMPLETE:
+        return [f"**RUN STATUS: {st}.** No exception was raised by the indicators or by any strategy on any bar.", ""]
+    word = ("FAILED: do not use any number below" if st == runstatus.FAILED
+            else "INCOMPLETE: results were computed on fewer decisions than the report implies")
+    return [f"> **RUN STATUS: {word}.** Exit code {runstatus.EXIT_CODE[st]}.", ">",
+            *[f"> - {r}" for r in meta.get("status_reasons", [])], ""]
+
+
 def _header(meta):
     return [
         "# Strategy evaluation: research simulator",
         "",
+        *_banner(meta),
         f"Generated {dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}. "
         "**EXPLORATORY. Not a clean holdout. Not performance.**",
         "",
@@ -42,19 +53,28 @@ def _header(meta):
         "spread can change the 4 x spread stop floor (XAUUSD at stress), hence the stop, the hold time and which later "
         "signals are accepted; reported separately and NOT monotone by construction.",
         f"- H4 alignment: {meta['h4_alignment']}. Built from each bar's own timestamp, never from groups of four rows, so a "
-        "gap in the hourly data cannot shift a boundary. (v2-first used a 22:00 UTC offset, also time-based; replaced.) "
-        "Sunday-open and Friday-close blocks with fewer hourly bars are kept as shorter bars.",
-        "- Sessions are labelled twice: SIGNAL-bar session (the bar the strategy decided on) and ENTRY-bar session (the next "
-        "bar, where the fill happens). A signal read at 20:00 UTC is decided in New York and fills at 21:00, which the "
-        "mapping calls 'closed'. The baseline is paired on the entry-bar session.",
+        "gap in the hourly data cannot shift a boundary. Only COMPLETE four-hour buckets (all four hourly bars present) are "
+        "kept; a partial bucket (Sunday open, Friday close, a hole in the feed) is dropped and counted per symbol in the "
+        "Data section. These are H4 bars built from this feed on UTC clock hours: they are NOT the broker's H4 bars (a cTrader "
+        "H4 bar may be aligned to the broker's day or time zone), so H4 results cannot be compared bar for bar with the "
+        "real cTrader H4 chart.",
+        "- Sessions are labelled twice: SIGNAL-bar session (the label of the bar's OPEN time, the bar the strategy read) and "
+        "ENTRY-bar session (the next bar, where the fill happens). The strategies read the bar's CLOSE, so the decision "
+        "moment is the signal bar's open plus one bar, which is the open of the entry bar. The session gate of "
+        "session_breakout / opening_range judges that decision moment: an H1 bar opening at 20:00 UTC is decided at 21:00, "
+        "which the mapping calls 'closed', and is held. The baseline is paired on the entry-bar session.",
         "- Windows: consecutive, non-overlapping calendar years form ONE out-of-sample stream and every trade is counted once. "
         "No parameter is estimated in any window, so there is no train/test leakage by construction. Boundaries are still "
         "purged: a trade counts only if its whole hold window (<= 200 bars) is inside its window, and the first 200 bars of "
         "every window are embargoed. Trades dropped for that reason are counted below.",
-        "- Baseline: for each strategy, >= 2000 randomizations of random entries with the same count per symbol, side, "
-        "entry-bar session (apex.market.session on the entry bar hour) AND walk-forward window (calendar year), same exit rule. Reported as a distribution (mean, 2.5/97.5 "
-        "percentile). The same random entries are reused across cost scenarios, families and bounds (fixed seed). The interval of the "
-        "excess pairs a week-block bootstrap of the strategy with those randomizations.",
+        "- Baseline: for each strategy, >= 2000 randomizations of random entries. Each draws, per symbol, side, entry-bar "
+        "session (apex.market.session on the entry bar hour) and walk-forward window (calendar year), as many random "
+        "candidates as the strategy had RAW signals in that cell, then applies the SAME one-position rule as the "
+        "strategy (a candidate is skipped while an earlier accepted trade is still open), per symbol. Same exit rule. "
+        "Reported as a distribution (mean, 2.5/97.5 percentile) with its own random trade count shown next to the "
+        "strategy's. Which entries are accepted is fixed by the seed, the strategy's raw counts and the normal-scenario "
+        "hold intervals, so every cost scenario, family and bound is evaluated on the same accepted entries. The interval "
+        "of the excess pairs a week-block bootstrap of the strategy with those randomizations.",
         "- Positions still open when the data ends are marked at the last close and counted as censored; they are not "
         "part of any statistic and not silently dropped.",
         "",
@@ -84,7 +104,19 @@ def _data_table(meta):
     for t in meta["tasks"]:
         rows.append(f"| {t['tf']} | {t['sym']} | {t['bars']} | {_date(t['first'])} | {_date(t['last'])} | "
                     f"{'yes' if t['volume'] else 'no'} | {t['seconds']} |")
-    return rows + [""]
+    rows += [""]
+    h4 = [t for t in meta["tasks"] if t.get("resample")]
+    if h4:
+        rows += ["H4 buckets built from hourly bars on UTC clock hours (complete buckets only):", "",
+                 "| Symbol | Hourly bars | 4h slots | Kept (complete) | Dropped (partial) |", "|---|---|---|---|---|"]
+        for t in h4:
+            r = t["resample"]
+            rows.append(f"| {t['sym']} | {r['in_bars']} | {r['slots']} | {r['kept']} | {r['dropped_partial']} |")
+        rows += [""]
+    err = [t for t in meta["tasks"] if (t.get("errors") or {}).get("indicator_errors")
+           or (t.get("errors") or {}).get("strategy_errors")]
+    rows += ["Signal-generation exceptions: " + ("none." if not err else "see the run status banner."), ""]
+    return rows
 
 
 def _cost_table():
@@ -133,24 +165,28 @@ def _floor(summary, tf):
 
 def _baseline_table(summary, tf):
     rows = [f"## {tf}: baseline distribution (cost sensitivity, adverse; mean R of >= 2000 randomizations paired on "
-            "symbol, side, entry session and year)", "",
-            "| Strategy | Baseline p: mean [2.5, 97.5] | Strategy mean R p | Baseline o: mean [2.5, 97.5] | Strategy mean R o |",
-            "|---|---|---|---|---|"]
+            "symbol, side, entry session and year, one-position rule)", "",
+            "| Strategy | Baseline p: mean [2.5, 97.5] | Strategy mean R p | Baseline o: mean [2.5, 97.5] | Strategy mean R o "
+            "| Strategy trades | Baseline trades (mean, min-max) |",
+            "|---|---|---|---|---|---|---|"]
     for m in signals.ALL_MODES:
         c = summary["cells"].get(f"{tf}|{m}")
         if c and "cs" in c and c["cs"]["adverse"]["n"]:
             d = c["cs"]["adverse"]
             bp, bo = d["p"]["baseline"], d["o"]["baseline"]
             rows.append(f"| {m} | {_f(bp['mean'])} [{_f(bp['p2_5'])}, {_f(bp['p97_5'])}] | {_f(d['p']['strategy_mean'])} | "
-                        f"{_f(bo['mean'])} [{_f(bo['p2_5'])}, {_f(bo['p97_5'])}] | {_f(d['o']['strategy_mean'])} |")
+                        f"{_f(bo['mean'])} [{_f(bo['p2_5'])}, {_f(bo['p97_5'])}] | {_f(d['o']['strategy_mean'])} | "
+                        f"{d['n']} | {bp['trades_mean']:.0f} ({bp['trades_min']}-{bp['trades_max']}) |")
     return rows + [""]
 
 
 def _sessions(summary, tf):
     rows = [f"## {tf}: session of the signal bar vs the entry bar", "",
             "Signals = every as-if-flat signal. 'Closed' per apex.market.session. A strategy with a real session gate "
-            "(session_breakout, opening_range) must have ZERO signals on a closed SIGNAL bar; its closed ENTRY bars are "
-            "signals read at 20:00 UTC that fill at 21:00.", "",
+            "(session_breakout, opening_range) judges the DECISION MOMENT, which is the open of the entry bar, so it must have "
+            "ZERO kept trades on a closed ENTRY bar. The few raw signals it still shows on a closed entry bar are signals whose "
+            "next bar is not contiguous (weekend or feed gap); they are skipped and never become trades. The closed "
+            "SIGNAL-bar column labels the bar's open time and is descriptive only.", "",
             "| Strategy | Signals | Closed signal bar | Closed entry bar | Kept trades: closed signal bar | Kept trades: closed entry bar |",
             "|---|---|---|---|---|---|"]
     for m in signals.ALL_MODES:

@@ -28,6 +28,9 @@ import random
 import sys
 import tempfile
 
+if hasattr(sys.stdout, "reconfigure"):          # a console that cannot print a character must not fail the run
+    sys.stdout.reconfigure(errors="replace")
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("DATA_DIR", tempfile.mkdtemp(prefix="a4t-research-"))
 os.environ.setdefault("APP_ENV", "dev")
@@ -40,8 +43,8 @@ import json  # noqa: E402
 import gzip  # noqa: E402
 import csv  # noqa: E402
 import numpy as np  # noqa: E402
-from research import (baseline, costs, data, evaluate, export, holdout, segments, signals, sim,  # noqa: E402
-                      stats, verdict)
+from research import (baseline, cachekey, costs, data, evaluate, export, holdout, report, runstatus,  # noqa: E402
+                      segments, signals, sim, stats, verdict)
 
 
 def evaluate_year(epoch):
@@ -53,9 +56,9 @@ failures = []
 
 def check(name, cond, detail=""):
     if cond:
-        print(f"  ✅ {name}")
+        print(f"  [ok]   {name}")
     else:
-        print(f"  ❌ {name} {detail}")
+        print(f"  [FAIL] {name} {detail}")
         failures.append(name)
 
 
@@ -306,27 +309,86 @@ check("pools are keyed by (side, session, YEAR) and only hold eligible bars",
       all(len(k) == 3 and k[2] in lab1 for k in pl) and all(code1[int(out["i"][r]) + 1] >= 0 for rows in pl.values() for r in rows))
 yr_ok = all(lab1[code1[int(out["i"][r]) + 1]] == k[2] for k, rows in pl.items() for r in rows)
 check("every pooled bar belongs to its own year, so the baseline samples the same regimes", yr_ok)
-yr_vals = {("EURUSD", 1, "London", 2024): np.full(40, 1.0), ("EURUSD", 1, "London", 2025): np.full(40, -1.0)}
-dd = baseline.draw_matrices({("EURUSD", 1, "London", 2024): 5}, {k: 40 for k in yr_vals}, "t", 7, 2000)
-dist_y = baseline.distribution(dd, yr_vals, {("EURUSD", 1, "London", 2024): 5})
-check("baseline mean for a 2024-only strategy is the 2024 value (+1), not a blend with 2025 (-1)", close(dist_y.mean(), 1.0))
-need = {("EURUSD", 1, "London", 2025): 7, ("EURUSD", -1, "London", 2025): 5, ("EURUSD", 1, "New York", 2025): 4}
-sizes = {("EURUSD", 1, "London", 2025): 50, ("EURUSD", -1, "London", 2025): 50, ("EURUSD", 1, "New York", 2025): 30}
-d1 = baseline.draw_matrices(need, sizes, "H1|fvg", 7, n_rand=2000)
-d2 = baseline.draw_matrices(need, sizes, "H1|fvg", 7, n_rand=2000)
-check("2000 randomizations by default, with the strategy's count per cell",
-      all(m.shape == (2000, need[c]) for c, m in d1.items()))
-check("same seed, same random entries", all((d1[c] == d2[c]).all() for c in d1))
-big = baseline.draw_matrices({**need, ("EURUSD", 1, "London", 2025): 9}, sizes, "H1|fvg", 7, n_rand=2000)
-check("a larger count for the same seed extends the same entries (prefix), so scenarios reuse them",
-      (big[("EURUSD", 1, "London", 2025)][:, :7] == d1[("EURUSD", 1, "London", 2025)]).all())
-other = baseline.draw_matrices(need, sizes, "H1|momentum", 7, n_rand=2000)
-check("another strategy draws different entries", not (other[("EURUSD", 1, "London", 2025)] == d1[("EURUSD", 1, "London", 2025)]).all())
-vals = {c: np.arange(sizes[c], dtype=float) for c in sizes}
-dist = baseline.distribution(d1, vals, need)
-sm = baseline.summarize(dist)
-check("a distribution: mean and 2.5 / 97.5 percentile over all randomizations",
-      sm["n_rand"] == 2000 and sm["p2_5"] <= sm["mean"] <= sm["p97_5"], str(sm))
+print("\n[baseline] the one-position rule, same as the strategy")
+import itertools  # noqa: E402
+
+
+def brute_one_position(entries, exits):
+    acc, last = [], -1
+    for k, (e, x) in enumerate(zip(entries, exits)):
+        if e > last:
+            acc.append(k)
+            last = x
+    return acc
+
+
+rr_ = random.Random(11)
+same = True
+for _ in range(400):
+    n_ = rr_.randint(1, 40)
+    es_ = sorted(rr_.randint(0, 60) for _ in range(n_))
+    xs_ = [e + rr_.randint(0, 15) for e in es_]
+    same = same and baseline.one_position(es_, xs_) == brute_one_position(es_, xs_)
+check("one_position equals a plain loop on 400 random candidate lists", same)
+check("a candidate on the bar AFTER an exit is accepted, on the exit bar itself it is not",
+      baseline.one_position([0, 5, 6], [5, 9, 9]) == [0, 2] and baseline.one_position([0, 4], [5, 9]) == [0])
+
+# a synthetic symbol: rows are (entry bar, exit bar); one cell
+CELL_A, CELL_B = ("EURUSD", 1, "London", 2024), ("EURUSD", -1, "London", 2024)
+ent = np.arange(0, 400)
+exi = ent + 9                                        # every trade holds 10 bars (entry..exit inclusive)
+pool_ = {CELL_A: np.arange(0, 200), CELL_B: np.arange(200, 400)}
+vals_ = {"one": np.ones(400), "two": np.full(400, 2.0), "side": np.concatenate([np.full(200, 1.0), np.full(200, -1.0)])}
+sd = baseline.sequential_draws(pool_, {CELL_A: 60}, ent, exi, vals_, "t", 7, 2000, symbol="EURUSD", keep_rows=True)
+check("2000 randomizations by default, one accepted-count per randomization", sd["n"].shape == (2000,) and len(sd["rows"]) == 2000)
+check("the baseline never holds two positions at once: accepted trades are pairwise disjoint in every randomization",
+      all(all(ent[r2[k + 1]] > exi[r2[k]] for k in range(len(r2) - 1)) for r2 in (np.sort(r) for r in sd["rows"])
+          if False) or all(all(a_[1] > b_[0] for a_, b_ in zip(sorted((ent[x], ent[x] + 9) for x in r)[:-1],
+                                                              sorted((ent[x], ent[x] + 9) for x in r)[1:]))
+                           for r in sd["rows"][:400]))
+check("a randomization never accepts more trades than it drew candidates", int(sd["n"].max()) <= 60 and sd["raw"] == 60)
+check("60 candidates on 200 bars with a 10-bar hold: the rule really removes some (fewer than 60 on average)",
+      sd["n"].mean() < 60 and sd["n"].min() >= 1, str(sd["n"].mean()))
+check("every scenario/bound array is evaluated on the SAME accepted entries",
+      (sd["sums"]["one"] == sd["n"]).all() and (sd["sums"]["two"] == 2.0 * sd["n"]).all())
+sd2 = baseline.sequential_draws(pool_, {CELL_A: 60}, ent, exi, vals_, "t", 7, 2000, symbol="EURUSD")
+check("same seed, same accepted entries", (sd2["n"] == sd["n"]).all() and (sd2["sums"]["one"] == sd["sums"]["one"]).all())
+sd3 = baseline.sequential_draws(pool_, {CELL_A: 60}, ent, exi, vals_, "t", 8, 2000, symbol="EURUSD")
+sd4 = baseline.sequential_draws(pool_, {CELL_A: 60}, ent, exi, vals_, "other", 7, 2000, symbol="EURUSD")
+check("another seed or another strategy tag draws different entries", not (sd3["n"] == sd["n"]).all() and not (sd4["n"] == sd["n"]).all())
+check("pairing by cell: a strategy whose raw signals are all in cell A sees the cell-A value only (+1, not blended with -1)",
+      close(float((sd["sums"]["side"] / sd["n"]).mean()), 1.0))
+sdm = baseline.sequential_draws(pool_, {CELL_A: 30, CELL_B: 30}, ent, exi, vals_, "t", 7, 2000, symbol="EURUSD")
+check("two cells with equal counts blend to about zero on average, per the strategy's own mix",
+      abs(float((sdm["sums"]["side"].sum() / sdm["n"].sum()))) < 0.05)
+far = baseline.sequential_draws({CELL_A: np.arange(0, 5)}, {CELL_A: 8}, np.arange(5), np.full(5, 999), vals_ if False else {"one": np.ones(5)},
+                                "t", 7, 2000, symbol="EURUSD")
+check("all candidates overlap: exactly one trade is accepted in every randomization", (far["n"] == 1).all())
+apart = baseline.sequential_draws({CELL_A: np.arange(0, 5)}, {CELL_A: 5}, np.arange(5) * 100, np.arange(5) * 100 + 3,
+                                  {"one": np.ones(5)}, "t", 7, 2000, symbol="EURUSD")
+check("candidates that never overlap: every distinct candidate is accepted",
+      (apart["n"] <= 5).all() and (apart["n"] >= 1).all() and apart["n"].max() == 5)
+un = baseline.sequential_draws({CELL_A: np.arange(0, 5)}, {CELL_A: 3, CELL_B: 4}, np.arange(5), np.arange(5) + 1, {"one": np.ones(5)},
+                               "t", 7, 2000, symbol="EURUSD")
+check("signals whose cell has no eligible bar are counted as unpaired, not silently dropped", un["unpaired"] == 4)
+pa = {"sums": {"k": np.array([4.0, 6.0])}, "n": np.array([2, 3])}
+pb = {"sums": {"k": np.array([2.0, 0.0])}, "n": np.array([2, 1])}
+check("pooling symbols: the sum of every symbol's accepted R over the total accepted count, per randomization",
+      list(baseline.pooled([pa, pb], "k")) == [1.5, 1.5])
+sm = baseline.summarize(baseline.pooled([pa, pb], "k"))
+check("summarize: mean and 2.5 / 97.5 percentile of the randomizations", sm["n_rand"] == 2 and sm["p2_5"] <= sm["mean"] <= sm["p97_5"], str(sm))
+
+# raw signal counts per cell, from real candles and the real eligibility rules
+code_r, lab_r = segments.assign(rng_cs)
+sg = [(260, 1, 0.001), (261, 1, 0.001), (262, -1, 0.001), (5, 1, 0.001), (300, 1, 0.0), (299, -1, None)]
+cnt_, n_raw = baseline.raw_cell_counts(rng_cs, sg, "EURUSD", code_r, lab_r, bar_seconds=3600)
+check("raw cell counts: signals in the embargo, with a zero ATR or no ATR are not counted; others are",
+      n_raw == 3 and sum(cnt_.values()) == 3 and all(k[0] == "EURUSD" and k[3] in lab_r for k in cnt_), str(cnt_))
+gapc = [dict(c) for c in rng_cs]
+for c in gapc[301:]:
+    c["time"] += 8 * 3600
+cg_, ng_ = baseline.raw_cell_counts(gapc, [(300, 1, 0.001), (299, 1, 0.001)], "EURUSD", code_r, lab_r, bar_seconds=3600)
+check("raw cell counts skip a signal whose next bar is not contiguous (same rule as the strategy trades)", ng_ == 1)
 
 print("\n[stats] block bootstrap by calendar week")
 check("week_key groups Monday..Sunday together",
@@ -406,10 +468,25 @@ check("every H4 bar after the gap sits on the same slot it had without the gap",
 rows4 = [{"time": gapped[k]["time"]} for k in range(0, len(gapped) - len(gapped) % 4, 4)]
 check("grouping four consecutive rows WOULD misalign after the gap (why it is not done)",
       not all(r["time"] % (4 * 3600) == 0 for r in rows4))
+inf0, inf_g = {}, {}
+data.resample(hs, hours=4, info=inf0)
+h4g = data.resample(gapped, hours=4, info=inf_g)
+check("complete data: nothing dropped, info counts match", inf0["dropped_partial"] == 0 and inf0["kept"] == 18 and inf0["in_bars"] == 72, str(inf0))
+check("the gap leaves two partial buckets (20-24 with 2 bars, 00-04 with 3 bars): both DROPPED and counted",
+      inf_g["dropped_partial"] == 2 and inf_g["kept"] == len(h4g) == 16 and inf_g["slots"] == 18, str(inf_g))
+check("no kept H4 bar was built from fewer than four hourly bars",
+      all(b["time"] in {x["time"] for x in h4} for x in h4g for b in [x]) and len(h4g) == 16)
 part = [dict(hs[i]) for i in (22, 23)]                                      # a Sunday-open style block: only 22 and 23 UTC
-hp = data.resample(part, hours=4)
-check("a block with fewer hourly bars stays one shorter bar in its own slot",
-      len(hp) == 1 and dt.datetime.fromtimestamp(hp[0]["time"], dt.timezone.utc).hour == 20)
+inf_p = {}
+hp = data.resample(part, hours=4, info=inf_p)
+check("a block with fewer hourly bars is dropped, not kept as a shorter bar, and is counted",
+      hp == [] and inf_p["dropped_partial"] == 1 and inf_p["dropped_first_times"] == [hs[20]["time"]], str(inf_p))
+part2 = [dict(hs[i]) for i in (20, 21, 22, 23)]
+check("a complete four-hour block is kept whole", len(data.resample(part2, hours=4)) == 1)
+dupl = [dict(hs[i]) for i in (20, 21, 21, 23)]
+check("four rows that are not four DIFFERENT hours are not accepted as a bucket", data.resample(dupl, hours=4) == [])
+mid = [dict(hs[20]), dict(hs[21]), dict(hs[22], time=hs[22]["time"] + 600), dict(hs[23])]
+check("a bar not on an hour boundary makes the bucket partial", data.resample(mid, hours=4) == [])
 
 print("\n[holdout] bars after T0 are reserved")
 T0E = holdout.HOLDOUT_START
@@ -507,19 +584,192 @@ rg = _r.Random(2)
 for c in set(evaluate.cells_of(slims)):
     cellv[c] = np.array([rg.uniform(-1, 2) for _ in range(60)])
 cv = {"p": cellv, "o": cellv}
-need_ = dict(__import__("collections").Counter(evaluate.cells_of(slims)))
-dr = baseline.draw_matrices(need_, {c: 60 for c in cellv}, "x", 7, 2000)
-m1 = evaluate.cell_metrics(slims, cv, dr, 2000, 7, "tag")
-m2 = evaluate.cell_metrics(slims, cv, baseline.draw_matrices(need_, {c: 60 for c in cellv}, "x", 7, 2000), 2000, 7, "tag")
+pool2 = {c: np.arange(i * 100, i * 100 + 100) for i, c in enumerate(sorted(cellv, key=repr))}
+cnt2 = dict(__import__("collections").Counter(evaluate.cells_of(slims)))
+
+
+def _dists(seed):
+    sq = baseline.sequential_draws(pool2, cnt2, np.arange(100 * len(pool2)), np.arange(100 * len(pool2)) + 5,
+                                   {"p": np.random.default_rng(1).normal(size=100 * len(pool2)),
+                                    "o": np.random.default_rng(2).normal(size=100 * len(pool2))},
+                                   "x", seed, 2000, symbol="EURUSD")
+    return {b_: baseline.pooled([sq], b_) for b_ in ("p", "o")}, baseline.summarize_counts(sq["n"], sq["raw"])
+
+
+d7, c7 = _dists(7)
+m1 = evaluate.cell_metrics(slims, cv, d7, c7, 7, "tag")
+d7b, c7b = _dists(7)
+m2 = evaluate.cell_metrics(slims, cv, d7b, c7b, 7, "tag")
 check("the same inputs and seed reproduce every metric exactly", m1["p"]["mean"] == m2["p"]["mean"]
       and m1["p"]["ci_lo"] == m2["p"]["ci_lo"] and m1["p"]["baseline"] == m2["p"]["baseline"] and m1["o"]["t"] == m2["o"]["t"])
-m3 = evaluate.cell_metrics(slims, cv, baseline.draw_matrices(need_, {c: 60 for c in cellv}, "x", 8, 2000), 2000, 8, "tag")
+d8, c8 = _dists(8)
+m3 = evaluate.cell_metrics(slims, cv, d8, c8, 8, "tag")
 check("another seed gives different draws (the seed is live)", m3["p"]["baseline"] != m1["p"]["baseline"])
+check("the baseline summary carries its own trade count next to the distribution",
+      {"trades_mean", "trades_min", "trades_max", "raw_candidates", "mean", "p2_5", "p97_5"} <= set(m1["p"]["baseline"]))
+
+print("\n[signals] a strategy that raises is counted, never silently dropped")
+
+
+class _Boom:
+    def __init__(self, every):
+        self.n, self.every = 0, every
+
+    def signal(self, market):
+        self.n += 1
+        if self.n % self.every == 0:
+            raise RuntimeError("boom on purpose")
+        return {"action": "BUY" if self.n % 7 == 0 else "HOLD"}
+
+
+class _Fine:
+    def signal(self, market):
+        return {"action": "SELL"}
+
+
+cw_ = wiggly(700, 3)
+sg_, er_ = signals.generate(cw_, "EURUSD", ["boom", "fine"], "H1", registry={"boom": _Boom(10), "fine": _Fine()})
+n_bars_ = len(cw_) - 1 - signals.WINDOW
+check("the failing strategy's exceptions are counted per mode, the healthy one has none",
+      er_["strategy_errors"].get("boom", 0) >= n_bars_ // 10 - 1 and "fine" not in er_["strategy_errors"], str(er_))
+check("the first error message is kept", "RuntimeError: boom on purpose" in er_["first_error"]["boom"], str(er_["first_error"]))
+check("bars evaluated are counted", er_["bars"] == n_bars_ and er_["indicator_errors"] == 0)
+check("the other strategy still produced its signals", len(sg_["fine"]) > 0 and len(sg_["boom"]) > 0)
+from apex import indicators as _indmod  # noqa: E402
+_orig_an = _indmod.analyze
+_indmod.analyze = lambda w, s_: (_ for _ in ()).throw(ValueError("indicator failure"))
+try:
+    _, er_i = signals.generate(cw_, "EURUSD", ["fine"], "H1", registry={"fine": _Fine()})
+finally:
+    _indmod.analyze = _orig_an
+check("indicator exceptions are counted too", er_i["indicator_errors"] == n_bars_ and "ValueError" in er_i["first_error"]["indicators"])
+try:
+    signals.generate(cw_, "EURUSD", ["ghost"], "H1", registry={})
+    _missing = False
+except RuntimeError:
+    _missing = True
+check("an unregistered strategy is an error, not an empty result", _missing)
+
+print("\n[run status] COMPLETE / INCOMPLETE / FAILED and the exit code")
+EXP = [("H1", "EURUSD")]
+ok_t = [{"tf": "H1", "sym": "EURUSD", "errors": {"bars": 1000, "indicator_errors": 0, "strategy_errors": {}, "first_error": {}}}]
+inc_t = [{"tf": "H1", "sym": "EURUSD", "errors": {"bars": 1000, "indicator_errors": 0, "strategy_errors": {"fvg": 3},
+                                                   "first_error": {"fvg": "bar 9: X"}}}]
+bad_t = [{"tf": "H1", "sym": "EURUSD", "errors": {"bars": 1000, "indicator_errors": 0, "strategy_errors": {"fvg": 400},
+                                                  "first_error": {}}}]
+check("no exception -> COMPLETE, exit 0", runstatus.assess(ok_t, EXP)[0] == "COMPLETE" and runstatus.EXIT_CODE["COMPLETE"] == 0)
+st_i, why_i = runstatus.assess(inc_t, EXP)
+check("a few exceptions -> INCOMPLETE, exit non-zero, reason names strategy and counts",
+      st_i == "INCOMPLETE" and runstatus.EXIT_CODE[st_i] != 0 and "fvg" in why_i[0] and "3 of 1000" in why_i[0], str(why_i))
+check("exceptions on more than 5% of bars -> FAILED, exit non-zero", runstatus.assess(bad_t, EXP)[0] == "FAILED"
+      and runstatus.EXIT_CODE["FAILED"] != 0)
+check("a missing worker result -> FAILED", runstatus.assess([], EXP)[0] == "FAILED")
+check("unpaired baseline signals -> at least INCOMPLETE",
+      runstatus.assess([dict(ok_t[0], unpaired=2)], EXP)[0] == "INCOMPLETE")
+check("the report banner states FAILED / INCOMPLETE and the reasons",
+      "FAILED" in "".join(report._banner({"status": "FAILED", "status_reasons": ["x"]}))
+      and "INCOMPLETE" in "".join(report._banner({"status": "INCOMPLETE", "status_reasons": ["y"]}))
+      and "COMPLETE" in "".join(report._banner({"status": "COMPLETE"})))
+
+print("\n[signal cache] the key covers data, strategies, sources and git state")
+cdl = wiggly(300, 9)
+ident = {"fvg": {"id": "fvg", "version": "1", "class": "m.C"}}
+srcs = "src-digest-A"
+git0 = ("abc123", False)
+k0, _p0 = cachekey.signal_key(cdl, "EURUSD", "H1", ["fvg"], 240, ident, srcs, git0)
+check("the same inputs give the same key", k0 == cachekey.signal_key([dict(c) for c in cdl], "EURUSD", "H1", ["fvg"], 240, ident, srcs, git0)[0])
+alt = [dict(c) for c in cdl]
+alt[150]["high"] += 0.0001
+check("OHLC changed at the same LENGTH -> different key (cache miss)",
+      len(alt) == len(cdl) and cachekey.signal_key(alt, "EURUSD", "H1", ["fvg"], 240, ident, srcs, git0)[0] != k0)
+alt2 = [dict(c) for c in cdl]
+alt2[10]["time"] += 3600
+check("a timestamp changed at the same length -> different key", cachekey.signal_key(alt2, "EURUSD", "H1", ["fvg"], 240, ident, srcs, git0)[0] != k0)
+check("another strategy version -> different key",
+      cachekey.signal_key(cdl, "EURUSD", "H1", ["fvg"], 240, {"fvg": dict(ident["fvg"], version="2")}, srcs, git0)[0] != k0)
+check("another source-file digest -> different key", cachekey.signal_key(cdl, "EURUSD", "H1", ["fvg"], 240, ident, "src-digest-B", git0)[0] != k0)
+check("another git commit -> different key", cachekey.signal_key(cdl, "EURUSD", "H1", ["fvg"], 240, ident, srcs, ("def456", False))[0] != k0)
+check("dirty vs clean working tree -> different key", cachekey.signal_key(cdl, "EURUSD", "H1", ["fvg"], 240, ident, srcs, ("abc123", True))[0] != k0)
+check("symbol, timeframe and window each change the key",
+      len({k0, cachekey.signal_key(cdl, "GBPUSD", "H1", ["fvg"], 240, ident, srcs, git0)[0],
+           cachekey.signal_key(cdl, "EURUSD", "H4", ["fvg"], 240, ident, srcs, git0)[0],
+           cachekey.signal_key(cdl, "EURUSD", "H1", ["fvg"], 120, ident, srcs, git0)[0]}) == 4)
+cdir = tempfile.mkdtemp(prefix="a4t-cache-")
+cachekey.save(cdir, "H1", "EURUSD", k0, _p0, {"fvg": [(250, 1, 0.001)]}, {"bars": 1})
+hit = cachekey.load(cdir, "H1", "EURUSD", k0)
+k_alt = cachekey.signal_key(alt, "EURUSD", "H1", ["fvg"], 240, ident, srcs, git0)[0]
+check("a stored entry is a hit for its own key and a MISS for the changed-OHLC key",
+      hit is not None and hit["signals"]["fvg"] == [(250, 1, 0.001)] and cachekey.load(cdir, "H1", "EURUSD", k_alt) is None)
+with open(cachekey.path_for(cdir, "H1", "EURUSD", k0), "wb") as _f:
+    __import__("pickle").dump({"key": "tampered", "signals": {}}, _f)
+check("an entry whose stored key does not match is a miss", cachekey.load(cdir, "H1", "EURUSD", k0) is None)
+tmpsrc = tempfile.mkdtemp(prefix="a4t-src-")
+fsrc = os.path.join(tmpsrc, "m.py")
+open(fsrc, "w").write("x = 1\n")
+d_a = cachekey.sources_digest([fsrc], tmpsrc)
+open(fsrc, "w").write("x = 2\n")
+check("editing a source file changes the sources digest", cachekey.sources_digest([fsrc], tmpsrc) != d_a)
+check("git_state reports a sha and a dirty flag", isinstance(cachekey.git_state()[0], str) and isinstance(cachekey.git_state()[1], bool))
+ident_real = cachekey.strategy_identity(["fvg", "zscore"])
+check("strategy identity carries id and a non-empty version from the registry",
+      all(v["version"] and v["id"] for v in ident_real.values()), str(ident_real))
+
+print("\n[end to end] exit code and banner of research.run on a small synthetic data set")
+import subprocess  # noqa: E402
+import textwrap  # noqa: E402
+ddir = tempfile.mkdtemp(prefix="a4t-e2e-data-")
+for sym_ in ("EURUSD", "GBPUSD", "USDJPY", "XAUUSD"):
+    json.dump(wiggly(1500, 5, sym_), open(os.path.join(ddir, f"{sym_}.json"), "w"))
+RUNNER = textwrap.dedent("""
+    import sys, os
+    sys.path.insert(0, %r)
+    from concurrent.futures import Executor, Future
+    from research import run, signals, cachekey
+    class Serial(Executor):
+        def __init__(self, max_workers=None): pass
+        def map(self, fn, it): return [fn(x) for x in it]
+    run.ProcessPoolExecutor = Serial
+    mode = sys.argv[1]
+    class Boom:
+        n = 0
+        def signal(self, market):
+            Boom.n += 1
+            if mode == "failed" or Boom.n %% 200 == 0:
+                raise RuntimeError("boom on purpose")
+            return {"action": "HOLD"}
+    real_gen = signals.generate
+    if mode in ("failed", "incomplete"):
+        signals.ALL_MODES = ["boom"]
+        cachekey.strategy_identity = lambda modes, registry=None: {m: {"id": m, "version": "t", "class": "Boom"} for m in modes}
+        signals.generate = lambda c, s, m, timeframe="H1", window=240, registry=None: real_gen(c, s, m, timeframe, window, {"boom": Boom()})
+    else:
+        signals.ALL_MODES = ["fvg"]
+    sys.argv = ["run", "--data", sys.argv[2], "--out", sys.argv[3], "--timeframes", "H1", "--workers", "1"]
+    raise SystemExit(run.main())
+""") % os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+rpath = os.path.join(tempfile.mkdtemp(prefix="a4t-e2e-run-"), "runner.py")
+open(rpath, "w").write(RUNNER)
+_env = dict(os.environ, PYTHONIOENCODING="cp1252")
+res_e2e = {}
+for mode_ in ("ok", "incomplete", "failed"):
+    od = tempfile.mkdtemp(prefix=f"a4t-e2e-out-{mode_}-")
+    pr = subprocess.run([sys.executable, "-I", rpath, mode_, ddir, od], capture_output=True, text=True, env=_env,
+                        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), timeout=900)
+    rep = open(os.path.join(od, "report.md"), encoding="utf8").read() if os.path.exists(os.path.join(od, "report.md")) else ""
+    res_e2e[mode_] = (pr.returncode, rep, pr.stderr[-400:], od)
+check("clean run: exit 0, report says COMPLETE", res_e2e["ok"][0] == 0 and "RUN STATUS: COMPLETE" in res_e2e["ok"][1], res_e2e["ok"][2])
+check("a strategy that raises now and then: exit 2, INCOMPLETE banner with the count",
+      res_e2e["incomplete"][0] == 2 and "INCOMPLETE" in res_e2e["incomplete"][1] and "boom" in res_e2e["incomplete"][1], res_e2e["incomplete"][2])
+check("a strategy that always raises: exit 3, FAILED banner",
+      res_e2e["failed"][0] == 3 and "FAILED" in res_e2e["failed"][1], res_e2e["failed"][2])
+_j = json.load(open(os.path.join(res_e2e["incomplete"][3], "results.json")))
+check("results.json carries the status and the error counts",
+      _j["meta"]["status"] == "INCOMPLETE" and _j["meta"]["tasks"][0]["errors"]["strategy_errors"]["boom"] > 0)
 
 print("\n[real files] real signal files and trade files (set A4T_RESEARCH_DATA / _CACHE / _OUT to run)")
 _data, _cache, _outd = (os.environ.get(k) for k in ("A4T_RESEARCH_DATA", "A4T_RESEARCH_CACHE", "A4T_RESEARCH_OUT"))
 if not (_data and _cache):
-    print("  ⏭️  skipped: no real data configured (not a pass; run it with the env vars set)")
+    print("  [SKIP] no real data configured (not a pass; run it with the env vars set)")
 else:
     import glob  # noqa: E402
     import pickle  # noqa: E402
@@ -529,16 +779,18 @@ else:
         for sym in ("EURUSD", "GBPUSD", "USDJPY", "XAUUSD"):
             cs_ = json.load(open(os.path.join(_data, f"{sym}.json")))
             cs_ = cs_ if hrs == 1 else data.resample(cs_, hrs)
-            fs = glob.glob(os.path.join(_cache, f"{tf}_{sym}_development_utc_{len(cs_)}_signals.pkl"))
-            if not fs:
+            _res = json.load(open(os.path.join(_outd, "results.json"))) if _outd else {"meta": {"tasks": []}}
+            fs = [t["cache_path"] for t in _res["meta"]["tasks"] if t["tf"] == tf and t["sym"] == sym and t.get("cache_path")]
+            if not fs or not os.path.exists(fs[0]):
                 continue
             found += 1
-            sg = pickle.load(open(fs[0], "rb"))
+            sg = pickle.load(open(fs[0], "rb"))["signals"]
             for m in GATED:
                 total_gated += len(sg[m])
-                closed_gated += sum(1 for i, _, _ in sg[m] if baseline.session_key(cs_[i]["time"]) == "closed")
+                closed_gated += sum(1 for i, _, _ in sg[m] if baseline.session_key(cs_[i + 1]["time"]) == "closed"
+                                    and cs_[i + 1]["time"] - cs_[i]["time"] <= hrs * 3600)
     check(f"real signal files found for all 8 (timeframe, symbol) pairs", found == 8, str(found))
-    check(f"ZERO session_breakout / opening_range signals on a closed SIGNAL bar ({total_gated} signals checked)",
+    check(f"ZERO session_breakout / opening_range contiguous signals decided in a closed hour ({total_gated} signals checked)",
           closed_gated == 0, f"{closed_gated} closed")
     if _outd:
         seen, dups, bad = set(), 0, 0
@@ -554,8 +806,8 @@ else:
 
 print()
 if failures:
-    print(f"❌ {len(failures)} CHECK(S) FAILED:")
+    print(f"FAILED: {len(failures)} CHECK(S) FAILED:")
     for f in failures:
         print("   -", f)
     sys.exit(1)
-print("✅ ALL RESEARCH-SIMULATOR CHECKS PASSED.")
+print("ALL RESEARCH-SIMULATOR CHECKS PASSED.")

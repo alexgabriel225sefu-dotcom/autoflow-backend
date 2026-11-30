@@ -1,7 +1,6 @@
 """Turn the kept (eligible) trades into the numbers the report and the verdict use."""
 import datetime as dt
 import zlib
-from collections import Counter
 
 import numpy as np
 
@@ -46,16 +45,19 @@ def _breakdown(excess, trades):
     return out
 
 
-def cell_metrics(trades, cell_values, draws, n_boot, seed, tag):
+def cell_metrics(trades, cell_values, dists, base_counts, seed, tag):
     """trades: kept slim trades pooled over symbols, for ONE cost scenario.
-    cell_values: {bound: {cell: array}} baseline outcomes per (symbol, side, session).
-    draws: the shared random-entry index matrices (same for every scenario and bound)."""
+    cell_values: {bound: {cell: array}} baseline outcomes per (symbol, side, session, year),
+                 used only for the descriptive per-trade excess.
+    dists: {bound: array} the baseline distribution, one mean R per randomization, from the
+           one-position paired baseline (research.baseline.sequential_draws), the same accepted
+           entries for every scenario and bound.
+    base_counts: baseline.summarize_counts(...) of those randomizations."""
     n = len(trades)
     amb = np.array([t["amb"] for t in trades], bool)
     out = {"n": n, "amb_n": int(amb.sum()), "amb_pct": (100.0 * amb.sum() / n) if n else 0.0,
            "floor_pct": (100.0 * np.mean([t["floor"] for t in trades])) if n else 0.0}
     cells, weeks = cells_of(trades), [t["week"] for t in trades]
-    counts = dict(Counter(cells))
     for b in BOUNDS:
         if n == 0:
             out[b] = {"n": 0, "mean": 0.0, "ci_lo": 0.0, "ci_hi": 0.0, "se": 0.0, "t": 0.0, "carried": False,
@@ -63,7 +65,7 @@ def cell_metrics(trades, cell_values, draws, n_boot, seed, tag):
                       "baseline": {}, "breakdown": {}}
             continue
         r = np.array([t[f"r_{b}"] for t in trades])
-        dist = baseline.distribution(draws, cell_values[b], counts)
+        dist = np.asarray(dists[b], float)
         m = stats.excess_vs_baseline(r, weeks, dist, n_boot=len(dist), seed=_seed(seed, tag, b))
         exc = stats.excess_point(r, cells, stats.baseline_means(cell_values[b]))
         carried, why = verdict.carried_by_single(exc, [t["sym"] for t in trades], [t["year"] for t in trades],
@@ -73,6 +75,6 @@ def cell_metrics(trades, cell_values, draws, n_boot, seed, tag):
                   "mean_excl_amb": float(exc[keep].mean()) if keep.any() else 0.0,
                   "raw": float(r.mean()), "gross": float(np.mean([t[f"gross_{b}"] for t in trades])),
                   "cost_r": float(np.mean([t[f"cost_r_{b}"] for t in trades])),
-                  "baseline": baseline.summarize(dist), "breakdown": _breakdown(exc, trades)})
+                  "baseline": {**baseline.summarize(dist), **base_counts}, "breakdown": _breakdown(exc, trades)})
         out[b] = m
     return out
