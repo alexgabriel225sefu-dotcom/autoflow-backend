@@ -17,7 +17,54 @@ Shared discipline across all of them:
   * exit() answers only "has my thesis broken", never "take profit here" —
     the stop, the target and MIN_EXIT_R are the loop's job.
 """
+from datetime import datetime, timezone
+
+from apex import market as _market
 from apex.strategy_api import Strategy, register
+
+# Sessions that make a break worth taking. The hour -> sessions mapping itself
+# lives in exactly one place, apex.market.session(hour); this only says which of
+# the names it returns count as liquid.
+_LIQUID_SESSIONS = ("London", "New York")
+
+
+def _bar_hour_utc(candles):
+    """UTC hour of the LAST candle's open time, or None when it cannot be read.
+
+    Epoch seconds (a 13-digit value is taken as milliseconds). Anything else —
+    missing, None, text, bool, NaN, negative, absurdly large — is None, and the
+    caller must treat None as "unknown", never as "open".
+    """
+    try:
+        t = candles[-1]["time"]
+    except (IndexError, KeyError, TypeError):
+        return None
+    if isinstance(t, bool) or not isinstance(t, (int, float)):
+        return None
+    if t != t or t <= 0:
+        return None
+    if t > 1e11:                      # milliseconds
+        t = t / 1000.0
+    try:
+        return datetime.fromtimestamp(t, tz=timezone.utc).hour
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def market_session(candles):
+    """The MARKET session of the bar being evaluated, from candle["time"] (UTC).
+
+    Never from the wall clock, and never from `strat["session"]`, which holds
+    the account's risk state. Returns None when the timestamp is unreadable,
+    so the caller can fail closed.
+    """
+    hour = _bar_hour_utc(candles)
+    if hour is None:
+        return None
+    sess = _market.session(hour=hour)
+    active = list(sess.get("active") or [])
+    return {"hour": hour, "label": sess.get("label") or "", "active": active,
+            "liquid": any(name in active for name in _LIQUID_SESSIONS)}
 
 
 def _f(d, key, default=0.0):
@@ -47,7 +94,7 @@ class BaseExtra(Strategy):
             "rsi": ind.get("rsi"), "adx": ind.get("adx"),
             "macdHist": ind.get("macdHist"), "bb_position": ind.get("bb_position"),
             "bb_bandwidth": ind.get("bb_bandwidth"), "atrPct": ind.get("atrPct"),
-            "regime": market.regime, "session": (market.strat or {}).get("session"),
+            "regime": market.regime, "session": market_session(market.candles),
         })
 
     def decide(self, market, ind):
@@ -165,12 +212,19 @@ class SessionBreakoutStrategy(BaseExtra):
     BUFFER_ATR = 0.15        # how far past the edge counts as a real break
 
     def decide(self, market, ind):
-        sess = (market.strat or {}).get("session") or ""
-        live = bool(sess) and "closed" not in str(sess).lower()
-        if not live:
-            return _hold(f"no active session ({sess or 'closed'}) — a break "
-                         f"without liquidity behind it is the false one",
+        # The session of the bar being evaluated, from its own timestamp. Not
+        # strat["session"] (that is risk state) and not the clock.
+        ms = market_session(market.candles)
+        if ms is None:
+            return _hold("session unknown (the bar has no readable UTC time) — "
+                         "failing closed rather than assuming a liquid session",
+                         ["session unknown"])
+        if not ms["liquid"]:
+            return _hold(f"no liquid session at {ms['hour']:02d}:00 UTC "
+                         f"({ms['label'] or 'closed'}) — a break without "
+                         f"liquidity behind it is the false one",
                          ["session closed"])
+        sess = ms["label"]
         candles = market.candles[:-1]           # exclude the forming bar
         hi, lo = _session_range(candles, self.RANGE_BARS)
         if not hi or not lo or hi <= lo:
