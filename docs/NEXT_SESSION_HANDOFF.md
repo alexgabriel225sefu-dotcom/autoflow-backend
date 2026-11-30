@@ -70,6 +70,19 @@ demonstrated after modelled costs" is a valid, final result.
     2026-11-30. (c) the four frozen forward-test hypotheses are `vol_regime` H4,
     `breakout` H4, `opening_range` H4, `fvg` H1: do not optimise them.
 
+### Update: step 3a done (forward returns, no exit rule)
+- Module `research/forward.py` (+ `forward_run.py`, `forward_report.py`), 51 checks in
+  `tests/test_research_forward.py`. Run: 140 cells (14 strategies x H1/H4 x horizons
+  1, 3, 6, 12, 24). All 140: "no reliable information in the signal direction after
+  modelled costs". 0 candidates, 0 inconclusive. Largest t +2.67 (H1 `vol_regime`, h=1,
+  +0.006 R); bar for 140 cells is t >= 3.57. Three cells have naive t > 2 against
+  about 3.2 expected by chance. H1 `zscore` is negative at every horizon from h=3.
+- Conclusion for the next task: the signals carry no measurable direction
+  information, so no exit design is worth building on them. New work should start
+  from NEW, economically motivated hypotheses (item 9), not from these 14 signals.
+- Unchanged caveats: costs are assumptions, no clean holdout, feed quote type
+  undocumented, H4 bars are not the broker's.
+
 ### Owner decisions already taken
 - `mean_reversion`, `trend`, `zscore` stay in code and the internal catalogue, marked
   "No reliable advantage demonstrated after modelled costs". Not shown to clients as
