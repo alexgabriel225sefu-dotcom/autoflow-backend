@@ -36,6 +36,13 @@ def source_files(root=ROOT):
     for base, _dirs, files in os.walk(os.path.join(root, "apex")):
         out += [os.path.join(base, f) for f in files if f.endswith(".py")]
     out.append(os.path.join(root, "research", "signals.py"))
+    hyp = os.path.join(root, "research", "hypotheses.py")        # strategies defined outside apex/ are signal source too
+    if os.path.isfile(hyp):
+        out.append(hyp)
+    for name in ("hypotheses_v3.py", "exits.py"):               # v3 strategies and exit models are signal/trade source too
+        p3 = os.path.join(root, "research", name)
+        if os.path.isfile(p3):
+            out.append(p3)
     return sorted(out)
 
 
