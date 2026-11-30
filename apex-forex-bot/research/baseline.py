@@ -54,41 +54,66 @@ def atr_series(candles, period=14):
     return out
 
 
-def outcomes(candles, symbol, cost, atr, sl_mult=2.5, tp_mult=5.0, max_hold=200, warmup=240):
-    """A random entry at EVERY signal bar with a usable ATR, on both sides. Rows
-    are (signal bar, side); r_p / r_o are the two intrabar bounds."""
+def outcomes(candles, symbol, costs_by_scenario, atr, sl_mult=2.5, tp_mult=5.0, max_hold=200, warmup=240,
+             bar_seconds=None):
+    """A random entry at EVERY signal bar with a usable ATR, on both sides.
+
+    Two families, kept apart:
+      "cs"   COST SENSITIVITY. Geometry (entry, stop, target, exit bar and reason)
+             comes from the normal scenario; each scenario only re-costs it.
+      "exec" EXECUTION. A full re-simulation per scenario, where the spread may
+             change the 4 x spread stop floor and with it the geometry.
+    Rows are (signal bar, side); r_p / r_o are the two intrabar bounds."""
     from research import sim
-    rows = {"i": [], "side": [], "r_p": [], "r_o": [], "floor": [], "floor_wide": []}
-    floor_pips = max(20.0, 4.0 * cost.spread_pips)
+    sc_names = list(costs_by_scenario)
+    normal = costs_by_scenario["normal"]
+    rows = {"i": [], "side": [], "floor_wide": []}
+    floor = {sc: [] for sc in sc_names}
+    fam = {f: {sc: {"r_p": [], "r_o": []} for sc in sc_names} for f in ("cs", "exec")}
     for i in range(warmup, len(candles) - 1):
         a = atr[i]
         if not np.isfinite(a) or a <= 0:
             continue
         e = i + 1
+        if bar_seconds and not sim.contiguous(candles, i, bar_seconds):
+            continue                                   # same rule as the strategy trades
         ref = candles[e]["open"]
-        sl_d, tp_d = sim.stop_distances(a, symbol, ref, sl_mult, tp_mult, floor_pips=floor_pips)
-        fl = sim.floor_active(a, symbol, ref, sl_mult, floor_pips)
-        fw = sim.floor_active(a, symbol, ref, 3.5, floor_pips)    # the widest multiple a grid would use
+        fp = {sc: max(20.0, 4.0 * c.spread_pips) for sc, c in costs_by_scenario.items()}
+        fl = {sc: sim.floor_active(a, symbol, ref, sl_mult, fp[sc]) for sc in sc_names}
+        fw = sim.floor_active(a, symbol, ref, 3.5, fp["normal"])    # the widest multiple a grid would use
+        geo = {sc: sim.stop_distances(a, symbol, ref, sl_mult, tp_mult, floor_pips=fp[sc]) for sc in sc_names}
         for d in (1, -1):
-            t = sim.simulate_trade(candles, e, d, sl_d, tp_d, symbol, cost, max_hold)
+            base = sim.simulate_trade(candles, e, d, geo["normal"][0], geo["normal"][1], symbol, normal, max_hold)
             rows["i"].append(i)
             rows["side"].append(d)
-            rows["r_p"].append(t["r_p"])
-            rows["r_o"].append(t["r_o"])
-            rows["floor"].append(fl)
+            for sc in sc_names:
+                floor[sc].append(fl[sc])
             rows["floor_wide"].append(fw)
-    return {k: np.asarray(v) for k, v in rows.items()}
+            for sc in sc_names:
+                t = base if sc == "normal" else sim.reprice(candles, base, symbol, costs_by_scenario[sc])
+                fam["cs"][sc]["r_p"].append(t["r_p"])
+                fam["cs"][sc]["r_o"].append(t["r_o"])
+                x = base if sc == "normal" else sim.simulate_trade(candles, e, d, geo[sc][0], geo[sc][1], symbol,
+                                                                   costs_by_scenario[sc], max_hold)
+                fam["exec"][sc]["r_p"].append(x["r_p"])
+                fam["exec"][sc]["r_o"].append(x["r_o"])
+    out = {k: np.asarray(v) for k, v in rows.items()}
+    out["floor"] = {sc: np.asarray(v) for sc, v in floor.items()}
+    for f in fam:
+        out[f] = {sc: {k: np.asarray(v) for k, v in d.items()} for sc, d in fam[f].items()}
+    return out
 
 
-def pools(candles, out, code):
-    """Eligible rows grouped by (side, session of the ENTRY bar). Independent of
-    the cost scenario: rows depend only on the ATR and the segment code."""
+def pools(candles, out, code, labels):
+    """Eligible rows grouped by (side, session of the ENTRY bar, window). The window
+    (calendar year) is part of the cell, so the baseline samples the same regimes
+    as the strategy. Independent of cost scenario and family."""
     groups = {}
     for row, (i, side) in enumerate(zip(out["i"], out["side"])):
         e = int(i) + 1
         if code[e] < 0:
             continue
-        groups.setdefault((int(side), session_key(candles[e]["time"])), []).append(row)
+        groups.setdefault((int(side), session_key(candles[e]["time"]), labels[code[e]]), []).append(row)
     return {k: np.asarray(v) for k, v in groups.items()}
 
 

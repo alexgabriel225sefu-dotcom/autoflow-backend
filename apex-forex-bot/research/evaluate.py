@@ -10,9 +10,12 @@ from research import baseline, stats, verdict
 BOUNDS = ("p", "o")          # pessimistic (stop first) / optimistic (target first)
 
 
-def slim(trade, symbol, session, year, week):
-    """The few fields kept per eligible trade after simulation."""
-    return {"sym": symbol, "side": trade["dir"], "session": session, "year": year, "week": week,
+def slim(trade, symbol, session, year, week, sig_session=""):
+    """The few fields kept per eligible trade after simulation. `session` is the
+    ENTRY bar's session (used to pair the baseline); `sig_session` is the SIGNAL
+    bar's session (the bar the strategy decided on)."""
+    return {"sym": symbol, "side": trade["dir"], "session": session, "sig_session": sig_session, "year": year,
+            "week": week,
             "r_p": trade["r_p"], "r_o": trade["r_o"], "cost_r_p": trade["cost_r_p"], "cost_r_o": trade["cost_r_o"],
             "gross_p": trade["r_gross_p"], "gross_o": trade["r_gross_o"], "amb": bool(trade["amb"]),
             "floor": bool(trade.get("floor_active"))}
@@ -27,12 +30,14 @@ def _seed(base, *parts):
 
 
 def cells_of(trades):
-    return [(t["sym"], t["side"], t["session"]) for t in trades]
+    """Baseline pairing cell: symbol, side, entry-bar session AND window (year)."""
+    return [(t["sym"], t["side"], t["session"], t["year"]) for t in trades]
 
 
 def _breakdown(excess, trades):
     out = {}
-    for dim, key in (("symbol", "sym"), ("year", "year"), ("side", "side"), ("session", "session")):
+    for dim, key in (("symbol", "sym"), ("year", "year"), ("side", "side"), ("entry session", "session"),
+                     ("signal session", "sig_session")):
         groups = {}
         for x, t in zip(excess, trades):
             groups.setdefault(t[key], []).append(x)

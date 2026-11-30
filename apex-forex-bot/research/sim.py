@@ -120,15 +120,72 @@ def simulate_trade(candles, entry_idx, direction, sl_d, tp_d, symbol, cost, max_
             "r_gross_p": p["r_gross"], "r_gross_o": o["r_gross"]}
 
 
-def run_signals(candles, signals, symbol, cost, sl_mult=2.5, tp_mult=5.0, max_hold=200):
+_MARKET_EXITS = ("stop", "timeout", "censored")      # fills that carry slippage
+
+
+def reprice(candles, base, symbol, cost):
+    """COST SENSITIVITY: the same trade as `base`, re-costed under `cost`.
+
+    Entry bar, side, stop and target PRICE levels, exit bar and exit reason (per
+    bound) are all taken from `base` (simulated under the normal scenario); only
+    the cost changes: entry fill, stop and time-out slippage, the half spread on
+    a gap or time-out fill, and commission. R keeps `base`'s stop distance as its
+    denominator. Each of those terms can only grow from normal to adverse to
+    stress, so for a given trade net R can only fall: that is the invariant the
+    tests assert. A full re-simulation (execution scenario) is a different
+    question: spread may change the 4 x spread stop floor, hence the geometry,
+    the hold time and which later signals are accepted."""
+    d = base["dir"]
+    j = base["exit_idx"]
+    o0 = candles[base["entry_idx"]]["open"]
+    hs = costs.price_of(symbol, cost.spread_pips / 2.0, o0)
+    slip = costs.price_of(symbol, cost.slippage_pips, o0)
+    comm = costs.price_of(symbol, cost.commission_pips, o0)
+    entry = o0 + d * (hs + slip)
+    sl_d = base["sl_d"]
+    out = dict(base, entry=entry)
+    for b in ("p", "o"):
+        why = base[f"reason_{b}"]
+        if why == "stop":
+            fill = base["sl_level"] - d * slip
+        elif why == "target":
+            fill = base["tp_level"]
+        elif why in ("stop_gap", "target_gap"):
+            fill = candles[j]["open"] - d * hs
+        else:                                          # timeout / censored: marked at the close
+            fill = candles[j]["close"] - d * (hs + slip)
+        slip_out = slip if why in _MARKET_EXITS else 0.0
+        pnl = (fill - entry) * d - comm
+        cost_price = hs + hs + slip + slip_out + comm
+        out[f"exit_{b}"] = fill
+        out[f"r_{b}"] = pnl / sl_d
+        out[f"cost_r_{b}"] = cost_price / sl_d
+        out[f"r_gross_{b}"] = (pnl + cost_price) / sl_d
+    return out
+
+
+def contiguous(candles, i, bar_seconds):
+    """True if bar i+1 opens exactly one bar after bar i. If not (a weekend, or
+    hourly bars missing from the feed) the order could not have been filled at the
+    next available open: that open belongs to a later moment than the signal."""
+    return candles[i + 1]["time"] - candles[i]["time"] <= bar_seconds
+
+
+def run_signals(candles, signals, symbol, cost, sl_mult=2.5, tp_mult=5.0, max_hold=200, bar_seconds=None):
     """Trades for a list of (signal_bar_index, direction, atr). One position at
     a time: a signal read while a trade is open is skipped. A signal read on the
-    bar a trade exits on is allowed, since it fills at the NEXT open."""
+    bar a trade exits on is allowed, since it fills at the NEXT open. With
+    bar_seconds given, a signal whose next bar is not contiguous is skipped and
+    counted in run_signals.skipped_gap (it would fill at a later, unrelated open)."""
     trades, busy_until = [], -1
     n = len(candles)
+    run_signals.skipped_gap = 0
     for i, d, atr in sorted(signals):
         e = i + 1
         if i < busy_until or e >= n or not atr or atr <= 0:
+            continue
+        if bar_seconds and not contiguous(candles, i, bar_seconds):
+            run_signals.skipped_gap += 1
             continue
         floor = max(20.0, 4.0 * cost.spread_pips)    # the live loop: never inside 4x spread or 20 pips
         sl_d, tp_d = stop_distances(atr, symbol, candles[e]["open"], sl_mult, tp_mult, floor_pips=floor)

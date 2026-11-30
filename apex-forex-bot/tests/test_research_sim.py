@@ -40,8 +40,13 @@ import json  # noqa: E402
 import gzip  # noqa: E402
 import csv  # noqa: E402
 import numpy as np  # noqa: E402
-from research import (baseline, costs, data, export, holdout, segments, signals, sim,  # noqa: E402
+from research import (baseline, costs, data, evaluate, export, holdout, segments, signals, sim,  # noqa: E402
                       stats, verdict)
+
+
+def evaluate_year(epoch):
+    return evaluate.year_of(epoch)
+
 
 failures = []
 
@@ -149,9 +154,52 @@ b = sim.simulate_trade(cs, 1, +1, 40 * PIP, 80 * PIP, "EURUSD", CF, max_hold=3)
 check("simulated trade: 2x stop => cost_r is half", close(a["cost_r_p"], 2 * b["cost_r_p"]), f'{a["cost_r_p"]} {b["cost_r_p"]}')
 check("spread is paid once: net R = gross R - cost R",
       close(a["r_p"], a["r_gross_p"] - a["cost_r_p"]), f'{a["r_p"]} {a["r_gross_p"]} {a["cost_r_p"]}')
-check("every scenario exists for every symbol and gets worse",
-      all(costs.get(s, "normal").spread_pips <= costs.get(s, "adverse").spread_pips
-          <= costs.get(s, "stress").spread_pips for s in ("EURUSD", "GBPUSD", "USDJPY", "XAUUSD")))
+check("every scenario exists for every symbol and EVERY cost component gets no better",
+      all(getattr(costs.get(s, "normal"), f) <= getattr(costs.get(s, "adverse"), f) <= getattr(costs.get(s, "stress"), f)
+          for s in ("EURUSD", "GBPUSD", "USDJPY", "XAUUSD") for f in ("spread_pips", "commission_pips", "slippage_pips")))
+
+print("\n[cost sensitivity] fixed geometry: only the cost changes, net R can only fall")
+
+
+def wiggly(n, seed, sym="EURUSD"):
+    rr = random.Random(seed)
+    p0 = 1.10 if sym != "XAUUSD" else 2000.0
+    step = 0.0007 if sym != "XAUUSD" else 2.5
+    out_ = []
+    px_ = p0
+    for i in range(n):
+        o_ = px_
+        c_ = px_ + rr.uniform(-step, step)
+        hi = max(o_, c_) + rr.uniform(0, step * 0.6)
+        lo = min(o_, c_) - rr.uniform(0, step * 0.6)
+        out_.append(bar(i, o_, hi, lo, c_))
+        px_ = c_
+    return out_
+
+
+viol, n_checked, same_path = 0, 0, True
+for sym in ("EURUSD", "GBPUSD", "USDJPY", "XAUUSD"):
+    cw = wiggly(1500, 17, sym)
+    pipv = 0.0001 if sym in ("EURUSD", "GBPUSD") else (0.01 if sym == "USDJPY" else 0.1)
+    for e in range(10, 1400, 7):
+        for d in (1, -1):
+            sl_d = (14 if sym != "XAUUSD" else 60) * pipv * (1 + (e % 3))
+            base = sim.simulate_trade(cw, e, d, sl_d, 2 * sl_d, sym, costs.get(sym, "normal"), max_hold=60)
+            adv = sim.reprice(cw, base, sym, costs.get(sym, "adverse"))
+            stress = sim.reprice(cw, base, sym, costs.get(sym, "stress"))
+            for b in ("p", "o"):
+                n_checked += 1
+                if not (stress[f"r_{b}"] <= adv[f"r_{b}"] + 1e-12 <= base[f"r_{b}"] + 2e-12):
+                    viol += 1
+            same_path = same_path and adv["exit_idx"] == base["exit_idx"] and adv["reason_p"] == base["reason_p"]
+check(f"per trade, stress net R <= adverse net R <= normal net R, both bounds ({n_checked} checks, 4 symbols)", viol == 0,
+      f"{viol} violations")
+check("re-costing keeps the entry bar, exit bar and exit reason identical", same_path)
+ident = sim.reprice(wiggly(300, 5), sim.simulate_trade(wiggly(300, 5), 20, 1, 0.002, 0.004, "EURUSD",
+                    costs.get("EURUSD", "normal"), max_hold=50), "EURUSD", costs.get("EURUSD", "normal"))
+ref = sim.simulate_trade(wiggly(300, 5), 20, 1, 0.002, 0.004, "EURUSD", costs.get("EURUSD", "normal"), max_hold=50)
+check("re-costing under the same scenario reproduces the simulated trade", close(ident["r_p"], ref["r_p"])
+      and close(ident["r_o"], ref["r_o"]) and close(ident["entry"], ref["entry"]))
 check("the table says it is an assumption", "assum" in costs.PROVENANCE.lower())
 
 print("\n[stops] live-loop stop rule")
@@ -211,6 +259,24 @@ codeh, lab = segments.assign(yr, "final_holdout", holdout_start=yr[3000]["time"]
 check("final-holdout mode: everything before the holdout start is outside",
       all(codeh[b] == segments.OUTSIDE for b in range(3000)) and lab == ["holdout"])
 
+print("\n[contiguity] an entry fills at the NEXT bar's open, not at a later unrelated one")
+gp = flat(40)
+for i, b in enumerate(gp):
+    b["time"] = T0 + i * 3600 + (8 * 3600 if i > 10 else 0)             # eight hours missing after bar 10
+check("contiguous bars are recognised", sim.contiguous(gp, 5, 3600) and not sim.contiguous(gp, 10, 3600))
+t_gap = sim.run_signals(gp, [(10, +1, 0.0004), (20, +1, 0.0004)], "EURUSD", C2, max_hold=5, bar_seconds=3600)
+check("a signal followed by a data gap or weekend is skipped, and counted",
+      [t["sig_i"] for t in t_gap] == [20] and sim.run_signals.skipped_gap == 1, str([t["sig_i"] for t in t_gap]))
+t_nogap = sim.run_signals(gp, [(10, +1, 0.0004)], "EURUSD", C2, max_hold=5)
+check("without the rule the same signal would have filled at the unrelated later open", len(t_nogap) == 1)
+cbg = {sc: costs.get("EURUSD", sc) for sc in costs.SCENARIOS}
+atr_g = baseline.atr_series(wiggly(400, 9))
+wg = wiggly(400, 9)
+for i, b in enumerate(wg):
+    b["time"] = T0 + i * 3600 + (8 * 3600 if i > 300 else 0)
+og = baseline.outcomes(wg, "EURUSD", cbg, atr_g, 2.5, 5.0, 50, warmup=240, bar_seconds=3600)
+check("the random baseline skips the same non-contiguous bar", 300 not in set(og["i"].tolist()) and 299 in set(og["i"].tolist()))
+
 print("\n[baseline] paired random entries as a distribution")
 rng_cs = []
 r0 = random.Random(3)
@@ -225,25 +291,37 @@ check("session_key follows the one existing mapping",
 from apex import indicators as _ind  # noqa: E402
 check("atr_series matches apex.indicators.atr on the last bar",
       close(atr[500], _ind.atr(rng_cs[:501])[-1], 1e-12), f"{atr[500]} {_ind.atr(rng_cs[:501])[-1]}")
-out = baseline.outcomes(rng_cs, "EURUSD", C2, atr, 2.5, 5.0, 50, warmup=240)
+cb = {sc: costs.get("EURUSD", sc) for sc in costs.SCENARIOS}
+out = baseline.outcomes(rng_cs, "EURUSD", cb, atr, 2.5, 5.0, 50, warmup=240)
 check("a random entry is simulated on BOTH sides at every usable bar", set(out["side"].tolist()) == {1, -1}
       and out["i"].size % 2 == 0)
-code1, _ = segments.assign(rng_cs)
-pl = baseline.pools(rng_cs, out, code1)
-check("pools are keyed by (side, session) and only hold eligible bars",
-      all(code1[int(out["i"][r]) + 1] >= 0 for rows in pl.values() for r in rows))
-need = {("EURUSD", 1, "London"): 7, ("EURUSD", -1, "London"): 5, ("EURUSD", 1, "New York"): 4}
-sizes = {("EURUSD", 1, "London"): 50, ("EURUSD", -1, "London"): 50, ("EURUSD", 1, "New York"): 30}
+check("both families exist for every scenario and bound",
+      all(len(out[f][sc][k]) == out["i"].size for f in ("cs", "exec") for sc in costs.SCENARIOS for k in ("r_p", "r_o")))
+check("cost-sensitivity baseline outcomes are monotone in cost, row by row",
+      all((out["cs"]["stress"][k] <= out["cs"]["adverse"][k] + 1e-12).all()
+          and (out["cs"]["adverse"][k] <= out["cs"]["normal"][k] + 1e-12).all() for k in ("r_p", "r_o")))
+code1, lab1 = segments.assign(rng_cs)
+pl = baseline.pools(rng_cs, out, code1, lab1)
+check("pools are keyed by (side, session, YEAR) and only hold eligible bars",
+      all(len(k) == 3 and k[2] in lab1 for k in pl) and all(code1[int(out["i"][r]) + 1] >= 0 for rows in pl.values() for r in rows))
+yr_ok = all(lab1[code1[int(out["i"][r]) + 1]] == k[2] for k, rows in pl.items() for r in rows)
+check("every pooled bar belongs to its own year, so the baseline samples the same regimes", yr_ok)
+yr_vals = {("EURUSD", 1, "London", 2024): np.full(40, 1.0), ("EURUSD", 1, "London", 2025): np.full(40, -1.0)}
+dd = baseline.draw_matrices({("EURUSD", 1, "London", 2024): 5}, {k: 40 for k in yr_vals}, "t", 7, 2000)
+dist_y = baseline.distribution(dd, yr_vals, {("EURUSD", 1, "London", 2024): 5})
+check("baseline mean for a 2024-only strategy is the 2024 value (+1), not a blend with 2025 (-1)", close(dist_y.mean(), 1.0))
+need = {("EURUSD", 1, "London", 2025): 7, ("EURUSD", -1, "London", 2025): 5, ("EURUSD", 1, "New York", 2025): 4}
+sizes = {("EURUSD", 1, "London", 2025): 50, ("EURUSD", -1, "London", 2025): 50, ("EURUSD", 1, "New York", 2025): 30}
 d1 = baseline.draw_matrices(need, sizes, "H1|fvg", 7, n_rand=2000)
 d2 = baseline.draw_matrices(need, sizes, "H1|fvg", 7, n_rand=2000)
 check("2000 randomizations by default, with the strategy's count per cell",
       all(m.shape == (2000, need[c]) for c, m in d1.items()))
 check("same seed, same random entries", all((d1[c] == d2[c]).all() for c in d1))
-big = baseline.draw_matrices({**need, ("EURUSD", 1, "London"): 9}, sizes, "H1|fvg", 7, n_rand=2000)
+big = baseline.draw_matrices({**need, ("EURUSD", 1, "London", 2025): 9}, sizes, "H1|fvg", 7, n_rand=2000)
 check("a larger count for the same seed extends the same entries (prefix), so scenarios reuse them",
-      (big[("EURUSD", 1, "London")][:, :7] == d1[("EURUSD", 1, "London")]).all())
+      (big[("EURUSD", 1, "London", 2025)][:, :7] == d1[("EURUSD", 1, "London", 2025)]).all())
 other = baseline.draw_matrices(need, sizes, "H1|momentum", 7, n_rand=2000)
-check("another strategy draws different entries", not (other[("EURUSD", 1, "London")] == d1[("EURUSD", 1, "London")]).all())
+check("another strategy draws different entries", not (other[("EURUSD", 1, "London", 2025)] == d1[("EURUSD", 1, "London", 2025)]).all())
 vals = {c: np.arange(sizes[c], dtype=float) for c in sizes}
 dist = baseline.distribution(d1, vals, need)
 sm = baseline.summarize(dist)
@@ -307,16 +385,31 @@ check("evc is not testable without volume", ok is False and "volume unavailable"
 check("evc is testable when volume exists", signals.testable("evc", True)[0] is True)
 check("a price-only strategy is testable without volume", signals.testable("fvg", False)[0] is True)
 
-print("\n[data] H4 resample on the 22:00 UTC FX day boundary")
-hs = [bar(i, 1.0 + i * 0.001, 1.0 + i * 0.001 + 0.002, 1.0 + i * 0.001 - 0.002, 1.0 + i * 0.001 + 0.0005)
-      for i in range(0, 24)]
-for i, b in enumerate(hs):
-    b["time"] = dt.datetime(2026, 3, 2, 22, tzinfo=dt.timezone.utc).timestamp() + i * 3600
-h4 = data.resample(hs, hours=4, offset_hours=22)
-check("24 hourly bars become 6 four-hour bars", len(h4) == 6, str(len(h4)))
+print("\n[data] H4 on FIXED UTC clock hours, never on groups of rows")
+start = dt.datetime(2026, 3, 2, 0, tzinfo=dt.timezone.utc).timestamp()      # a Monday 00:00 UTC
+hs = []
+for i in range(0, 72):                                                      # three days of hourly bars
+    hs.append({"time": start + i * 3600, "open": 1.0 + i * 0.001, "high": 1.0 + i * 0.001 + 0.002,
+               "low": 1.0 + i * 0.001 - 0.002, "close": 1.0 + i * 0.001 + 0.0005, "volume": 0.0})
+h4 = data.resample(hs, hours=4)
+check("72 hourly bars become 18 four-hour bars", len(h4) == 18, str(len(h4)))
+check("every H4 bar starts on 00, 04, 08, 12, 16 or 20 UTC", data.is_utc_aligned(h4, 4)
+      and {dt.datetime.fromtimestamp(b["time"], dt.timezone.utc).hour for b in h4} == {0, 4, 8, 12, 16, 20})
 check("an H4 bar uses the first open, the max high, the min low, the last close",
       close(h4[0]["open"], hs[0]["open"]) and close(h4[0]["high"], max(b["high"] for b in hs[:4]))
       and close(h4[0]["low"], min(b["low"] for b in hs[:4])) and close(h4[0]["close"], hs[3]["close"]))
+gapped = [b for i, b in enumerate(hs) if not (22 <= i < 25)]                # three missing hours
+h4g = data.resample(gapped, hours=4)
+check("a gap in the hourly data does not shift any H4 boundary", data.is_utc_aligned(h4g, 4))
+by_time = {b["time"] for b in h4}
+check("every H4 bar after the gap sits on the same slot it had without the gap", all(b["time"] in by_time for b in h4g))
+rows4 = [{"time": gapped[k]["time"]} for k in range(0, len(gapped) - len(gapped) % 4, 4)]
+check("grouping four consecutive rows WOULD misalign after the gap (why it is not done)",
+      not all(r["time"] % (4 * 3600) == 0 for r in rows4))
+part = [dict(hs[i]) for i in (22, 23)]                                      # a Sunday-open style block: only 22 and 23 UTC
+hp = data.resample(part, hours=4)
+check("a block with fewer hourly bars stays one shorter bar in its own slot",
+      len(hp) == 1 and dt.datetime.fromtimestamp(hp[0]["time"], dt.timezone.utc).hour == 20)
 
 print("\n[holdout] bars after T0 are reserved")
 T0E = holdout.HOLDOUT_START
@@ -349,7 +442,7 @@ check("today's data has no reserved bars", holdout.split([dict(bar(0, 1, 1, 1, 1
 
 print("\n[export] every trade, with its exit timestamp")
 tr = sim.run_signals(flat(30), [(2, +1, 0.0004), (20, -1, 0.0004)], "EURUSD", C2, max_hold=5)
-rows = [export.row("fvg", "H1", "EURUSD", "normal", 2026, "kept", t) for t in tr]
+rows = [export.row("fvg", "H1", "EURUSD", "execution", "normal", 2026, "kept", "London", "London", t) for t in tr]
 path = os.path.join(tmp, "t.csv.gz")
 check("all rows are written", export.write(path, rows) == 2)
 with gzip.open(path, "rt") as f:
@@ -357,8 +450,107 @@ with gzip.open(path, "rt") as f:
 check("the exit timestamp is present on every row", all(r["exit_time"] for r in got) and "exit_time" in export.COLUMNS)
 need_cols = {"symbol", "side", "signal_time", "entry_time", "exit_time", "entry_price", "exit_price_pess", "exit_price_opt",
              "stop_level", "target_level", "exit_reason_pess", "r_gross_pess", "r_net_pess", "r_net_opt", "scenario",
-             "ambiguous", "censored", "floor_active"}
+             "ambiguous", "censored", "floor_active", "family", "signal_session", "entry_session"}
 check("the required columns exist", need_cols <= set(export.COLUMNS), str(need_cols - set(export.COLUMNS)))
+
+print("\n[sessions] the signal bar and the entry bar are labelled separately")
+h20 = dt.datetime(2026, 3, 2, 20, tzinfo=dt.timezone.utc).timestamp()
+sc = [{"time": h20 + k * 3600, "open": 1.1, "high": 1.1, "low": 1.1, "close": 1.1, "volume": 0.0} for k in range(6)]
+cnt = signals.session_counts(sc, {"s": [(0, 1, 0.001), (1, 1, 0.001)]}, baseline.session_key)["s"]
+check("a signal at 20:00 UTC is on an OPEN signal bar (New York) but its entry bar (21:00) is closed",
+      cnt["signal_bar_closed"] == 1 and cnt["entry_bar_closed"] == 1 and cnt["signals"] == 2, str(cnt))
+check("the 21:00 UTC hour is 'closed' in the one mapping, 20:00 is not",
+      baseline.session_key(h20 + 3600) == "closed" and baseline.session_key(h20) != "closed")
+from apex import market as _mk  # noqa: E402
+
+
+class _NoClock:
+    @staticmethod
+    def now(*a, **k):
+        raise AssertionError("the server clock was read")
+
+
+_saved = _mk.datetime
+_mk.datetime = _NoClock
+try:
+    _ok = baseline.session_key(h20) == "New York"
+finally:
+    _mk.datetime = _saved
+check("the session comes from the bar's timestamp, never from the server clock", _ok)
+
+print("\n[walk-forward] no trade counted twice across windows")
+big = wiggly(30000, 3)                                                     # about 3.4 years of hourly bars
+for i, b in enumerate(big):
+    b["time"] = dt.datetime(2023, 1, 2, tzinfo=dt.timezone.utc).timestamp() + i * 3600
+rsig = random.Random(4)
+sigs_ = [(i, rsig.choice((1, -1)), 0.0009) for i in range(300, 29900, 37)]
+trs = sim.run_signals(big, sigs_, "EURUSD", costs.get("EURUSD", "normal"), max_hold=60)
+codeb, labb = segments.assign(big)
+kept_ = [t for t in trs if not t["censored"] and codeb[t["entry_idx"]] >= 0]
+check("the calendar windows cover several years", len(labb) >= 3, str(labb))
+check("every kept trade has exactly one window, and its entry and exit are inside it",
+      all(labb[codeb[t["entry_idx"]]] == evaluate_year(t["entry_time"]) == evaluate_year(t["exit_time"]) for t in kept_))
+key = [(labb[codeb[t["entry_idx"]]], t["sig_i"]) for t in kept_]
+check("no (window, signal) appears twice", len(key) == len(set(key)))
+srt = sorted(kept_, key=lambda t: t["entry_idx"])
+check("kept trades never overlap in time (one position, one stream)",
+      all(srt[k]["exit_idx"] <= srt[k + 1]["entry_idx"] for k in range(len(srt) - 1)))
+check("trades dropped at a boundary are counted, not lost",
+      len(trs) == len(kept_) + sum(1 for t in trs if t["censored"] or codeb[t["entry_idx"]] < 0))
+
+print("\n[reproducibility] same seed, same numbers")
+import random as _r  # noqa: E402
+slims = [evaluate.slim(t, "EURUSD", baseline.session_key(t["entry_time"]), evaluate_year(t["entry_time"]),
+                       stats.week_key(t["entry_time"]), baseline.session_key(t["signal_time"])) for t in kept_[:120]]
+cellv = {}
+rg = _r.Random(2)
+for c in set(evaluate.cells_of(slims)):
+    cellv[c] = np.array([rg.uniform(-1, 2) for _ in range(60)])
+cv = {"p": cellv, "o": cellv}
+need_ = dict(__import__("collections").Counter(evaluate.cells_of(slims)))
+dr = baseline.draw_matrices(need_, {c: 60 for c in cellv}, "x", 7, 2000)
+m1 = evaluate.cell_metrics(slims, cv, dr, 2000, 7, "tag")
+m2 = evaluate.cell_metrics(slims, cv, baseline.draw_matrices(need_, {c: 60 for c in cellv}, "x", 7, 2000), 2000, 7, "tag")
+check("the same inputs and seed reproduce every metric exactly", m1["p"]["mean"] == m2["p"]["mean"]
+      and m1["p"]["ci_lo"] == m2["p"]["ci_lo"] and m1["p"]["baseline"] == m2["p"]["baseline"] and m1["o"]["t"] == m2["o"]["t"])
+m3 = evaluate.cell_metrics(slims, cv, baseline.draw_matrices(need_, {c: 60 for c in cellv}, "x", 8, 2000), 2000, 8, "tag")
+check("another seed gives different draws (the seed is live)", m3["p"]["baseline"] != m1["p"]["baseline"])
+
+print("\n[real files] real signal files and trade files (set A4T_RESEARCH_DATA / _CACHE / _OUT to run)")
+_data, _cache, _outd = (os.environ.get(k) for k in ("A4T_RESEARCH_DATA", "A4T_RESEARCH_CACHE", "A4T_RESEARCH_OUT"))
+if not (_data and _cache):
+    print("  ⏭️  skipped: no real data configured (not a pass; run it with the env vars set)")
+else:
+    import glob  # noqa: E402
+    import pickle  # noqa: E402
+    GATED = ("session_breakout", "opening_range")
+    closed_gated, total_gated, found = 0, 0, 0
+    for tf, hrs in (("H1", 1), ("H4", 4)):
+        for sym in ("EURUSD", "GBPUSD", "USDJPY", "XAUUSD"):
+            cs_ = json.load(open(os.path.join(_data, f"{sym}.json")))
+            cs_ = cs_ if hrs == 1 else data.resample(cs_, hrs)
+            fs = glob.glob(os.path.join(_cache, f"{tf}_{sym}_development_utc_{len(cs_)}_signals.pkl"))
+            if not fs:
+                continue
+            found += 1
+            sg = pickle.load(open(fs[0], "rb"))
+            for m in GATED:
+                total_gated += len(sg[m])
+                closed_gated += sum(1 for i, _, _ in sg[m] if baseline.session_key(cs_[i]["time"]) == "closed")
+    check(f"real signal files found for all 8 (timeframe, symbol) pairs", found == 8, str(found))
+    check(f"ZERO session_breakout / opening_range signals on a closed SIGNAL bar ({total_gated} signals checked)",
+          closed_gated == 0, f"{closed_gated} closed")
+    if _outd:
+        seen, dups, bad = set(), 0, 0
+        for f in glob.glob(os.path.join(_outd, "trades_*.csv.gz")):
+            with gzip.open(f, "rt") as fh:
+                for r in csv.DictReader(fh):
+                    k = (r["strategy"], r["timeframe"], r["symbol"], r["family"], r["scenario"], r["signal_time"])
+                    dups += k in seen
+                    seen.add(k)
+                    bad += (not r["exit_time"]) or r["exit_time"] < r["entry_time"]
+        check(f"no duplicate trade across windows in the real trade files ({len(seen)} rows)", dups == 0, f"{dups} duplicates")
+        check("every real trade has an exit timestamp not before its entry", bad == 0, f"{bad} bad")
 
 print()
 if failures:

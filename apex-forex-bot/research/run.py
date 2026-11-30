@@ -40,16 +40,23 @@ SL_MULT, TP_MULT = 2.5, 5.0          # the single pre-registered configuration
 STATUS = {segments.EMBARGO: "embargo", segments.PURGE: "purge", segments.OUTSIDE: "outside"}
 
 
+def _status(t, code):
+    c = int(code[t["entry_idx"]])
+    if t["censored"]:
+        return "censored", c
+    return ("kept" if c >= 0 else STATUS[c]), c
+
+
 def task(args):
-    """One (timeframe, symbol): signals, trades per scenario, baseline outcomes, trade file."""
+    """One (timeframe, symbol): signals, trades per scenario and family, baseline outcomes, trade file."""
     tf, sym, candles, mode, h_start, cache_dir, out_dir = args
     t0 = time.time()
     if TIMEFRAMES[tf] != 1:
-        candles = data.resample(candles, TIMEFRAMES[tf])
+        candles = data.resample(candles, TIMEFRAMES[tf])      # fixed UTC clock hours
     code, labels = segments.assign(candles, mode, h_start)
     vol = data.has_volume(candles)
     modes = [m for m in signals.ALL_MODES if signals.testable(m, vol)[0]]
-    cp = os.path.join(cache_dir, f"{tf}_{sym}_{mode}_{len(candles)}_signals.pkl") if cache_dir else None
+    cp = os.path.join(cache_dir, f"{tf}_{sym}_{mode}_utc_{len(candles)}_signals.pkl") if cache_dir else None
     sigs = pickle.load(open(cp, "rb")) if cp and os.path.exists(cp) else None
     cached = sigs is not None
     if sigs is None:
@@ -57,53 +64,60 @@ def task(args):
         if cp:
             os.makedirs(cache_dir, exist_ok=True)
             pickle.dump(sigs, open(cp, "wb"))
+    sess_counts = signals.session_counts(candles, sigs, baseline.session_key)
     atr = baseline.atr_series(candles)
-    kept, counts, floors, rows = {m: {} for m in modes}, {m: {} for m in modes}, {m: {} for m in modes}, []
-    outs, cell_vals, rand_floor = {}, {}, {}
-    pool_rows = None
-    for sc in costs.SCENARIOS:
-        cost = costs.get(sym, sc)
-        for m in modes:
-            trades = sim.run_signals(candles, sigs[m], sym, cost, SL_MULT, TP_MULT)
-            keep, cnt = [], {"total": len(trades), "kept": 0, "embargo": 0, "purge": 0, "outside": 0, "censored": 0}
-            for t in trades:
-                c = int(code[t["entry_idx"]])
-                if t["censored"]:
-                    status = "censored"
-                elif c >= 0:
-                    status = "kept"
-                else:
-                    status = STATUS[c]
-                cnt[status] += 1
-                seg = labels[c] if c >= 0 else ""
-                rows.append(export.row(m, tf, sym, sc, seg, status, t))
-                if status == "kept":
-                    keep.append(evaluate.slim(t, sym, baseline.session_key(t["entry_time"]), labels[c],
-                                              stats.week_key(t["entry_time"])))
-            kept[m][sc], counts[m][sc] = keep, cnt
-            floors[m][sc] = (sum(1 for k in keep if k["floor"]), len(keep))
-        out = baseline.outcomes(candles, sym, cost, atr, SL_MULT, TP_MULT)
-        if pool_rows is None:
-            pool_rows = baseline.pools(candles, out, code)
-            first_i = out["i"]
-        elif not np.array_equal(first_i, out["i"]):
-            raise RuntimeError("random-entry rows differ across cost scenarios")
-        cell_vals[sc] = {b: {(sym,) + cell: out[f"r_{b}"][rr] for cell, rr in pool_rows.items()} for b in ("p", "o")}
-        elig = np.concatenate(list(pool_rows.values())) if pool_rows else np.array([], int)
-        rand_floor[sc] = {"floor_pct": float(100 * out["floor"][elig].mean()) if elig.size else 0.0,
-                          "collapse_pct": float(100 * out["floor_wide"][elig].mean()) if elig.size else 0.0,
-                          "n": int(elig.size)}
+    cost_by = {sc: costs.get(sym, sc) for sc in costs.SCENARIOS}
+    kept = {m: {"exec": {}, "cs": {}} for m in modes}
+    counts, floors, rows = {m: {} for m in modes}, {m: {} for m in modes}, []
+    bs = TIMEFRAMES[tf] * 3600
+    gap_skipped = {}
+
+    def record(m, fam, label, sc, trades):
+        keep, cnt = [], {"total": len(trades), "kept": 0, "embargo": 0, "purge": 0, "outside": 0, "censored": 0}
+        for t in trades:
+            status, c = _status(t, code)
+            cnt[status] += 1
+            ss, es = baseline.session_key(t["signal_time"]), baseline.session_key(t["entry_time"])
+            rows.append(export.row(m, tf, sym, label, sc, labels[c] if c >= 0 else "", status, ss, es, t))
+            if status == "kept":
+                keep.append(evaluate.slim(t, sym, es, labels[c], stats.week_key(t["entry_time"]), ss))
+        kept[m][fam][sc] = keep
+        return cnt
+
+    for m in modes:
+        base_trades = sim.run_signals(candles, sigs[m], sym, cost_by["normal"], SL_MULT, TP_MULT, bar_seconds=bs)
+        gap_skipped[m] = sim.run_signals.skipped_gap
+        counts[m]["exec"] = {}
+        for sc in costs.SCENARIOS:
+            tr = base_trades if sc == "normal" else sim.run_signals(candles, sigs[m], sym, cost_by[sc], SL_MULT, TP_MULT, bar_seconds=bs)
+            counts[m]["exec"][sc] = record(m, "exec", "execution", sc, tr)
+            floors[m][sc] = (sum(1 for k in kept[m]["exec"][sc] if k["floor"]), len(kept[m]["exec"][sc]))
+        kept[m]["cs"]["normal"] = kept[m]["exec"]["normal"]            # identical by definition
+        for sc in ("adverse", "stress"):
+            repriced = [sim.reprice(candles, t, sym, cost_by[sc]) for t in base_trades]
+            counts[m].setdefault("cs", {})[sc] = record(m, "cs", "cost_sens", sc, repriced)
+        counts[m]["cs"]["normal"] = counts[m]["exec"]["normal"]
+    out = baseline.outcomes(candles, sym, cost_by, atr, SL_MULT, TP_MULT, bar_seconds=bs)
+    pool_rows = baseline.pools(candles, out, code, labels)
+    cell_vals = {f: {sc: {b: {(sym,) + cell: out[f][sc][f"r_{b}"][rr] for cell, rr in pool_rows.items()}
+                          for b in ("p", "o")} for sc in costs.SCENARIOS} for f in ("cs", "exec")}
+    elig = np.concatenate(list(pool_rows.values())) if pool_rows else np.array([], int)
+    rand_floor = {sc: {"floor_pct": float(100 * out["floor"][sc][elig].mean()) if elig.size else 0.0,
+                       "collapse_pct": float(100 * out["floor_wide"][elig].mean()) if elig.size else 0.0,
+                       "n": int(elig.size)} for sc in costs.SCENARIOS}
     n_rows = export.write(os.path.join(out_dir, f"trades_{tf}_{sym}.csv.gz"), rows)
     return {"tf": tf, "sym": sym, "bars": len(candles), "first": candles[0]["time"], "last": candles[-1]["time"],
             "volume": vol, "modes": modes, "kept": kept, "counts": counts, "floors": floors, "cell_vals": cell_vals,
             "rand_floor": rand_floor, "segments": labels, "signal_counts": {m: len(v) for m, v in sigs.items()},
+            "session_counts": sess_counts, "gap_skipped": gap_skipped, "aligned_utc": (data.is_utc_aligned(candles, TIMEFRAMES[tf])
+                                                           if TIMEFRAMES[tf] > 1 else True),
             "cached_signals": cached, "trade_rows": n_rows, "seconds": round(time.time() - t0, 1)}
 
 
-def _merge_counts(rs, m, sc):
+def _merge_counts(rs, m, family, sc):
     out = {"total": 0, "kept": 0, "embargo": 0, "purge": 0, "outside": 0, "censored": 0}
     for r in rs:
-        for k, v in r["counts"][m][sc].items():
+        for k, v in r["counts"][m][family][sc].items():
             out[k] += v
     return out
 
@@ -128,13 +142,14 @@ def main():
     lock = a.lock_file or os.path.join(a.data, "final_holdout.lock")
 
     testable_modes = [m for m in signals.ALL_MODES if signals.testable(m, False)[0]]
-    n_cells = len(testable_modes) * len(tfs) * len(costs.SCENARIOS) * 2
+    n_cells = len(testable_modes) * len(tfs) * len(costs.SCENARIOS) * 2 * 2     # x bounds x families (cost sensitivity, execution)
     bar = stats.significance_bar(n_cells)
     prereg = {"written_utc": dt.datetime.now(dt.timezone.utc).isoformat(), "criteria": verdict.PREREGISTERED,
               "configuration": {"stop_atr": SL_MULT, "target_atr": TP_MULT, "grid_search": False},
               "cells_tested": n_cells, "bonferroni_z": stats.bonferroni_z(n_cells), "t_bar": bar,
               "randomizations": a.randomizations, "seed": a.seed, "embargo_bars": segments.EMBARGO_BARS,
-              "max_hold_bars": segments.MAX_HOLD, "freeze_date": holdout.FREEZE_DATE}
+              "max_hold_bars": segments.MAX_HOLD, "freeze_date": holdout.FREEZE_DATE, "h4_alignment": data.ALIGNMENT,
+              "baseline_pairing": "symbol, side, entry-bar session, walk-forward window (calendar year)"}
     json.dump(prereg, open(os.path.join(a.out, "preregistered.json"), "w"), indent=1)
 
     raw = {s: json.load(open(os.path.join(a.data, f"{s}.json"))) for s in SYMBOLS}
@@ -146,9 +161,9 @@ def main():
 
     meta = {**prereg, "timeframes": tfs, "symbols": list(SYMBOLS), "mode": prep["mode"], "reserved_bars": prep["reserved"],
             "lock_file": lock, "tasks": [{k: r[k] for k in ("tf", "sym", "bars", "first", "last", "volume", "seconds",
-                                                             "cached_signals", "signal_counts", "trade_rows", "segments")}
+                                                             "cached_signals", "signal_counts", "trade_rows", "segments", "aligned_utc")}
                                          for r in results]}
-    summary = {"meta": meta, "cells": {}, "floor": {}}
+    summary = {"meta": meta, "cells": {}, "floor": {}, "session_labels": {}}
     for tf in tfs:
         rs = [r for r in results if r["tf"] == tf]
         summary["floor"][tf] = {r["sym"]: {sc: {**r["rand_floor"][sc],
@@ -162,22 +177,32 @@ def main():
             if not ok:
                 summary["cells"][f"{tf}|{m}"] = {"verdict": verdict.NOT_TESTABLE, "reasons": [why]}
                 continue
-            trades = {sc: [t for r in rs for t in r["kept"][m][sc]] for sc in costs.SCENARIOS}
-            vals = {sc: {b: {c: arr for r in rs for c, arr in r["cell_vals"][sc][b].items()} for b in ("p", "o")}
-                    for sc in costs.SCENARIOS}
+            summary["session_labels"].setdefault(tf, {})[m] = {
+                k: sum(r["session_counts"][m][k] for r in rs) for k in ("signals", "signal_bar_closed", "entry_bar_closed")}
+            fam_trades = {f: {sc: [t for r in rs for t in r["kept"][m][f][sc]] for sc in costs.SCENARIOS}
+                          for f in ("cs", "exec")}
+            vals = {f: {sc: {b: {c: arr for r in rs for c, arr in r["cell_vals"][f][sc][b].items()} for b in ("p", "o")}
+                        for sc in costs.SCENARIOS} for f in ("cs", "exec")}
             need = {}
-            for sc in costs.SCENARIOS:
-                for c, k in Counter(evaluate.cells_of(trades[sc])).items():
-                    need[c] = max(need.get(c, 0), k)
-            sizes = {c: len(v) for c, v in vals["normal"]["p"].items()}
+            for f in fam_trades:
+                for sc in costs.SCENARIOS:
+                    for c, k in Counter(evaluate.cells_of(fam_trades[f][sc])).items():
+                        need[c] = max(need.get(c, 0), k)
+            sizes = {c: len(v) for c, v in vals["cs"]["normal"]["p"].items()}
             draws = baseline.draw_matrices(need, sizes, f"{tf}|{m}", a.seed, a.randomizations)
-            cell = {"scenarios": {}, "counts": {sc: _merge_counts(rs, m, sc) for sc in costs.SCENARIOS}}
-            for sc in costs.SCENARIOS:
-                cell["scenarios"][sc] = evaluate.cell_metrics(trades[sc], vals[sc], draws, a.randomizations, a.seed,
-                                                              f"{tf}|{m}|{sc}")
-            dec = cell["scenarios"][verdict.DECISION_COST]
+            cell = {"gap_skipped": sum(r["gap_skipped"][m] for r in rs),
+                    "counts": {f: {sc: _merge_counts(rs, m, f, sc) for sc in costs.SCENARIOS} for f in ("cs", "exec")},
+                    "closed_kept": {"signal_bar": sum(1 for t in fam_trades["exec"]["normal"] if t["sig_session"] == "closed"),
+                                    "entry_bar": sum(1 for t in fam_trades["exec"]["normal"] if t["session"] == "closed"),
+                                    "kept": len(fam_trades["exec"]["normal"])}}
+            for f in ("cs", "exec"):
+                cell[f] = {sc: evaluate.cell_metrics(fam_trades[f][sc], vals[f][sc], draws, a.randomizations, a.seed,
+                                                     f"{tf}|{m}|{f}|{sc}") for sc in costs.SCENARIOS}
+            dec = cell["cs"][verdict.DECISION_COST]
             label, reasons = verdict.classify(dec["p"], dec["o"], bar)
-            cell.update({"verdict": label, "reasons": reasons})
+            xdec = cell["exec"][verdict.DECISION_COST]
+            xlabel, xreasons = verdict.classify(xdec["p"], xdec["o"], bar)
+            cell.update({"verdict": label, "reasons": reasons, "exec_verdict": xlabel, "exec_reasons": xreasons})
             summary["cells"][f"{tf}|{m}"] = cell
     summary["meta"]["seconds_total"] = round(time.time() - t0, 1)
     json.dump(summary, open(os.path.join(a.out, "results.json"), "w"), indent=1, default=float)

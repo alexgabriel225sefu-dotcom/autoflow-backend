@@ -36,13 +36,24 @@ def _header(meta):
         "No data from another feed is mixed in.",
         "- One configuration (stop 2.5 x ATR, target 5 x ATR, the live default), three cost scenarios, both intrabar bounds. "
         "No grid search; nothing is chosen on results.",
+        "- **Two families, never mixed.** (a) COST SENSITIVITY: the geometry (entry, stop and target prices, exit bar and "
+        "reason) is fixed from the normal scenario and only the cost changes, so net R can only fall from normal to adverse "
+        "to stress; the verdict is taken here. (b) EXECUTION SCENARIOS: a full re-simulation per scenario, where the "
+        "spread can change the 4 x spread stop floor (XAUUSD at stress), hence the stop, the hold time and which later "
+        "signals are accepted; reported separately and NOT monotone by construction.",
+        f"- H4 alignment: {meta['h4_alignment']}. Built from each bar's own timestamp, never from groups of four rows, so a "
+        "gap in the hourly data cannot shift a boundary. (v2-first used a 22:00 UTC offset, also time-based; replaced.) "
+        "Sunday-open and Friday-close blocks with fewer hourly bars are kept as shorter bars.",
+        "- Sessions are labelled twice: SIGNAL-bar session (the bar the strategy decided on) and ENTRY-bar session (the next "
+        "bar, where the fill happens). A signal read at 20:00 UTC is decided in New York and fills at 21:00, which the "
+        "mapping calls 'closed'. The baseline is paired on the entry-bar session.",
         "- Windows: consecutive, non-overlapping calendar years form ONE out-of-sample stream and every trade is counted once. "
         "No parameter is estimated in any window, so there is no train/test leakage by construction. Boundaries are still "
         "purged: a trade counts only if its whole hold window (<= 200 bars) is inside its window, and the first 200 bars of "
         "every window are embargoed. Trades dropped for that reason are counted below.",
-        "- Baseline: for each strategy, >= 2000 randomizations of random entries with the same count per symbol, side and "
-        "session (apex.market.session on the entry bar hour), same exit rule. Reported as a distribution (mean, 2.5/97.5 "
-        "percentile). The same random entries are reused across cost scenarios and bounds (fixed seed). The interval of the "
+        "- Baseline: for each strategy, >= 2000 randomizations of random entries with the same count per symbol, side, "
+        "entry-bar session (apex.market.session on the entry bar hour) AND walk-forward window (calendar year), same exit rule. Reported as a distribution (mean, 2.5/97.5 "
+        "percentile). The same random entries are reused across cost scenarios, families and bounds (fixed seed). The interval of the "
         "excess pairs a week-block bootstrap of the strategy with those randomizations.",
         "- Positions still open when the data ends are marked at the last close and counted as censored; they are not "
         "part of any statistic and not silently dropped.",
@@ -91,14 +102,18 @@ def _ci(m):
 
 
 def _segments(summary, tf):
-    rows = [f"## {tf}: trades counted, excluded and censored (adverse scenario)", "",
+    rows = [f"## {tf}: trades counted, excluded and censored (normal scenario geometry)", "",
             "Kept = counted. Embargo / purge = dropped at a window boundary. Censored = still open when the data ended.", "",
-            "| Strategy | Trades | Kept | Embargo | Purge | Censored |", "|---|---|---|---|---|---|"]
+            "A signal whose next bar is not contiguous (a weekend, or hourly bars missing from the feed) is skipped: it could "
+            "not have filled at that later open. Counted below.", "",
+            "| Strategy | Trades | Kept | Embargo | Purge | Censored | Skipped: next bar not contiguous |",
+            "|---|---|---|---|---|---|---|"]
     for m in signals.ALL_MODES:
         c = summary["cells"].get(f"{tf}|{m}")
         if c and "counts" in c:
-            k = c["counts"]["adverse"]
-            rows.append(f"| {m} | {k['total']} | {k['kept']} | {k['embargo']} | {k['purge']} | {k['censored']} |")
+            k = c["counts"]["cs"]["normal"]
+            rows.append(f"| {m} | {k['total']} | {k['kept']} | {k['embargo']} | {k['purge']} | {k['censored']} | "
+                        f"{c.get('gap_skipped', 0)} |")
     return rows + [""]
 
 
@@ -107,7 +122,7 @@ def _floor(summary, tf):
             "The floor (the larger of 20 pips and 4 x spread) replaces the stop and resets the target to 2x the floor. "
             "'Collapse' = entries where even a 3.5 x ATR stop is under the floor: there, stop multiples 1.5, 2.5 and 3.5 "
             "give identical trades. Only one configuration was run, so nothing collapsed in this run; the numbers are "
-            "here for any future grid.", "",
+            "here for any future grid. The floor depends on the scenario only through 4 x spread (XAUUSD at stress).", "",
             "| Symbol | Scenario | Random entries at floor % | Strategy trades at floor % | Collapse % (3.5 x ATR) |",
             "|---|---|---|---|---|"]
     for sym, per in summary["floor"].get(tf, {}).items():
@@ -117,59 +132,104 @@ def _floor(summary, tf):
 
 
 def _baseline_table(summary, tf):
-    rows = [f"## {tf}: baseline distribution (adverse costs; mean R of >= 2000 paired random-entry randomizations)", "",
+    rows = [f"## {tf}: baseline distribution (cost sensitivity, adverse; mean R of >= 2000 randomizations paired on "
+            "symbol, side, entry session and year)", "",
             "| Strategy | Baseline p: mean [2.5, 97.5] | Strategy mean R p | Baseline o: mean [2.5, 97.5] | Strategy mean R o |",
             "|---|---|---|---|---|"]
     for m in signals.ALL_MODES:
         c = summary["cells"].get(f"{tf}|{m}")
-        if c and "scenarios" in c and c["scenarios"]["adverse"]["n"]:
-            d = c["scenarios"]["adverse"]
+        if c and "cs" in c and c["cs"]["adverse"]["n"]:
+            d = c["cs"]["adverse"]
             bp, bo = d["p"]["baseline"], d["o"]["baseline"]
             rows.append(f"| {m} | {_f(bp['mean'])} [{_f(bp['p2_5'])}, {_f(bp['p97_5'])}] | {_f(d['p']['strategy_mean'])} | "
                         f"{_f(bo['mean'])} [{_f(bo['p2_5'])}, {_f(bo['p97_5'])}] | {_f(d['o']['strategy_mean'])} |")
     return rows + [""]
 
 
+def _sessions(summary, tf):
+    rows = [f"## {tf}: session of the signal bar vs the entry bar", "",
+            "Signals = every as-if-flat signal. 'Closed' per apex.market.session. A strategy with a real session gate "
+            "(session_breakout, opening_range) must have ZERO signals on a closed SIGNAL bar; its closed ENTRY bars are "
+            "signals read at 20:00 UTC that fill at 21:00.", "",
+            "| Strategy | Signals | Closed signal bar | Closed entry bar | Kept trades: closed signal bar | Kept trades: closed entry bar |",
+            "|---|---|---|---|---|---|"]
+    for m in signals.ALL_MODES:
+        c = summary["cells"].get(f"{tf}|{m}")
+        sl = summary.get("session_labels", {}).get(tf, {}).get(m)
+        if c and sl:
+            ck = c["closed_kept"]
+            rows.append(f"| {m} | {sl['signals']} | {sl['signal_bar_closed']} | {sl['entry_bar_closed']} | "
+                        f"{ck['signal_bar']} | {ck['entry_bar']} |")
+    return rows + [""]
+
+
+def _monotone(summary, tf):
+    rows = [f"## {tf}: is net R monotone in cost? (pooled mean raw R, pessimistic bound)", "",
+            "| Strategy | Cost sensitivity normal / adverse / stress | Monotone | Execution normal / adverse / stress | Monotone |",
+            "|---|---|---|---|---|"]
+    for m in signals.ALL_MODES:
+        c = summary["cells"].get(f"{tf}|{m}")
+        if not c or "cs" not in c:
+            continue
+        cells = []
+        for f in ("cs", "exec"):
+            v = [c[f][sc]["p"]["raw"] for sc in costs.SCENARIOS]
+            cells += [" / ".join(_f(x) for x in v), "yes" if v[0] >= v[1] >= v[2] else "**NO**"]
+        rows.append(f"| {m} | " + " | ".join(cells) + " |")
+    return rows + [""]
+
+
 def _headline(summary, tf):
-    rows = [f"## {tf}: headline (pooled over symbols)", "",
-            "Raw R = mean R per trade after costs. Excess = over the matched random-entry baseline, adverse costs. "
+    rows = [f"## {tf}: headline, COST SENSITIVITY (pooled over symbols; the verdict is taken here)", "",
+            "Raw R = mean R per trade after costs. Excess = over the paired random-entry baseline, adverse costs. "
             "p = pessimistic (stop first), o = optimistic (target first).", "",
-            "| Strategy | Verdict | Trades | Ambig. % | Raw R normal p / o | Raw R adverse p / o | Gross R adverse p | "
+            "| Strategy | Verdict | Trades | Ambig. % | Raw R p/o normal | Raw R p/o adverse | Raw R p/o stress | "
             "Excess adverse p [95% CI] | Excess adverse o [95% CI] | Carried by (p) |",
             "|---|---|---|---|---|---|---|---|---|---|"]
     for m in signals.ALL_MODES:
         c = summary["cells"].get(f"{tf}|{m}")
         if not c:
             continue
-        if "scenarios" not in c:
+        if "cs" not in c:
             rows.append(f"| {m} | {c['verdict']} | - | - | - | - | - | - | - | - |")
             continue
-        n, a, d = c["scenarios"]["normal"], c["scenarios"]["adverse"], c["scenarios"]["adverse"]
+        sc = c["cs"]
+        d = sc["adverse"]
         carried = "; ".join(d["p"]["carried_why"][:2]) or "no"
-        rows.append(f"| {m} | {c['verdict']} | {d['n']} | {d['amb_pct']:.1f} | {_f(n['p']['raw'])} / {_f(n['o']['raw'])} | "
-                    f"{_f(a['p']['raw'])} / {_f(a['o']['raw'])} | {_f(a['p']['gross'])} | {_ci(d['p'])} | {_ci(d['o'])} | {carried} |")
-    rows += ["", "Ambiguity effect on expectancy (adverse, raw R, optimistic minus pessimistic):", ""]
-    rows.append("| " + " | ".join(["Strategy", "Ambiguous trades", "Ambig. %", "Raw R o - p"]) + " |")
-    rows.append("|---|---|---|---|")
+        rr = lambda k: f"{_f(sc[k]['p']['raw'])} / {_f(sc[k]['o']['raw'])}"   # noqa: E731
+        rows.append(f"| {m} | {c['verdict']} | {d['n']} | {d['amb_pct']:.2f} | {rr('normal')} | {rr('adverse')} | {rr('stress')} | "
+                    f"{_ci(d['p'])} | {_ci(d['o'])} | {carried} |")
+    rows += ["", f"## {tf}: EXECUTION SCENARIOS (full re-simulation; spread can change the 4 x spread floor; "
+             "informational, not the verdict)", "",
+             "| Strategy | Execution verdict | Trades normal / adverse / stress | Raw R p normal / adverse / stress | "
+             "Excess adverse p [95% CI] |", "|---|---|---|---|---|"]
     for m in signals.ALL_MODES:
         c = summary["cells"].get(f"{tf}|{m}")
-        if c and "scenarios" in c:
-            d = c["scenarios"]["adverse"]
-            rows.append(f"| {m} | {d['amb_n']} | {d['amb_pct']:.1f} | {_f(d['o']['raw'] - d['p']['raw'])} |")
+        if c and "exec" in c:
+            ex = c["exec"]
+            rows.append(f"| {m} | {c['exec_verdict']} | " + " / ".join(str(ex[k]["n"]) for k in costs.SCENARIOS) + " | "
+                        + " / ".join(_f(ex[k]["p"]["raw"]) for k in costs.SCENARIOS) + f" | {_ci(ex['adverse']['p'])} |")
+    rows += ["", "Ambiguity (cost sensitivity, adverse): ambiguous trades, share, raw R optimistic minus pessimistic.", "",
+             "| Strategy | Ambiguous trades | Ambig. % | Raw R o - p |", "|---|---|---|---|"]
+    for m in signals.ALL_MODES:
+        c = summary["cells"].get(f"{tf}|{m}")
+        if c and "cs" in c:
+            d = c["cs"]["adverse"]
+            rows.append(f"| {m} | {d['amb_n']} | {d['amb_pct']:.2f} | {_f(d['o']['raw'] - d['p']['raw'])} |")
     return rows + [""]
 
 
 def _breakdown(summary, tf):
-    rows = [f"## {tf}: breakdowns of mean excess R (adverse costs, pessimistic bound; descriptive only)", ""]
-    for dim in ("symbol", "year", "side", "session"):
+    rows = [f"## {tf}: breakdowns of mean excess R (cost sensitivity, adverse, pessimistic; descriptive only)", ""]
+    for dim in ("symbol", "year", "side", "entry session", "signal session"):
         labels = sorted({k for m in signals.ALL_MODES for k in
-                         ((summary["cells"].get(f"{tf}|{m}") or {}).get("scenarios", {}).get("adverse", {})
+                         ((summary["cells"].get(f"{tf}|{m}") or {}).get("cs", {}).get("adverse", {})
                           .get("p", {}).get("breakdown", {}).get(dim, {}))}, key=str)
         if not labels:
             continue
         rows += [f"### By {dim}", "", "| Strategy | " + " | ".join(labels) + " |", "|---|" + "---|" * len(labels)]
         for m in signals.ALL_MODES:
-            c = (summary["cells"].get(f"{tf}|{m}") or {}).get("scenarios")
+            c = (summary["cells"].get(f"{tf}|{m}") or {}).get("cs")
             if not c:
                 continue
             bd = c["adverse"]["p"].get("breakdown", {}).get(dim, {})
@@ -197,8 +257,8 @@ def render(summary):
     meta = summary["meta"]
     out = _header(meta) + _holdout(meta) + _data_table(meta) + _cost_table() + _counts(summary)
     for tf in meta["timeframes"]:
-        out += (_headline(summary, tf) + _baseline_table(summary, tf) + _segments(summary, tf)
-                + _floor(summary, tf) + _breakdown(summary, tf))
+        out += (_headline(summary, tf) + _monotone(summary, tf) + _baseline_table(summary, tf) + _sessions(summary, tf)
+                + _segments(summary, tf) + _floor(summary, tf) + _breakdown(summary, tf))
     out += ["## Trade files", "", "Every simulated trade, per cost scenario, with entry and exit timestamps, prices, "
             "stop/target, exit reason, gross and net R for both bounds, ambiguity, censoring and floor flags: "
             + ", ".join(f"`trades_{t['tf']}_{t['sym']}.csv.gz` ({t['trade_rows']} rows)" for t in meta["tasks"]) + ".", ""]

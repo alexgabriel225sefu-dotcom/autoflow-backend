@@ -56,3 +56,17 @@ def generate(candles, symbol, modes, timeframe="H1", window=WINDOW):
             if a in ("BUY", "SELL"):
                 out[m].append((i, 1 if a == "BUY" else -1, atr))
     return out
+
+
+def session_counts(candles, signals_by_mode, session_of):
+    """Per strategy: how many signals fell on a bar whose session is 'closed',
+    judged by the SIGNAL bar (the bar the strategy decided on) and, separately, by
+    the ENTRY bar (the next bar, where the fill happens). A signal read at 20:00
+    UTC is decided in New York and fills at 21:00, which is 'closed'; that is why
+    entry-bar and signal-bar labels differ. `session_of` maps an epoch to a key."""
+    out = {}
+    for m, sigs in signals_by_mode.items():
+        sig_closed = sum(1 for i, _, _ in sigs if session_of(candles[i]["time"]) == "closed")
+        entry_closed = sum(1 for i, _, _ in sigs if session_of(candles[i + 1]["time"]) == "closed")
+        out[m] = {"signals": len(sigs), "signal_bar_closed": sig_closed, "entry_bar_closed": entry_closed}
+    return out

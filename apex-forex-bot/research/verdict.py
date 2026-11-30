@@ -1,11 +1,19 @@
 """The pre-registered verdict. Fixed BEFORE any result was computed; nothing here
 is tuned on outcomes. The categories are the only vocabulary the report uses.
 
+REVISION HISTORY. v2-first fixed the decision cell as "adverse costs". After
+review showed that full re-simulation made net R non-monotone in cost (spread
+changes the 4 x spread stop floor and with it the geometry), the decision cell
+was made the COST-SENSITIVITY family (geometry fixed from the normal scenario).
+That change was made before re-running and not from the re-run's results; the
+criteria themselves (interval, t bar, carried-by, bounds) are unchanged.
+
 A (strategy, timeframe) cell is a RESEARCH CANDIDATE only if, in the decision
-cell (adverse costs, pooled over symbols), under BOTH intrabar bounds:
+cell (adverse costs, cost-sensitivity family, pooled over symbols), under BOTH
+intrabar bounds:
   1. the 95% interval of the mean excess R over the paired random-entry baseline
      (week-block bootstrap of the strategy, minus >= 2000 random-entry
-     randomizations matched on symbol, side and session) lies above zero;
+     randomizations matched on symbol, side, entry-bar session and year) lies above zero;
   2. its t statistic (mean / bootstrap SE) reaches the multiple-testing bar
      (never below 3.0, and above that what Bonferroni asks for the number of
      cells tested);
@@ -31,13 +39,14 @@ N_MIN = 200
 DECISION_COST = "adverse"
 
 PREREGISTERED = {
-    "decision_cell": "adverse costs, pooled over symbols, both intrabar bounds",
-    "interval": "95%, strategy week-block bootstrap minus >= 2000 paired random-entry randomizations",
+    "decision_cell": "adverse costs, COST-SENSITIVITY family (geometry fixed from the normal scenario), pooled over symbols, both intrabar bounds",
+    "execution_scenarios": "full re-simulations are reported separately and informationally; they do not decide the verdict",
+    "interval": "95%, strategy week-block bootstrap minus >= 2000 paired random-entry randomizations (symbol, side, entry session, year)",
     "segments": "consecutive calendar-year windows, one out-of-sample stream, each trade counted once; "
                 "a trade counts only if its whole hold window is inside its segment; 200-bar embargo after each boundary",
     "configuration": "one: stop 2.5 x ATR, target 5 x ATR (live default); no grid, nothing chosen on results",
     "holdout": "bars after 2026-11-30 are reserved; opened only with --final-holdout, once, with a lock file",
-    "t_bar": "max(3.0, Bonferroni z over every strategy x timeframe x scenario x bound cell tested)",
+    "t_bar": "max(3.0, Bonferroni z over every strategy x timeframe x scenario x bound x family cell tested)",
     "not_carried_by": "any single symbol, calendar year or side (leave-one-out mean excess > 0)",
     "inconclusive_if": f"fewer than {N_MIN} trades; bounds disagree in sign or in passing; "
                        "a would-be positive result is non-positive without the ambiguous trades",
