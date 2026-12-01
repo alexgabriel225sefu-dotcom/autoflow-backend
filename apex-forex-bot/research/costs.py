@@ -1,6 +1,7 @@
 """Trading costs for the research simulator: separate, in pips, converted per trade.
 
-PROVENANCE: EVERY NUMBER BELOW IS AN ASSUMPTION.
+PROVENANCE: spread and slippage are ASSUMPTIONS. Commission is partly MEASURED
+(see _TABLE notes); everything else below is an assumption.
 
 They are not measured. They are typical retail raw-spread-account magnitudes,
 chosen so that "normal" is a plausible good day, "adverse" roughly doubles the
@@ -10,7 +11,11 @@ REPLACED, not defended:
   * spread: replace with spread by symbol, hour and session collected read-only
     from a cTrader DEMO account (label such data "demo": demo feeds may not
     reproduce live conditions)
-  * commission: replace with the broker's own metadata per symbol
+  * commission: EURUSD measured on a Pepperstone DEMO statement (zero-price-move
+    deals cost exactly $6.00 per lot round-turn = 0.6 pip); XAUUSD 0.7 pip from
+    $7.02 per lot on the same statement. Demo, not live. GBPUSD uses the same
+    $6 FX schedule (inferred, not seen as a zero-move deal). USDJPY is still an
+    assumption (no zero-move deal in the statement).
   * slippage: it cannot be inferred from spread. It stays a conservative
     assumption until it is calibrated from existing demo executions
 
@@ -41,15 +46,16 @@ class Cost:
     slippage_pips: float
 
 
-PROVENANCE = ("ASSUMPTIONS pending real broker metadata. Spread: to be replaced by a cTrader DEMO "
-              "collection by symbol/hour/session (labelled demo). Commission: from broker metadata. "
-              "Slippage: conservative assumption, not inferable from spread.")
+PROVENANCE = ("Spread and slippage are ASSUMPTIONS (spread to be replaced by a cTrader DEMO collection "
+              "by symbol/hour/session, labelled demo; slippage is a conservative assumption, not inferable "
+              "from spread). Commission (normal/adverse): EURUSD and XAUUSD measured on a Pepperstone DEMO "
+              "statement, GBPUSD inferred from the same FX schedule, USDJPY assumed; stress commission assumed.")
 
 # (spread, commission round-turn, slippage per market fill), all in pips of the symbol.
 # XAUUSD pip = 0.1 price units (apex.forex.pip_size), so 2.5 pips = $0.25.
 _TABLE = {
-    "EURUSD": {"normal": (0.6, 0.7, 0.1), "adverse": (1.2, 0.7, 0.3), "stress": (2.5, 1.0, 0.8)},
-    "GBPUSD": {"normal": (0.9, 0.7, 0.15), "adverse": (1.8, 0.7, 0.4), "stress": (3.5, 1.0, 1.0)},
+    "EURUSD": {"normal": (0.6, 0.6, 0.1), "adverse": (1.2, 0.6, 0.3), "stress": (2.5, 1.0, 0.8)},
+    "GBPUSD": {"normal": (0.9, 0.6, 0.15), "adverse": (1.8, 0.6, 0.4), "stress": (3.5, 1.0, 1.0)},
     "USDJPY": {"normal": (0.8, 0.7, 0.15), "adverse": (1.6, 0.7, 0.4), "stress": (3.0, 1.0, 1.0)},
     "XAUUSD": {"normal": (2.5, 0.7, 0.5), "adverse": (5.0, 0.7, 1.0), "stress": (10.0, 1.0, 3.0)},
 }
