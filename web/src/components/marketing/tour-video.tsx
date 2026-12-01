@@ -28,7 +28,7 @@ export function TourVideo() {
             type="button"
             className="lp-tour-play"
             onClick={() => setPlaying(true)}
-            aria-label="Play the 90-second platform tour"
+            aria-label="Watch the tour, 1 min 38 s: play the platform tour"
           >
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img src="/video/tour-poster.webp" alt="" width={1280} height={720} />
