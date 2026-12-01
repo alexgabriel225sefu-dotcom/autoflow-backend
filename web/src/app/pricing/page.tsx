@@ -5,6 +5,7 @@ import { PricingSection } from "@/components/blocks/pricing-section";
 import { WaitlistForm } from "@/components/blocks/waitlist-form";
 
 export const metadata: Metadata = {
+  alternates: { canonical: "/pricing" },
   title: "Pricing — Apex4Traders",
   description:
     "Demo accounts are free. The paid plan's price is the one the server " +
