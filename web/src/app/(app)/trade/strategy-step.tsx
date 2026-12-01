@@ -3,7 +3,6 @@ import Link from "next/link";
 import { Check } from "lucide-react";
 import type { ApiError, RuleSummary, SetupLibrary, StrategyPreset } from "@/lib/api";
 import { ErrorNotice, Spinner } from "@/components/app/state";
-import { SegmentedControl } from "@/components/app/segmented";
 import { BorderRay } from "@/components/ui/border-ray";
 import { onSpot } from "@/components/app/spotlight";
 import type { FamilyGroup } from "../rules/new/strategy/catalog";
@@ -103,15 +102,23 @@ export function StrategyStep({
         </div>
       ) : null}
       {tab === "ready" && groups.length > 1 ? (
-        <SegmentedControl
-          label="Strategy family"
-          value={family}
-          onChange={setFamily}
-          options={[
-            { value: "all", label: "All" },
-            ...groups.map((g) => ({ value: g.family, label: g.label })),
-          ]}
-        />
+        // Family names vary a lot in length ("All" vs "Market statistical"),
+        // and there can be five or more of them. SegmentedControl divides the
+        // row into equal-width columns for a fixed small set of short labels
+        // (timeframes, two-way toggles) — forced into equal columns here, the
+        // longer labels overflowed their column and overlapped their
+        // neighbours on a phone screen. A wrapping chip row has no such
+        // column width to overflow.
+        <div className="chips" role="radiogroup" aria-label="Strategy family">
+          {[{ value: "all", label: "All" }, ...groups.map((g) => ({ value: g.family, label: g.label }))]
+            .map((o) => (
+              <button key={o.value} type="button" role="radio" className="chip"
+                      aria-checked={family === o.value}
+                      onClick={() => setFamily(o.value)}>
+                {o.label}
+              </button>
+            ))}
+        </div>
       ) : null}
       {tab === "ready" ? (
         <div className="strat-grid" role="radiogroup" aria-label="Strategy">
