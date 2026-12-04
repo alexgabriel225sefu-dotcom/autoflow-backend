@@ -135,10 +135,22 @@ def isolate(user_id: str, accounts: list[dict[str, Any]]) -> dict[str, Any]:
         raise ValueError("user id is required")
     out = []
     for account in accounts:
-        if not isinstance(account, dict) or account.get("ctid") is None:
+        if not isinstance(account, dict):
             continue
-        out.append({"ctid": str(account["ctid"]), "mode": account.get("mode"),
+        broker = account.get("broker", "ctrader")
+        # cTrader accounts are keyed by ctid, same as always. An MT5 account
+        # has no ctid — there is exactly one bridge per user, not a list of
+        # broker-issued ids — so it is keyed by the broker name itself. That
+        # is still a stable, user-scoped key: scope_key("u1", "mt5") can never
+        # collide with a real ctid, which is numeric-as-string.
+        account_id = account.get("ctid")
+        if account_id is None:
+            if broker != "mt5":
+                continue
+            account_id = "mt5"
+        out.append({"ctid": str(account_id), "broker": broker,
+                    "mode": account.get("mode"),
                     "selected": bool(account.get("selected")),
-                    "scope": f"{user_id}:{account['ctid']}"})
+                    "scope": f"{user_id}:{account_id}"})
     return {"status": "ok", "accounts": out,
             "isolation": "each account is scoped to the authenticated user"}

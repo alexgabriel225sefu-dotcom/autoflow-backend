@@ -797,13 +797,21 @@ def _dispatch(method, route, headers, body, query=None):
     if route == "multi-account" and method == "GET":
         p = _authenticate(headers)
         from apex.platform import multi_account as _multi
+        from apex.platform import mt5_link as _mt5
         status = _link.public_status(p.user_id)
-        return _ok(_multi.isolate(p.user_id, status.get("accounts") or []))
+        accounts = list(status.get("accounts") or [])
+        mt5_status = _mt5.public_status(p.user_id)
+        if mt5_status.get("linked"):
+            accounts.append({"broker": "mt5", "mode": None,
+                             "selected": mt5_status.get("isCurrentBroker")})
+        return _ok(_multi.isolate(p.user_id, accounts))
 
     if route == "account-kinds" and method == "GET":
         p = _authenticate(headers)
         from apex.platform import account_kind as _kinds
-        return _ok(_kinds.classify(p.user_id, _link.public_status(p.user_id)))
+        from apex.platform import mt5_link as _mt5
+        return _ok(_kinds.classify(p.user_id, _link.public_status(p.user_id),
+                                   mt5_status=_mt5.public_status(p.user_id)))
 
     # A manual close is deliberately a separate route from the read-only
     # account views. It authenticates first, verifies the linked account is a
