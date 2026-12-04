@@ -284,8 +284,24 @@ check("and the scan detects a real importer when there is one",
       _found == ["apex.platform.brokers"], str(_found))
 
 api = io.open(os.path.join(plat, "api.py"), encoding="utf-8").read()
-check("and no route mentions mt4 or mt5",
-      "mt4" not in api.lower() and "mt5" not in api.lower())
+# "mt5" is no longer a synonym for "this spike". The owner decided (2026-12)
+# to ship real MT5 automation through a different design entirely — a
+# client-run EA bridge, apex/brokers/mt5_bridge.py + apex/platform/mt5_link.py
+# — precisely BECAUSE this spike's cloud-vendor shape cannot give MT5
+# execution parity with cTrader without a vendor holding a trading-capable
+# password (see docs/MT5_CLOUD_CONNECTOR_SPIKE.md §2, Approach 2 vs 3). That
+# feature legitimately imports mt5_link into api.py now, and the route-level
+# test for ITS safety properties lives in tests/test_mt5_account_kind.py and
+# tests/test_mt5_bridge.py, not here.
+# What THIS file still has to prove: that api.py does not reach into the
+# cloud-vendor spike package (apex.platform.brokers) — the AST check above
+# already does that — and that MT4, which has no shipped feature of its own,
+# still has zero footprint anywhere reachable.
+check("and no route mentions mt4 (mt5 now has a real, separately-tested "
+      "feature; mt4 still has none)",
+      "mt4" not in api.lower())
+check("and no route imports the cloud-vendor spike package by name",
+      "apex.platform.brokers" not in api and "from apex.platform.brokers" not in api)
 web = os.path.join(ROOT, "..", "web", "src")
 if os.path.isdir(web):
     hits = []
