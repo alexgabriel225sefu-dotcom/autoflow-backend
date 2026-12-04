@@ -244,10 +244,14 @@ try:
     # is where that property is actually exercised (cross-user isolation,
     # revocation, rotation); this file only asserts the route exists and that
     # the single-tenant bot process it has nothing to do with is still gone.
-    _ps = open(os.path.join(os.path.dirname(os.path.dirname(
-        os.path.abspath(__file__))), "platform_server.py"), encoding="utf-8").read()
-    check("/api/mt/sync is served by the per-user bridge, not the retired one",
-          "/api/mt/sync" in _ps and "mt5_bridge" in _ps)
+    _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    _ps = open(os.path.join(_root, "platform_server.py"), encoding="utf-8").read()
+    _mtb = open(os.path.join(_root, "apex", "brokers", "mt5_bridge.py"),
+               encoding="utf-8").read()
+    check("platform_server.py serves the per-user bridge's sync path",
+          "mt5_bridge" in _ps and "mt5_bridge.SYNC_PATH" in _ps)
+    check("mt5_bridge.py is the one place that path is spelled out",
+          '"/api/mt/sync"' in _mtb)
     check("the single-tenant trading-bot process is still gone",
           not os.path.exists(os.path.join(os.path.dirname(os.path.dirname(
               os.path.abspath(__file__))), "apex", "bot.py")))
