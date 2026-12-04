@@ -64,6 +64,7 @@ from apex import redact                                          # noqa: E402
 redact.install()
 
 from apex import http_security                                   # noqa: E402
+from apex.brokers import mt5_bridge                                # noqa: E402
 from apex.platform import api as platform_api                     # noqa: E402
 from apex.platform import health as platform_health               # noqa: E402
 
@@ -73,6 +74,15 @@ from apex.platform import health as platform_health               # noqa: E402
 PORT = int(os.getenv("PORT") or 8080)
 
 _HEALTH_PATHS = ("/healthz", "/readyz")
+
+# The ApexBridge EA's sync path. Plain text, not JSON, and not under
+# platform_api.PREFIX — the EA parses nothing but a bare status code and
+# "CMD=" lines, so wrapping this in the JSON envelope would break a client
+# that cannot be told to change (see apex/brokers/mt5_bridge.py). The secret
+# that picks which user this is travels in the body, never in the URL, so it
+# cannot end up in a proxy access log or a Referer header. Imported, not
+# redeclared, so this file and mt5_bridge can never silently disagree on it.
+_MT5_SYNC_PATH = mt5_bridge.SYNC_PATH
 
 # Methods the platform API dispatches. OPTIONS is handled here and never
 # forwarded, since a preflight is a transport concern.
@@ -373,8 +383,55 @@ class Handler(BaseHTTPRequestHandler):
         self._send(status, payload, cors_headers(self._origin()))
         return True
 
+    def _mt5_sync(self):
+        """True when this was the MT5 EA sync and it has been answered.
+
+        Plain text in, plain text out, same status-code-only contract the EA
+        already speaks to apex/brokers/mtbridge.py's retired endpoint — no
+        change needed to mt5/ApexBridge.mq5. Which user this is comes from
+        the SECRET line in the body, resolved by mt5_bridge.handle_sync; a
+        bad or unknown secret is a 403, same shape as any other auth refusal
+        here, never a stack trace or a 500.
+
+        Defined after _api, not between _health and _api: the latter span is
+        asserted elsewhere (tests/test_platform_health.py) to never read a
+        request header, and this method reads Content-Length on purpose.
+        """
+        path = (self.path or "").split("?", 1)[0]
+        if path != _MT5_SYNC_PATH or self.command != "POST":
+            return False
+        raw = b""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if 0 < length <= MAX_BODY:
+                raw = self.rfile.read(length)
+        except Exception:
+            raw = b""
+        try:
+            body = raw.decode("utf-8", errors="replace")
+        except Exception:
+            body = ""
+        try:
+            status, text = mt5_bridge.handle_sync(body)
+        except Exception as e:                               # noqa: BLE001
+            print(f"[API] unhandled {type(e).__name__} on MT5 sync: "
+                  f"{redact.scrub(str(e))[:300]}")
+            status, text = 500, "ERR=internal"
+        out = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(out)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(out)
+        return True
+
     def _dispatch(self):
         if self._health():
+            return
+        if self._mt5_sync():
             return
         if self._api():
             return

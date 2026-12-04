@@ -1423,6 +1423,23 @@ def _make_broker(user, user_id=None, ctid=None):
         # nothing while looking like it had worked.
         REGIME_GATE        = getattr(_appcfg, "REGIME_GATE", "enforce"),
     )
+    # MT5, when this user has connected it (apex/platform/mt5_link.connect).
+    # Every field built above — SYMBOL, RISK_PER_TRADE, STOP_LOSS_PIPS,
+    # TRAILING_STOP, NEWS_FILTER, the EV/sentinel/regime gates, all of it — is
+    # broker-agnostic and already on fake_cfg, because the rule engine reads
+    # settings off this object and calls `broker.place_order` without caring
+    # which broker that is. So this branch does not duplicate the platform
+    # experience for MT5; it is the one point where MT5 gets the SAME
+    # experience, by handing the same cfg to a different broker.
+    #
+    # Defaults to "ctrader" for every account that has never touched MT5, so
+    # this branch changes nothing for any existing client.
+    if user.get("broker_kind") == "mt5":
+        from apex.brokers.mt5_bridge import MT5Broker
+        if not user_id:
+            raise ValueError("an MT5 account requires user_id to build its broker")
+        fake_cfg.USER_ID = str(user_id)
+        return MT5Broker(fake_cfg), fake_cfg
     broker = _CtraderBroker(fake_cfg)
     # Refine the LEVERAGE guess with the broker's real, per-instrument value
     # (regulated brokers cap some instruments below the FX-major tier — see

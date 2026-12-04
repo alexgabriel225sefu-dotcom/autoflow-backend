@@ -35,6 +35,12 @@ _DIR = os.getenv("DATA_DIR") or os.path.join(
 # never in the store itself.
 _SENSITIVE_FIELDS = {
     "ctrader_access_token", "ctrader_refresh_token",
+    # mt5_bridge_secret authorises relaying through our server for one user's
+    # MT5 EA (apex/brokers/mt5_bridge.py) — not a broker credential (no MT5
+    # login/password/server ever reaches us), but still a bearer secret that
+    # lets its holder act as that user's bridge, so it is encrypted the same
+    # way the cTrader tokens are.
+    "mt5_bridge_secret",
     # anthropic_key is no longer read anywhere — Anthropic was removed as a
     # provider. It stays listed so any value a client already pasted keeps
     # being handled as a secret rather than silently reverting to plaintext

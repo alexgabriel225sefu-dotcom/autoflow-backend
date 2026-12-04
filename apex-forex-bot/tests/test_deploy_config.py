@@ -230,13 +230,26 @@ try:
         except ValueError:
             check(f"get_broker({dead!r}) is refused", True)
 
-    # The process that used to expose /api/mt/sync is gone. The platform
-    # server must not have grown a replacement.
+    # /api/mt/sync is back (2026-12), deliberately, as a DIFFERENT route than
+    # the one removed above: it is per-user now, not a bypass of the
+    # single-tenant BROKER allowlist this section just finished proving.
+    #
+    # The old endpoint's sin was comparing every caller against ONE shared
+    # MT_BRIDGE_SECRET with no notion of which user a request was for — so
+    # "BROKER=mt is refused" would have been true and irrelevant, because the
+    # route executed orders regardless of what apex.config decided. The new
+    # one (apex/brokers/mt5_bridge.py) resolves the SECRET in the body to
+    # exactly one user_id via a server-side lookup; there is no shared
+    # secret to leak and no path that skips that lookup. tests/test_mt5_bridge.py
+    # is where that property is actually exercised (cross-user isolation,
+    # revocation, rotation); this file only asserts the route exists and that
+    # the single-tenant bot process it has nothing to do with is still gone.
     _ps = open(os.path.join(os.path.dirname(os.path.dirname(
         os.path.abspath(__file__))), "platform_server.py"), encoding="utf-8").read()
-    check("/api/mt/sync is not served",
-          "/api/mt/sync" not in _ps
-          and not os.path.exists(os.path.join(os.path.dirname(os.path.dirname(
+    check("/api/mt/sync is served by the per-user bridge, not the retired one",
+          "/api/mt/sync" in _ps and "mt5_bridge" in _ps)
+    check("the single-tenant trading-bot process is still gone",
+          not os.path.exists(os.path.join(os.path.dirname(os.path.dirname(
               os.path.abspath(__file__))), "apex", "bot.py")))
 finally:
     if _saved is None:
