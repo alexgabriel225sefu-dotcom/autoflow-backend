@@ -1301,3 +1301,123 @@ fix is considered complete.
 Next: require all four PR CI jobs to pass, then deploy only with explicit owner
 approval and verify that a recovered non-rule position no longer changes the
 next entry instrument.
+
+## MT5 Phase 1 — per-user bridge connector, cherry-picked here from the wrong branch — 2026-12-04
+
+The owner asked for MT5 to reach full automation parity with cTrader. This
+work was done, tested and pushed first on `claude/arcads-external-api-gexx7-6n4pr9`
+(a mistake — that branch is the Apex Trade Bot/site stream per `AGENTS.md`, not
+this one) before `AGENTS.md`'s two-stream split was read. Caught before it
+collided with anything: nobody had pushed to this branch since 2026-12-01, so
+the two commits below were cherry-picked here clean, with no conflicts.
+
+1. **Current branch:** `claude/apex4traders-platform-v1` (pushed from a local
+   branch named `mt5-to-platform`, built as this branch's tip
+   `68cc64938526152e24f67cf8eddaae3f49f1fd15` plus two cherry-picked commits).
+2. **Current commit:** `6a8437aa22ce5f2f5e7757bd89ef7fd47fc8215a` (previous:
+   `17d7551`, the connector itself; `6a8437a` only fixes a test false-positive
+   the first commit introduced).
+3. **Completed:**
+   - `apex/brokers/mt5_bridge.py`: `MT5Broker`, the same public shape as
+     `CtraderBroker` (`get_price`, `get_bid_ask`, `get_candles`, `get_balance`,
+     `place_order`, `close_position`, `is_connected`, `position_reported`,
+     `current_symbol`). Per-user bridge secret (`secrets.token_urlsafe(32)`),
+     generated/rotated/revoked through `user_store`, with a hashed reverse
+     index (`mt5tok:<sha256(token)>` → user_id via `set_blob`/`get_blob_strict`)
+     so the sync endpoint resolves a secret to exactly one user — the property
+     the old single-tenant `apex/brokers/mtbridge.py` (one shared
+     `MT_BRIDGE_SECRET`, one module-level `_state` dict) never had, which is
+     why that module was pulled from the broker registry in the first place.
+     Per-user in-process state (`_by_user: dict[str, dict]`), not shared.
+   - `apex/platform/mt5_link.py`: `connect`/`disconnect`/`broker_kind`/
+     `public_status` — the MT5 analogue of `ctrader_link.py`, much smaller
+     because there is no OAuth: the broker credential (MT5 login/password/
+     server) never reaches Apex4Traders at all, only an EA-relay secret does.
+   - `platform_server.py`: `/api/mt/sync` is back, serving the new per-user
+     bridge. Plain text in, plain text out — unchanged wire format, so
+     `mt5/ApexBridge.mq5` (already in the repo) needs no changes. Defined
+     after `_api()`, not between `_health()` and `_api()`, because
+     `test_platform_health.py` asserts that span never reads a request header
+     and this handler reads `Content-Length` on purpose.
+   - `apex/user_loop._make_broker`: branches to `MT5Broker` when
+     `user.get("broker_kind") == "mt5"`, defaulting to `"ctrader"` for every
+     account that has not explicitly connected MT5 — zero behaviour change for
+     any existing account. All the broker-agnostic settings built earlier in
+     the same function (`RISK_PER_TRADE`, `STOP_LOSS_PIPS`, `TRAILING_STOP`,
+     `NEWS_FILTER`, the EV/sentinel/regime gates, all of it) reach an MT5
+     account exactly as they reach a cTrader one, from the same `fake_cfg`
+     object — this is *why* MT5 gets the same platform experience rather than
+     a parallel, re-implemented one.
+   - `user_store`: `mt5_bridge_secret` added to `_SENSITIVE_FIELDS`
+     (encrypted at rest, same treatment as `ctrader_access_token`).
+   - `tests/test_deploy_config.py`: the old guard ("`/api/mt/sync` is not
+     served, and `apex/bot.py` is gone") is replaced with one that asserts the
+     NEW correct invariant — the route is back, scoped per-user, and the
+     single-tenant bot process is still gone. The single-tenant `BROKER`
+     allowlist (`config.py`, `apex/brokers/__init__.py` registry: cTrader
+     only) is completely untouched; this is a second, parallel routing
+     decision (`user.broker_kind`) inside the platform engine, not a second
+     door into that allowlist.
+4. **Changed files:** `apex-forex-bot/apex/user_loop.py` (the `_make_broker`
+   branch, ~17 lines); `apex-forex-bot/apex/user_store.py` (one field added to
+   `_SENSITIVE_FIELDS`); `apex-forex-bot/platform_server.py` (`_mt5_sync`
+   handler + dispatch wiring, ~45 lines); `apex-forex-bot/tests/test_deploy_config.py`
+   (guard assertion rewritten). New: `apex-forex-bot/apex/brokers/mt5_bridge.py`,
+   `apex-forex-bot/apex/platform/mt5_link.py`,
+   `apex-forex-bot/tests/test_mt5_bridge.py`,
+   `apex-forex-bot/tests/test_mt5_broker_selection.py`. `mt5/ApexBridge.mq5`
+   was NOT changed — the whole point of keeping the wire format identical.
+5. **Tests:** new — `test_mt5_bridge.py` (secret issuance/lookup, sync auth,
+   cross-user isolation, revocation, rotation, broker-interface shape,
+   construction-without-user_id refusal: 20 checks, all passing) and
+   `test_mt5_broker_selection.py` (5 scenarios: no `broker_kind` → cTrader,
+   explicit `"ctrader"` → cTrader, `"mt5"` → `MT5Broker` with the shared cfg
+   intact, `"mt5"` with no user_id raises, an unrecognised `broker_kind` falls
+   back to cTrader rather than crashing). A real nested-lock deadlock was
+   found and fixed during this work: `place_order` took `_lock` then called
+   `self._state()`, which took the same non-reentrant lock again — caught by
+   the test hanging rather than failing, which is worse, so a timeout-wrapped
+   run matters here more than usual. Full backend suite on this branch (after
+   the cherry-pick, at `6a8437a`): **273/273 test files passed, 0 failures.**
+   Also exercised manually over a real socket (not just direct function
+   calls): `platform_server.build_server` serving `/api/mt/sync`, a valid
+   secret returning 200/`OK`, an unknown secret returning 403.
+6. **Failures:** none, on this branch, at this commit.
+7. **Unverified integrations:** nothing here has been exercised against a real
+   MT5 terminal or a real `ApexBridge.mq5` instance — only the server side,
+   against synthetic EA-shaped sync bodies. The EA file itself was read and
+   reasoned about, not re-tested. No web UI exists yet for a client to
+   generate their own bridge secret (`mt5_link.connect` has no route in
+   `apex/platform/api.py` and no page in `web/`), so right now the only way to
+   put an account into `broker_kind: "mt5"` or obtain a secret is by calling
+   `mt5_link.connect(user_id)` directly — there is no client-facing path yet.
+8. **Security concerns:** none new identified. The design was chosen
+   specifically to avoid the two known-bad shapes: a shared secret (the
+   retired `mtbridge.py`'s own flaw) and a vendor holding a trading-capable
+   broker password (the `mt5_cloud.py`/`mt4_cloud.py` spike's whole reason for
+   staying read-only and unwired — see `docs/MT5_CLOUD_CONNECTOR_SPIKE.md`,
+   which this work deliberately diverges from: the owner explicitly wants
+   execution parity with cTrader, and a client-run EA is the only way to get
+   that without a vendor holding a master password). Worth a second pair of
+   eyes specifically on the reverse-index hashing in `mt5_bridge.py` and on
+   whether `user_store`'s local-JSON dev backend (no shared blob store) is an
+   acceptable gap for local development, given production runs on
+   Redis/Upstash where the token index actually works (see `_token_index_key`
+   and `user_store.set_blob`'s "no-op without a shared store" behaviour).
+9. **Next concrete task:** Phase 2 — generalise the account model past
+   cTrader's `ctid` as the universal account identifier. `apex/platform/account_kind.py`,
+   `apex/platform/multi_account.py` and `apex/platform/ctrader_link.py` all
+   assume cTrader-shaped accounts; an MT5 account currently has no equivalent
+   entry in the per-account demo/live classification, the risk map, or
+   anywhere the UI lists "your accounts". Then Phase 3: a web route under
+   `apex/platform/api.py` exposing `mt5_link.connect`/`disconnect`/
+   `public_status`, and a connect-MT5 page in `web/` mirroring the cTrader
+   connect flow (EA download link + secret display, shown once).
+10. **Blockers:** none. This is ready for Codex's review per
+    `docs/CODEX_CLAUDE_PROTOCOL.md` §6 — in particular, worth checking that
+    "full automation parity with MT5" is a decision the owner actually wants
+    weighed against `docs/MT5_CLOUD_CONNECTOR_SPIKE.md`'s read-only
+    recommendation, since this branch's choice (client-run EA, full
+    automation) is the explicit opposite of that document's V1.5
+    recommendation, made directly by the owner in a chat session, not
+    recorded anywhere else in the repository before this entry.
