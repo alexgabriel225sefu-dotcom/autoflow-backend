@@ -92,6 +92,12 @@ ALLOWED = {
         frozenset({"the previous product's name", "the previous price",
                    "the previous SKU",
                    "another brand's domain or contact address"})),
+    "docs/NEXT_SESSION_HANDOFF.md": (
+        "a chronological session log; one entry explains that MT5 Phase 1 was "
+        "briefly pushed to the OTHER product's own branch before AGENTS.md's "
+        "two-stream split was read, which requires naming that other product "
+        "(it legitimately exists and ships under that name — see AGENTS.md)",
+        frozenset({"the previous product's name"})),
 }
 
 BANNED = (
