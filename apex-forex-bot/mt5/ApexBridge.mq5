@@ -24,10 +24,21 @@
 //| line's first three fields, and ignores DEAL= lines it does not   |
 //| expect — but the reverse is not promised, so update the bridge   |
 //| server alongside this file, not after it.                        |
+//|                                                                  |
+//| VERSION 2.10 (2026-12): adds MODE= (your account's real demo/   |
+//| live status), SPEC= (this symbol's real contract size and       |
+//| volume limits) and TIMEFRAME= (minutes per candle this chart    |
+//| actually samples). The platform refuses to make MT5 your active |
+//| trading broker, and refuses to size an order, until it has seen |
+//| these at least once — a 2.00 install still reports market data  |
+//| and your position, but automation stays off until you update.    |
+//| Also closes a duplicate-order gap: a command is now executed at |
+//| most once even if its ack never reached the server and the same |
+//| command comes back on a later sync.                              |
 //+------------------------------------------------------------------+
 #property copyright "Apex4Traders"
 #property link      "https://apex4traders.com"
-#property version   "2.00"
+#property version   "2.10"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -73,6 +84,13 @@ void OnTimer()
    body += "ASK=" + DoubleToString(tick.ask, _Digits) + "\n";
    body += "BALANCE=" + DoubleToString(AccountInfoDouble(ACCOUNT_BALANCE), 2) + "\n";
    body += "EQUITY=" + DoubleToString(AccountInfoDouble(ACCOUNT_EQUITY), 2) + "\n";
+   body += "MODE=" + AccountModeString() + "\n";
+   body += "SPEC=" + DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_TRADE_CONTRACT_SIZE), 2) + "|" +
+           DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN), 2) + "|" +
+           DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP), 2) + "|" +
+           DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX), 2) + "|" +
+           (string)_Digits + "\n";
+   body += "TIMEFRAME=" + (string)(PeriodSeconds(Timeframe) / 60) + "\n";
 
    if(PositionSelect(_Symbol))
    {
@@ -130,6 +148,20 @@ void OnTimer()
    for(int i = 0; i < k; i++)
       if(StringFind(lines[i], "CMD=") == 0)
          HandleCommand(StringSubstr(lines[i], 4));
+}
+
+//+------------------------------------------------------------------+
+//| The account's real trade mode, read from the terminal/broker,    |
+//| never from an input or a guess — this is what unlocks letting    |
+//| the platform treat MT5 as your active automation broker.         |
+//+------------------------------------------------------------------+
+string AccountModeString()
+{
+   long mode = AccountInfoInteger(ACCOUNT_TRADE_MODE);
+   if(mode == ACCOUNT_TRADE_MODE_DEMO)    return("DEMO");
+   if(mode == ACCOUNT_TRADE_MODE_CONTEST) return("CONTEST");
+   if(mode == ACCOUNT_TRADE_MODE_REAL)    return("REAL");
+   return("");
 }
 
 //+------------------------------------------------------------------+
@@ -197,6 +229,41 @@ string BuildDealHistory()
 }
 
 //+------------------------------------------------------------------+
+//| Last 100 command ids already executed (or rejected) — a ring     |
+//| buffer, not a database: resets if the EA restarts. The server    |
+//| re-sends a command on every sync until it sees the matching ACK, |
+//| in case the ACK never arrived (a dropped response, a lost sync). |
+//| Without this, that exact retry would execute the SAME order      |
+//| twice: the id would only be dropped from the server's queue once |
+//| the ACK got through, but a response that already carried CMD=42  |
+//| would do so again on the next tick if the previous ACK for 42    |
+//| never made it back — found during review, before anyone ran this |
+//| EA against a real account.                                       |
+//+------------------------------------------------------------------+
+long g_doneIds[100];
+int  g_doneCount = 0;
+
+bool AlreadyHandled(string idStr)
+{
+   long id = StringToInteger(idStr);
+   for(int i = 0; i < g_doneCount; i++)
+      if(g_doneIds[i] == id) return(true);
+   return(false);
+}
+
+void MarkHandled(string idStr)
+{
+   long id = StringToInteger(idStr);
+   if(g_doneCount < 100)
+      g_doneIds[g_doneCount++] = id;
+   else
+   {
+      for(int i = 1; i < 100; i++) g_doneIds[i - 1] = g_doneIds[i];
+      g_doneIds[99] = id;
+   }
+}
+
+//+------------------------------------------------------------------+
 //| Execute one bot command: id|OPEN|side|lots|sl|tp  or  id|CLOSE   |
 //+------------------------------------------------------------------+
 void HandleCommand(string cmd)
@@ -205,6 +272,14 @@ void HandleCommand(string cmd)
    int n = StringSplit(cmd, '|', p);
    if(n < 2) return;
    string id = p[0], action = p[1];
+
+   if(AlreadyHandled(id))
+   {
+      // Already executed (or already rejected) — resend the ack in case
+      // the first one never reached the server, but never trade twice.
+      g_acks += "ACK=" + id + "|DUPLICATE|0\n";
+      return;
+   }
 
    if(action == "OPEN" && n >= 6)
    {
@@ -217,6 +292,7 @@ void HandleCommand(string cmd)
       else
          ok = trade.Sell(lots, _Symbol, 0.0, sl, tp, "ApexBot");
       double fill = trade.ResultPrice();
+      MarkHandled(id);
       g_acks += "ACK=" + id + "|" + (ok ? "FILLED" : "REJECTED") + "|" +
                 DoubleToString(fill, _Digits) + "\n";
       Print("ApexBridge: OPEN ", p[2], " ", DoubleToString(lots, 2), " → ",
@@ -231,6 +307,7 @@ void HandleCommand(string cmd)
          ok = trade.PositionClose(_Symbol);
          px = trade.ResultPrice();
       }
+      MarkHandled(id);
       g_acks += "ACK=" + id + "|" + (ok ? "CLOSED" : "REJECTED") + "|" +
                 DoubleToString(px, _Digits) + "\n";
       Print("ApexBridge: CLOSE → ", ok ? "done" : "REJECTED");
@@ -238,6 +315,7 @@ void HandleCommand(string cmd)
    else
    {
       // Unknown command — ack it so the queue doesn't jam
+      MarkHandled(id);
       g_acks += "ACK=" + id + "|REJECTED|0\n";
    }
 }

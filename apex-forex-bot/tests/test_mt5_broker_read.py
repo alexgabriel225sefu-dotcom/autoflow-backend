@@ -72,18 +72,19 @@ try:
                                                          "or none has been selected"},
           out)
 
-    print("\n[2] connect MT5, but the EA has not synced yet")
+    print("\n[2] connecting alone never routes reads through MT5")
     secret = _mt5link.connect(USER)["secret"]
     out = R.positions(USER)
-    check("linked but not yet synced -> unavailable, not a crash",
-          out.get("status") == R.UNAVAILABLE, out)
-    check("accountId is the mt5 sentinel", out.get("accountId") == "mt5", out)
+    check("still the cTrader refusal — connect() only links, it does not "
+          "activate (see the Phase 3 review this closes)",
+          out.get("status") == R.NOT_CONNECTED and out.get("accountId") != "mt5",
+          out)
 
-    print("\n[3] the EA syncs: a position, candles, a closed trade")
+    print("\n[3] the EA syncs: a position, candles, a closed trade, a mode")
     closed_at = int(time.time()) - 3600
     opened_at = closed_at - 3600
     body = (f"SECRET={secret}\nSYMBOL=EURUSD\nBID=1.10000\nASK=1.10020\n"
-            f"BALANCE=5000.00\nEQUITY=5010.00\n"
+            f"BALANCE=5000.00\nEQUITY=5010.00\nMODE=DEMO\n"
             f"POSITION=777|BUY|0.50|1.09500|1.09000|1.11000\n"
             f"DEAL=901|EURUSD|SELL|0.20|1.08000|1.08600|120.00|{opened_at}|{closed_at}|-0.40|-0.80\n")
     for i in range(60):
@@ -92,6 +93,14 @@ try:
                 f"{c - 0.0005:.5f}|{c + 0.0002:.5f}|120\n")
     status, resp = mb.handle_sync(body)
     check("sync accepted", status == 200 and resp.startswith("OK"), (status, resp))
+
+    print("\n[3b] activating makes MT5 this user's broker, now that a mode is known")
+    activated = _mt5link.activate(USER)
+    check("activation reports the mode back", activated.get("mode") == "demo", activated)
+    out = R.positions(USER)
+    check("still unavailable-not-crashed if read right after activation would "
+          "race a stale bridge — but this one just synced, so it must work",
+          out.get("status") == "ok", out)
 
     print("\n[4] positions() enriches the MT5 row the same way it enriches cTrader's")
     out = R.positions(USER)
@@ -104,6 +113,14 @@ try:
     check("hasStop is true — the EA reported one", row["hasStop"] is True)
     check("stopDistancePips is computed, not null", row.get("stopDistancePips") is not None, row)
     check("riskToStop is computed from entry/stop/units", row.get("riskToStop") is not None, row)
+
+    print("\n[4b] once activated, a bridge that stops syncing reads as unavailable")
+    real_last_sync = mb._by_user[USER]["last_sync"]
+    mb._by_user[USER]["last_sync"] = 0.0
+    out = R.positions(USER)
+    check("unavailable, not a crash — the EA is activated but offline",
+          out.get("status") == R.UNAVAILABLE and out.get("accountId") == "mt5", out)
+    mb._by_user[USER]["last_sync"] = real_last_sync
 
     print("\n[5] orders() is honestly always empty for MT5")
     out = R.orders(USER)

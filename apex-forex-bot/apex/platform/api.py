@@ -601,10 +601,10 @@ def _dispatch(method, route, headers, body, query=None):
         action = route.split("/", 1)[1]
         if method != "POST" and action not in ("status",):
             return _err(405, "METHOD_NOT_ALLOWED", f"{method} not allowed")
-        # connect/disconnect both switch which broker a user's account is
-        # scoped to, same reasoning as ctrader/complete and ctrader/disconnect
-        # above: neither trusts a cached session.
-        p = _authenticate(headers, fresh=action in ("connect", "disconnect"))
+        # connect/activate/disconnect all switch which broker a user's
+        # account is scoped to, same reasoning as ctrader/complete and
+        # ctrader/disconnect above: neither trusts a cached session.
+        p = _authenticate(headers, fresh=action in ("connect", "activate", "disconnect"))
         if action == "status":
             return _ok(_mt5link.public_status(p.user_id))
         if action == "connect":
@@ -612,8 +612,16 @@ def _dispatch(method, route, headers, body, query=None):
             # The secret is returned exactly once, the same way an API key
             # is shown once — the client pastes it into the EA's Secret
             # input now, because this response is the only time it exists
-            # outside encrypted storage.
+            # outside encrypted storage. connect() only links the account;
+            # see activate() below for why it does not also switch
+            # broker_kind by itself.
             return _ok({"mt5": _mt5link.connect(p.user_id)})
+        if action == "activate":
+            _id.require_verified_email(p)
+            try:
+                return _ok({"mt5": _mt5link.activate(p.user_id)})
+            except _mt5link.ActivationRefused as e:
+                return _err(409, e.code, e.message)
         if action == "disconnect":
             _mt5link.disconnect(p.user_id)
             return _ok(_mt5link.public_status(p.user_id))

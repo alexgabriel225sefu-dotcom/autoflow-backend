@@ -1,8 +1,11 @@
-"""The MT5 connect lifecycle through the actual HTTP dispatcher — the Phase 3
-surface a browser's "Connect MT5" page calls, mirroring the ctrader/* route
-tests. Proves the secret is handed out once, email verification and method
-rules are enforced the same way the cTrader routes enforce them, and that
-connecting/disconnecting flips broker_kind the way user_loop expects.
+"""The MT5 connect/activate lifecycle through the actual HTTP dispatcher —
+the Phase 3 surface a browser's "Connect MT5" page calls, mirroring the
+ctrader/* route tests. Proves the secret is handed out once, email
+verification and method rules are enforced the same way the cTrader routes
+enforce them, and — the part added after Codex's P1 review of the first cut
+of this route — that connect() alone never makes MT5 the active broker:
+activate() is a separate step, refused while the account mode is unverified
+or while automation is RUNNING for this user.
 
 Run: python3 tests/test_mt5_connect_api.py
 """
@@ -26,10 +29,25 @@ os.environ["TOKEN_ENCRYPTION_KEY"] = Fernet.generate_key().decode()
 
 from apex.platform import api as _API            # noqa: E402
 from apex.platform import identity as _ID        # noqa: E402
+from apex.platform import automation as _AUTO    # noqa: E402
+from apex.brokers import mt5_bridge as _MB       # noqa: E402
 from apex import user_store as _ustore           # noqa: E402
 
 USER = "ffffffff-2222-4222-8222-ffffffffffff"
 _fails = []
+
+# The dev/local-JSON backend this test env runs on has no shared blob store
+# (get_blob_strict always answers None without Redis/Upstash configured) —
+# only user_store.load/update (plain user records) work locally. mt5_bridge's
+# token->user_id reverse index is a blob, so it never resolves here unless
+# this is patched in, same as tests/test_mt5_bridge.py's own MemStore does.
+# load/update are left alone: those already work against the real local-JSON
+# files, and this test needs the real ones so api.py's other reads/writes
+# (trial start, entitlement, automation state) behave exactly as in dev.
+_blobs: dict = {}
+_ustore.get_blob_strict = lambda k: _blobs.get(k)
+_ustore.set_blob = lambda k, v, ttl_s=None: _blobs.__setitem__(k, v) or True
+_ustore.del_blob = lambda k: (1 if _blobs.pop(k, None) is not None else 0)
 
 
 def check(name, cond, detail=""):
@@ -77,15 +95,49 @@ check("provider is mt5", (body.get("mt5") or {}).get("provider") == "mt5", body)
 check("the stored record round-trips to the same secret the client was shown",
       _ustore.load(USER).get("mt5_bridge_secret") == secret, "load() mismatch")
 
-print("\n[5] after connecting, status reflects it and broker_kind flipped")
+print("\n[5] connecting ALONE never makes MT5 the active broker")
 status, body = _call("mt5/status")
 check("linked is now true", body.get("linked") is True, body)
-check("isCurrentBroker is true — connect() made MT5 this user's broker",
-      body.get("isCurrentBroker") is True, body)
-check("user_loop will build an MT5Broker for this user",
+check("isCurrentBroker is still false — connect() only links, it does not activate",
+      body.get("isCurrentBroker") is False, body)
+check("broker_kind is untouched by connect()",
+      _ustore.load(USER).get("broker_kind") != "mt5", _ustore.load(USER))
+check("canActivate is false — no EA sync has reported a mode yet",
+      body.get("canActivate") is False, body)
+
+print("\n[6] activating before the EA has ever synced is refused honestly")
+status, body = _call("mt5/activate", method="POST")
+check("409 MODE_UNVERIFIED, not a silent activation",
+      status == 409 and (body.get("error") or {}).get("code") == "MODE_UNVERIFIED",
+      (status, body))
+check("broker_kind is still untouched", _ustore.load(USER).get("broker_kind") != "mt5")
+
+print("\n[7] once the EA syncs and reports a real mode, activation is allowed")
+secret = _ustore.load(USER).get("mt5_bridge_secret")
+_MB.handle_sync(f"SECRET={secret}\nSYMBOL=EURUSD\nBID=1.1\nASK=1.1\n"
+                f"BALANCE=100\nEQUITY=100\nMODE=DEMO\nPOSITION=NONE\n")
+status, body = _call("mt5/status")
+check("canActivate is now true", body.get("canActivate") is True, body)
+status, body = _call("mt5/activate", method="POST")
+check("200", status == 200, (status, body))
+check("mode is reported back", (body.get("mt5") or {}).get("mode") == "demo", body)
+check("broker_kind flipped to mt5 — user_loop will build an MT5Broker",
       _ustore.load(USER).get("broker_kind") == "mt5", _ustore.load(USER))
 
-print("\n[6] disconnecting falls back to cTrader, not a half-linked MT5")
+print("\n[8] a RUNNING automation blocks activation even with a known mode")
+_ustore.update(USER, {"broker_kind": "ctrader"})  # back to a clean slate
+_AUTO._write(USER, {"state": _AUTO.RUNNING})
+status, body = _call("mt5/activate", method="POST")
+check("409 AUTOMATION_RUNNING — never swap the broker under a running loop",
+      status == 409 and (body.get("error") or {}).get("code") == "AUTOMATION_RUNNING",
+      (status, body))
+check("broker_kind stayed on ctrader", _ustore.load(USER).get("broker_kind") == "ctrader")
+_AUTO._write(USER, {"state": _AUTO.STOPPED})
+status, body = _call("mt5/activate", method="POST")
+check("activation succeeds again once automation is stopped",
+      status == 200, (status, body))
+
+print("\n[9] disconnecting falls back to cTrader, not a half-linked MT5")
 status, body = _call("mt5/disconnect", method="POST")
 check("200", status == 200, status)
 check("disconnect answers the resource flat, like ctrader/disconnect's convention",
@@ -93,7 +145,7 @@ check("disconnect answers the resource flat, like ctrader/disconnect's conventio
 check("broker_kind fell back to ctrader — never left dangling on mt5 with no secret",
       _ustore.load(USER).get("broker_kind") == "ctrader", _ustore.load(USER))
 
-print("\n[7] an unknown mt5/ action 404s instead of falling through to another route")
+print("\n[10] an unknown mt5/ action 404s instead of falling through to another route")
 status, body = _call("mt5/nonsense", method="POST")
 check("404", status == 404, (status, body))
 
