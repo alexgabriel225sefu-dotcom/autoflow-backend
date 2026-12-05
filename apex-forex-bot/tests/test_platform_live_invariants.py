@@ -355,13 +355,29 @@ _UL = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__
                         "apex", "user_loop.py")).read()
 _sites = [seg for seg in _UL.split("gates.authorize_order(")[1:]]
 check("user_loop has the two order sites", len(_sites) == 2, str(len(_sites)))
+# `_gate_binding(cfg)` is what used to be three literal kwargs reading
+# CTRADER_ACCOUNT_ID/CTRADER_ENV/PAPER_TRADING straight off the shared cfg —
+# which is exactly what let an MT5-bound loop pass the gate its own
+# *cTrader* fields, the account-binding half of Codex's P0 review. Both call
+# sites must go through the one function that knows which broker is actually
+# bound, not read those fields directly.
+_GB = _UL[_UL.index("def _gate_binding(cfg):"):_UL.index("\ndef _broker_label")]
 for _n, _seg in enumerate(_sites, 1):
     _call = _seg[:_seg.index(")\n")]
-    check(f"order site {_n} passes the account its broker is bound to",
-          "bound_account=" in _call and "CTRADER_ACCOUNT_ID" in _call,
-          "without it the gate reads only the CURRENT selection")
-    check(f"order site {_n} passes the environment its broker is bound to",
-          "bound_env=" in _call and "CTRADER_ENV" in _call)
+    check(f"order site {_n} passes what its broker is actually bound to, not "
+          f"the cTrader fields directly",
+          "_gate_binding(cfg)" in _call
+          and "CTRADER_ACCOUNT_ID" not in _call and "CTRADER_ENV" not in _call,
+          "without it the gate reads only the CURRENT cTrader selection, or "
+          "— for an MT5-bound loop — the wrong broker's fields entirely")
+check("_gate_binding binds the cTrader account/environment for a "
+      "cTrader-bound loop",
+      "CTRADER_ACCOUNT_ID" in _GB and "CTRADER_ENV" in _GB)
+check("and binds the EA-verified mode instead for an MT5-bound loop, never "
+      "the unrelated cTrader fields",
+      "MT5_VERIFIED_MODE" in _GB and 'BROKER_KIND", "ctrader") == "mt5"' in _GB
+      and '"bound_account": None' in _GB,
+      "an MT5 loop has no cTrader ctid to bind bound_account to")
 check("the order gate hands the bound account on to the live guard",
       "bound_account=bound_account" in _auth,
       "the pilot and the mode verification must judge the account the loop "

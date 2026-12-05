@@ -103,8 +103,35 @@ def _platform_mode(user_id):
 
     Raises on a store it could not read, so the caller fails closed. "We
     cannot tell" is not "no real money here".
+
+    MT5 IS A PLATFORM ACCOUNT TOO, CLASSIFIED BY ITS OWN BROKER
+
+    An account whose `broker_kind` is "mt5" has no cTrader connection to ask,
+    so `ctrader_link.selected_mode` always answered None for it — "not a
+    platform account" — whatever the EA-reported mode of the real MT5
+    terminal it trades through actually was. That made every check below this
+    one (the live-money reclassification, the platform's own live gates in
+    step 5b) unreachable for MT5, the same hole this function already closes
+    for cTrader: the mechanism could not fire, so it looked like it was
+    passing. Unlike cTrader, step 5b's own platform-live guard still only
+    knows how to ask cTrader, so it reports "no platform opinion" for an MT5
+    account and `authorize_order` reads that, correctly, as a disconnect —
+    denying every MT5 order step 5b is asked to judge. Returning
+    the real mode here is what makes that denial reachable for a live or
+    unverified MT5 account instead of the order skipping every live check
+    outright (found alongside Codex's independent review of the same gap).
+
+    "contest" and an EA that has never reported a mode (None) are folded into
+    "unknown" here, not into "demo": a fact we could not establish is not a
+    fact in our favour, and the caller already treats anything other than
+    "demo" as real money until proven otherwise.
     """
     from apex.platform import ctrader_link as _ctl
+    from apex.platform import mt5_link as _mt5l
+    if _mt5l.broker_kind(user_id) == "mt5":
+        from apex.brokers import mt5_bridge as _mb
+        mode = _mb.account_mode(user_id)
+        return mode if mode in ("demo", "live") else "unknown"
     return _ctl.selected_mode(user_id)
 
 

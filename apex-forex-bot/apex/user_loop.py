@@ -1339,6 +1339,12 @@ def _make_broker(user, user_id=None, ctid=None):
         CTRADER_REFRESH_TOKEN = user.get("ctrader_refresh_token", ""),
         CTRADER_ACCOUNT_ID    = ct_account,
         CTRADER_ENV           = user.get("ctrader_env") or "demo",
+        # Which broker `authorize_order` below is actually bound to for THIS
+        # loop — see the MT5 branch near the end of this function. Defaults
+        # to "ctrader" so every existing config object (built before MT5
+        # existed) keeps meaning exactly what it always has.
+        BROKER_KIND           = "ctrader",
+        MT5_VERIFIED_MODE     = None,
         SYMBOL           = user.get("symbol") or _appcfg.SYMBOL,
         TIMEFRAME        = user.get("timeframe", "5m"),
         CANDLES          = 240,  # M5 history for indicators (H1 gate removed → 720 was overkill)
@@ -1449,11 +1455,22 @@ def _make_broker(user, user_id=None, ctid=None):
     # during review; reproduced with a harness that asked for a real ctid on
     # an MT5-active account and got MT5 data back silently.
     if user.get("broker_kind") == "mt5" and ctid is None:
-        from apex.brokers.mt5_bridge import MT5Broker
+        from apex.brokers import mt5_bridge as _mb5
         if not user_id:
             raise ValueError("an MT5 account requires user_id to build its broker")
         fake_cfg.USER_ID = str(user_id)
-        return MT5Broker(fake_cfg), fake_cfg
+        # Dispatch below (authorize_order's bound_env/bound_account/bound_paper)
+        # must describe the broker this loop is ACTUALLY about to trade
+        # through, not the cTrader fields above — those are this user's
+        # cTrader selection (often just the "demo" default, whatever MT5 is
+        # doing), left on fake_cfg only because the rule engine reads a single
+        # broker-agnostic cfg object. Tagging the real broker and its
+        # EA-verified mode here, once, is what closes the P0 Codex's review
+        # found: a dual-linked user authorized against cTrader-demo fields
+        # while the order actually went to the MT5 terminal.
+        fake_cfg.BROKER_KIND = "mt5"
+        fake_cfg.MT5_VERIFIED_MODE = _mb5.account_mode(str(user_id))
+        return _mb5.MT5Broker(fake_cfg), fake_cfg
     broker = _CtraderBroker(fake_cfg)
     # Refine the LEVERAGE guess with the broker's real, per-instrument value
     # (regulated brokers cap some instruments below the FX-major tier — see
@@ -1468,6 +1485,39 @@ def _make_broker(user, user_id=None, ctid=None):
         if got is not None:
             fake_cfg.LEVERAGE = got
     return broker, fake_cfg
+
+
+def _gate_binding(cfg):
+    """What `gates.authorize_order`'s bound_account/bound_env/bound_paper
+    should say for the broker THIS cfg is actually bound to.
+
+    `cfg.CTRADER_ACCOUNT_ID`/`CTRADER_ENV` are always present (see
+    `_make_broker`) because the rule engine reads one broker-agnostic cfg
+    object whichever broker it is — but for an MT5-bound loop they are this
+    user's cTrader selection (commonly just the "demo" default), not the
+    broker the order is about to be dispatched to. Passing them to the gate
+    unconditionally is exactly the P0 Codex's review found: an MT5 live order
+    authorized against stale/irrelevant cTrader fields. This picks the fields
+    that actually describe where the order is going.
+    """
+    if getattr(cfg, "BROKER_KIND", "ctrader") == "mt5":
+        mode = getattr(cfg, "MT5_VERIFIED_MODE", None)
+        return {
+            # No cTrader ctid exists to compare a "selected account" against
+            # for an MT5 loop, so there is nothing to bind here — None skips
+            # that check rather than comparing against a wrong value.
+            "bound_account": None,
+            "bound_env": mode if mode in ("demo", "live") else "unknown",
+            # MT5 has no local paper-simulation mode of its own: every order
+            # the bridge dispatches is real EA-relayed execution against
+            # whatever the broker's own demo/live/contest account is.
+            "bound_paper": False,
+        }
+    return {
+        "bound_account": getattr(cfg, "CTRADER_ACCOUNT_ID", None),
+        "bound_env": getattr(cfg, "CTRADER_ENV", None),
+        "bound_paper": getattr(cfg, "PAPER_TRADING", None),
+    }
 
 
 def _broker_label(user, cfg):
@@ -5097,10 +5147,7 @@ def _loop(user_id, alert_fn, gen=None):
                         _decision, _rid = gates.authorize_order(
                             user_id, symbol=symbol, side=action, units=units,
                             sl=sl_price, tp=tp_price, origin="signal",
-                            dash=dash,
-                            bound_account=getattr(cfg, "CTRADER_ACCOUNT_ID", None),
-                            bound_env=getattr(cfg, "CTRADER_ENV", None),
-                            bound_paper=getattr(cfg, "PAPER_TRADING", None))
+                            dash=dash, **_gate_binding(cfg))
                         gates.audit(user_id, f"{action} {symbol}", _decision,
                                     origin="signal", rid=_rid)
                         # The gate's verdict, either way. Swallowed on purpose:
@@ -6203,10 +6250,7 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
 
     _decision, _rid = gates.authorize_order(
         user_id, symbol=sym, side=side, units=units, sl=sl_price, tp=tp_price,
-        origin=origin, user=user,
-        bound_account=getattr(cfg, "CTRADER_ACCOUNT_ID", None),
-        bound_env=getattr(cfg, "CTRADER_ENV", None),
-        bound_paper=getattr(cfg, "PAPER_TRADING", None))
+        origin=origin, user=user, **_gate_binding(cfg))
     gates.audit(user_id, f"{side} {sym}", _decision, origin=origin, rid=_rid)
     _claim_ok, _claim_why = _decision.allowed, _decision.reason
     if not _claim_ok:
