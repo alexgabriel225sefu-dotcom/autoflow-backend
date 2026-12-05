@@ -32,7 +32,7 @@ No MT5 login, no MT5 password, no broker server name. The bridge secret this
 module hands out authorises *relaying through our server*, nothing at the
 broker. The EA itself holds the only thing that can reach the trade server.
 
-WIRE FORMAT (v2.1, 2026-12 — see mt5/ApexBridge.mq5's own version note):
+WIRE FORMAT (v2.12, 2026-12 — see mt5/ApexBridge.mq5's own version note):
 
     SECRET=...                          this user's bridge token
     SYMBOL=EURUSD
@@ -41,6 +41,7 @@ WIRE FORMAT (v2.1, 2026-12 — see mt5/ApexBridge.mq5's own version note):
     MODE=DEMO|REAL|CONTEST               AccountInfoInteger(ACCOUNT_TRADE_MODE)
     SPEC=contractSize|volMin|volStep|volMax|digits   SymbolInfo* for _Symbol
     TIMEFRAME=5                          minutes per candle the EA samples
+    LEVERAGE=100                         AccountInfoInteger(ACCOUNT_LEVERAGE)
     POSITION=ticket|BUY|0.12|1.08400|sl|tp     or POSITION=NONE
     DEAL=posId|EURUSD|BUY|0.12|entry|exit|net|openTs|closeTs|swap|comm
                                          (repeated, one per recently closed
@@ -60,12 +61,25 @@ A pre-2.10 EA (no MODE=/SPEC=/TIMEFRAME=) leaves those fields at None —
 lots<->units conversion falls back to the legacy UNITS_PER_LOT constant,
 which is correct for standard FX and WRONG for metals/indices on an
 un-upgraded install. `mt5_link.activate()` refuses to make MT5 the active
-broker at all until a real MODE has been reported — see that module.
+broker at all until a real MODE has been reported — see that module. A
+pre-2.12 EA (no LEVERAGE=) leaves `leverage_for()` answering None, same
+"unknown, refuse to size" handling as every other missing broker read.
 
 Response:
     OK
-    CMD=42|OPEN|BUY|0.12|1.08350|1.08800   id|action|side|lots|sl|tp
-    CMD=43|CLOSE
+    CMD=42|OPEN|BUY|0.12|1.08350|1.08800|EURUSD|1718003600
+                 id|action|side|lots|sl|tp|rawSymbol|expiresAtUnix
+    CMD=43|CLOSE|987654321|1718003600
+                 id|action|ticket(or empty)|expiresAtUnix
+
+Both shapes carry an expiry (see COMMAND_TTL_S) and, for OPEN, the EA's own
+raw symbol at the moment the command was built — see place_order()'s own
+comment for why a command sitting queued across several sync cycles must
+carry what it was bound to rather than let the EA infer "whatever is
+current" at execution time. A pre-2.12 EA ignores the extra fields it does
+not parse (additive, same as every prior wire-format change here) and gets
+none of the new validation; see HandleCommand's version note in the EA for
+what a 2.12+ EA actually checks.
 """
 import hashlib
 import json
@@ -84,6 +98,18 @@ PROVIDER = "mt5_bridge"
 SYNC_PATH = "/api/mt/sync"
 STALE_AFTER = 90          # seconds without a sync -> bridge considered offline
 UNITS_PER_LOT = 100_000
+# How long a queued command remains valid once built. A command sits in the
+# durable queue until the EA's next sync picks it up — normally SyncSeconds
+# (10s by default) later, but a missed sync, a slow network or an EA that
+# was briefly stopped can stretch that gap well past the moment the command
+# was meant for. Long enough to tolerate several missed sync cycles without
+# ever refusing a command that would have landed fine; short enough that a
+# command cannot sit valid for minutes against a chart/position that has
+# since moved on. Embedded in the command line itself (not just checked
+# here) so the EA — which may receive the SAME command on several syncs
+# before its ack gets through — refuses to execute a copy that outlived its
+# window, even one this server already considered live when it was sent.
+COMMAND_TTL_S = 90
 
 _lock = threading.Lock()
 # In-process per-user cache. Market data, the position and deal history are
@@ -104,6 +130,13 @@ _by_user: dict[str, dict] = {}
 def _fresh_user_state() -> dict:
     return {
         "symbol": None,
+        # The EA's own raw MT5 symbol name (e.g. "EURUSD" or "EURUSD.a"),
+        # as opposed to "symbol" above (the bot-normalized "EUR_USD" form).
+        # Needed verbatim, not normalized, because it is embedded in queued
+        # OPEN commands so the EA can compare it against its OWN `_Symbol`
+        # at execution time with a plain string check — see place_order's
+        # command-binding comment.
+        "raw_symbol": None,
         "bid": 0.0, "ask": 0.0,
         "balance": 0.0, "equity": 0.0,
         # "demo" / "live" / "contest", or None until a 2.10+ EA reports one.
@@ -118,6 +151,15 @@ def _fresh_user_state() -> dict:
         # 2.10+ EA reports TIMEFRAME=. Used to refuse a timeframe mismatch
         # instead of silently serving the wrong bars as a match.
         "timeframe_min": None,
+        # AccountInfoInteger(ACCOUNT_LEVERAGE) from a 2.12+ EA, or None until
+        # it reports one. Account-wide, not per-symbol — MT5 retail accounts
+        # cap buying power uniformly across symbols, unlike cTrader's
+        # per-instrument margin rate, so this is the real number the broker
+        # actually enforces rather than an approximation of it. Lets
+        # leverage_for() answer honestly instead of MT5Broker lacking the
+        # method entirely, which left every MT5 automation tick unable to
+        # size a position with no explicit risk override.
+        "leverage": None,
         "position": None,
         "candles": [],
         # Reconciled with the durable queue (see _load_durable_queue) on
@@ -254,6 +296,19 @@ def _new_command_id() -> int:
     epoch, times 1000, plus a random 0-999 suffix: two instances would need
     the exact same millisecond AND the same suffix to collide."""
     return int(time.time() * 1000) * 1000 + secrets.randbelow(1000)
+
+
+def _cmd_expires_at(line: str):
+    """The expiry Unix timestamp embedded as the LAST field of a command
+    line built by place_order() below (both the OPEN and CLOSE shapes end
+    with `|{expires_at}`), or None for a line with no parseable one — an
+    old-shaped line should never exist in a fresh queue, but a line this
+    cannot parse is treated as never-expiring rather than as a reason to
+    fail the sync."""
+    try:
+        return int(line.rsplit("|", 1)[-1])
+    except (ValueError, IndexError):
+        return None
 
 
 def _to_bot_symbol(mt_symbol: str) -> str:
@@ -450,6 +505,7 @@ def handle_sync(body: str) -> tuple:
         if durable is not None:
             st["commands"] = durable
         st["symbol"] = _to_bot_symbol(fields.get("SYMBOL", ""))
+        st["raw_symbol"] = fields.get("SYMBOL") or st.get("raw_symbol")
         for src, dst in (("BID", "bid"), ("ASK", "ask"),
                          ("BALANCE", "balance"), ("EQUITY", "equity")):
             try:
@@ -526,6 +582,14 @@ def handle_sync(body: str) -> tuple:
             except ValueError:
                 pass
 
+        lev = fields.get("LEVERAGE")
+        if lev:
+            try:
+                got = float(lev)
+                st["leverage"] = got if got > 0 else None
+            except ValueError:
+                pass
+
         st["last_sync"] = time.time()
 
         for a in acks:
@@ -536,21 +600,36 @@ def handle_sync(body: str) -> tuple:
             except (ValueError, IndexError):
                 pass
         acked = set(st["acks"])
+        now_i = int(time.time())
+
+        def _still_valid(c):
+            if c["id"] in acked:
+                return False
+            # A command that outlived its TTL (see COMMAND_TTL_S) is dropped
+            # here rather than ever being sent to the EA for this exact
+            # reason: if it is never sent, it cannot be executed against
+            # whatever the EA's chart/position has since become. The EA
+            # enforces the same expiry independently, against the copy
+            # embedded in the command line itself, for a command that was
+            # already in flight to it before this check could drop it.
+            exp = _cmd_expires_at(c["line"])
+            return exp is None or now_i <= exp
+
         if durable is not None:
-            # Atomic remove-acked, against whatever the queue currently
-            # holds — not the snapshot read above, which another instance
-            # may have already moved on from. Best-effort: a sync is the
-            # EA's heartbeat, not an order being placed, so a queue write
-            # that cannot be confirmed here still answers the EA with
+            # Atomic remove-acked-or-expired, against whatever the queue
+            # currently holds — not the snapshot read above, which another
+            # instance may have already moved on from. Best-effort: a sync
+            # is the EA's heartbeat, not an order being placed, so a queue
+            # write that cannot be confirmed here still answers the EA with
             # this process's own view rather than failing the whole sync
             # (which would drop market data over a queue hiccup). The
             # stricter rule — refuse to CONFIRM an order the durable write
             # could not prove — belongs to place_order(), not here.
             new_list, _ok = _cas_queue(
-                user_id, lambda cur: [c for c in cur if c["id"] not in acked])
+                user_id, lambda cur: [c for c in cur if _still_valid(c)])
             st["commands"] = new_list
         else:
-            st["commands"][:] = [c for c in st["commands"] if c["id"] not in acked]
+            st["commands"][:] = [c for c in st["commands"] if _still_valid(c)]
         out = "OK\n" + "".join(f"CMD={c['line']}\n" for c in st["commands"])
     return 200, out
 
@@ -681,6 +760,63 @@ class MT5Broker:
             "positionId": pos.get("ticket"),
         }]
 
+    def get_open_position(self, instrument=None):
+        """The open position for `instrument`, or None when flat there.
+
+        Required by the automation loop's own tick — it calls this for the
+        focused symbol every cycle, and for every OTHER watchlist symbol
+        while scanning multi-position mode, expecting a plain None back for
+        the ones nothing is open on. Before this method existed, MT5Broker
+        had no `get_open_position` at all and that call raised
+        AttributeError on every single tick — the reason automation refused
+        to start on an MT5 account outright (see automation._preflight).
+
+        Unlike `_check_symbol` (used by the single-symbol market-data reads),
+        this must NOT raise for a symbol other than the EA's own — the
+        multi-position scan asking about a watchlist symbol this bridge
+        genuinely has no position on is not a broker error, it is a correct
+        'nothing here' answer, same as cTrader's own per-symbol filter
+        returns None rather than raising for a symbol with no open
+        position."""
+        if cfg.PAPER_TRADING:
+            return None
+        self._fresh()
+        st = self._state()
+        pos = st["position"]
+        if not pos:
+            return None
+        have = st["symbol"]
+        if (instrument is not None and have
+                and _normalize_symbol(instrument) != _normalize_symbol(have)):
+            return None
+        return {
+            "instrument": have, "symbol": have, "side": pos["side"],
+            "units": round(pos["lots"] * _contract_size(st), 2),
+            "entryPrice": pos["entry"] or None,
+            "stopLoss": pos.get("sl"), "takeProfit": pos.get("tp"),
+            "sl": pos.get("sl"), "tp": pos.get("tp"),
+            "openTime": None, "positionId": pos.get("ticket"),
+        }
+
+    def leverage_for(self, instrument=None):
+        """This account's real leverage, as the EA reports it
+        (AccountInfoInteger(ACCOUNT_LEVERAGE)), or None until a 2.12+ EA has
+        synced at least once.
+
+        Account-wide rather than per-symbol: unlike cTrader's variable
+        per-instrument margin rate, a retail MT5 account's leverage caps
+        buying power the same way across every symbol, so this is the real
+        number the broker enforces, not an approximation standing in for a
+        per-symbol one the wire protocol does not carry. `None` means
+        exactly what it does everywhere else in this codebase — callers
+        must not size an order on a guess; `leverage_for_symbol` in
+        user_loop.py already refuses to size when this returns None, the
+        same as it does for a cTrader read that fails."""
+        if cfg.PAPER_TRADING:
+            return None
+        lev = self._state().get("leverage")
+        return float(lev) if lev else None
+
     def get_pending_orders(self):
         """Always empty: the EA's wire protocol has no concept of a working
         (not-yet-filled) order — OPEN commands fill immediately at market or
@@ -742,17 +878,63 @@ class MT5Broker:
             return {"orderId": "PAPER_" + str(int(time.time() * 1000)), "status": "FILLED"}
         self._check_symbol(instrument)
         cmd_id = _new_command_id()
+        expires_at = int(time.time()) + COMMAND_TTL_S
         with _lock:
             # NOT self._state() — that takes _lock itself, and this block
             # already holds it. threading.Lock is not reentrant, so that
             # would deadlock the very first live order every time.
             st = _state_for(self.user_id)
             if side == "CLOSE":
-                line = f"{cmd_id}|CLOSE"
+                # Bound to the position ticket THIS call means to close — the
+                # EA's most recently reported one — not left for the EA to
+                # infer "whatever is open" at execution time. A CLOSE can sit
+                # queued across several syncs before it is acked; if the
+                # position it was meant for closes and a new one opens in
+                # that window, an unbound CLOSE would land on the NEW
+                # position instead of doing nothing (or erroring) for the one
+                # that is already gone. Empty when no position is currently
+                # known (e.g. a close requested right after a restart with no
+                # recent sync) — the EA then falls back to its old behaviour
+                # of closing whatever is open, which is no worse than before
+                # this field existed.
+                pos = st.get("position") or {}
+                ticket = pos.get("ticket") or ""
+                line = f"{cmd_id}|CLOSE|{ticket}|{expires_at}"
             else:
+                vol_min = st.get("vol_min")
                 lots = max(0.01, round(units / _contract_size(st), 2))
+                # Reject rather than let the EA round UP past what was
+                # approved. The EA's own NormalizeLots() clamps up to the
+                # broker's REAL minimum, which can be well above the 0.01
+                # floor just applied — silently inflating an
+                # already-risk-approved order size with no re-check against
+                # that approval. Refusing here, before anything is queued,
+                # is the point where the real minimum (from a 2.10+ EA's
+                # SPEC=) is actually known; a pre-2.10 EA that has never
+                # reported one leaves `vol_min` None and this is skipped,
+                # same residual gap the legacy UNITS_PER_LOT fallback
+                # already has everywhere else in this file.
+                if vol_min and lots < vol_min:
+                    raise RuntimeError(
+                        f"MT5 bridge: {lots:.2f} lots is below this "
+                        f"symbol's broker minimum of {vol_min:.2f} — "
+                        f"refusing to send an order the EA would have to "
+                        f"round up past the size that was approved")
+                # The EA's own raw symbol name, embedded so it can compare
+                # against its CURRENT `_Symbol` at execution time rather
+                # than trusting that nothing changed since this command was
+                # built. A command can sit queued across several sync
+                # cycles; if the chart this EA is attached to changes in
+                # that window (a different pair dragged onto it, or a
+                # second EA instance with the same secret), an unbound OPEN
+                # would execute on whatever symbol happens to be current
+                # instead of refusing. Falls back to the bot-normalized form
+                # only when no raw sync has ever been seen, which should not
+                # happen for a connected, synced EA.
+                sym_for_ea = st.get("raw_symbol") or st.get("symbol") or ""
                 line = (f"{cmd_id}|OPEN|{side}|{lots:.2f}|"
-                        f"{(sl or 0):.5f}|{(tp or 0):.5f}")
+                        f"{(sl or 0):.5f}|{(tp or 0):.5f}|"
+                        f"{sym_for_ea}|{expires_at}")
             new_cmd = {"id": cmd_id, "line": line}
             # Always the durable path, never a branch on whether one is
             # "configured" — generate_secret() guarantees a record exists

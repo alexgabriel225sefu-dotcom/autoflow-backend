@@ -147,7 +147,27 @@ def account_mode(user_id):
     stored. It is deliberately not folded into `demo` — "I do not know what
     this account is" and "this account is a practice account" must never be
     the same answer.
+
+    MT5 IS A CONNECTED ACCOUNT TOO
+
+    This asked `ctrader_link` exclusively, so an MT5-linked account was
+    always `unknown` here — "not connected" — whatever the EA had actually
+    reported, which made `capability()` refuse automation for every MT5
+    account with `NOT_CONNECTED`/`REAUTH_REQUIRED`, licence and plan
+    notwithstanding. The same shape of gap `gates._platform_mode` closes
+    for live-order authorization, closed here for the separate question of
+    whether this account may automate at all. "contest" and an EA that has
+    never reported a mode both fold into `unknown`, not `demo` — a fact
+    this function could not establish is not a fact in the client's favour.
     """
+    try:
+        from apex.platform import mt5_link as _mt5l
+        if _mt5l.broker_kind(user_id) == "mt5":
+            from apex.brokers import mt5_bridge as _mb
+            mode = _mb.account_mode(user_id)
+            return mode if mode in (DEMO, LIVE) else UNKNOWN
+    except Exception:                                   # noqa: BLE001
+        return UNKNOWN
     try:
         status = _link.public_status(user_id)
     except Exception:                                   # noqa: BLE001
@@ -306,7 +326,8 @@ def capability(user_id, *, now=None):
                         message="this cTrader connection has expired — "
                                 "connect the account again")
         return dict(out, reason="NOT_CONNECTED", badge=BADGE_NOT_CONNECTED,
-                    message="connect a cTrader demo account and select it")
+                    message="connect a demo broker account (cTrader or MT5) "
+                            "and make sure it has synced at least once")
 
     if _reauth_needed(user_id, now=now):
         return dict(out, reason="REAUTH_REQUIRED", badge=BADGE_REAUTH,

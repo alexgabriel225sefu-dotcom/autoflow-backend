@@ -47,10 +47,31 @@
 //| chart's — a history entry for a different symbol than the one     |
 //| this EA is attached to no longer has its prices corrupted to the  |
 //| chart symbol's decimal count.                                     |
+//|                                                                  |
+//| VERSION 2.12 (2026-12): command binding + persistent dedup, and   |
+//| a LEVERAGE= field so the platform can size positions on MT5 the   |
+//| same way it does on cTrader.                                      |
+//|  - OPEN now carries the symbol it was built for and an expiry;    |
+//|    this EA refuses one for a different symbol (the chart changed  |
+//|    since the command was queued) or one that has outlived its     |
+//|    window, instead of executing it against whatever is current.   |
+//|  - CLOSE now carries the position ticket it means to close; this  |
+//|    EA refuses one that no longer matches the open position         |
+//|    instead of closing whatever happens to be open. A command with |
+//|    no ticket (an older server, or no position known when it was    |
+//|    queued) falls back to the old "close whatever is open" rule.   |
+//|  - Already-handled command ids now persist in the terminal's      |
+//|    global variables, not a 100-slot in-memory ring buffer — an EA |
+//|    restart no longer forgets which commands it already executed,  |
+//|    which is what let the server's own resend-until-ACK behaviour  |
+//|    execute the SAME order twice across a restart.                 |
+//|  - LEVERAGE= reports AccountInfoInteger(ACCOUNT_LEVERAGE) so the   |
+//|    platform's position sizing has a real number instead of no     |
+//|    leverage_for() at all.                                          |
 //+------------------------------------------------------------------+
 #property copyright "Apex4Traders"
 #property link      "https://apex4traders.com"
-#property version   "2.11"
+#property version   "2.12"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -103,6 +124,7 @@ void OnTimer()
            DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX), 2) + "|" +
            (string)_Digits + "\n";
    body += "TIMEFRAME=" + (string)(PeriodSeconds(Timeframe) / 60) + "\n";
+   body += "LEVERAGE=" + (string)AccountInfoInteger(ACCOUNT_LEVERAGE) + "\n";
 
    if(PositionSelect(_Symbol))
    {
@@ -274,42 +296,63 @@ string BuildDealHistory()
 }
 
 //+------------------------------------------------------------------+
-//| Last 100 command ids already executed (or rejected) — a ring     |
-//| buffer, not a database: resets if the EA restarts. The server    |
-//| re-sends a command on every sync until it sees the matching ACK, |
-//| in case the ACK never arrived (a dropped response, a lost sync). |
-//| Without this, that exact retry would execute the SAME order      |
-//| twice: the id would only be dropped from the server's queue once |
-//| the ACK got through, but a response that already carried CMD=42  |
-//| would do so again on the next tick if the previous ACK for 42    |
-//| never made it back — found during review, before anyone ran this |
-//| EA against a real account.                                       |
+//| Command ids already executed (or rejected), persisted as the      |
+//| terminal's own global variables rather than an in-memory ring     |
+//| buffer — a ring buffer resets if the EA restarts, and the server  |
+//| re-sends a command on every sync until it sees the matching ACK,  |
+//| in case the ACK never arrived (a dropped response, a lost sync).  |
+//| An in-memory-only record of "already done" means an EA restart    |
+//| between a fill and its ACK getting through forgets the fill ever  |
+//| happened, and the next resend of that same command executes the   |
+//| SAME order a second time — found during review as the exact gap   |
+//| the original 2.10 ring buffer closed only until the next restart. |
+//| GlobalVariable* persists in the TERMINAL (not this EA's own       |
+//| memory) across both an EA restart and a terminal restart, which   |
+//| is what actually closes it. Pruned by age rather than left to      |
+//| grow forever — a command's own expiry (far shorter than GV_TTL_S) |
+//| means nothing legitimate is still "pending" this long after it    |
+//| was marked handled; this is housekeeping, not a safety window.    |
 //+------------------------------------------------------------------+
-long g_doneIds[100];
-int  g_doneCount = 0;
+#define GV_PREFIX "ApexBridgeDone_"
+#define GV_TTL_S  (7 * 86400)
 
 bool AlreadyHandled(string idStr)
 {
-   long id = StringToInteger(idStr);
-   for(int i = 0; i < g_doneCount; i++)
-      if(g_doneIds[i] == id) return(true);
-   return(false);
+   return(GlobalVariableCheck(GV_PREFIX + idStr));
 }
 
 void MarkHandled(string idStr)
 {
-   long id = StringToInteger(idStr);
-   if(g_doneCount < 100)
-      g_doneIds[g_doneCount++] = id;
-   else
+   GlobalVariableSet(GV_PREFIX + idStr, (double)TimeCurrent());
+   PruneOldHandled();
+}
+
+//+------------------------------------------------------------------+
+//| Housekeeping: drop handled-command markers older than GV_TTL_S so |
+//| this terminal's global-variable list does not grow without bound  |
+//| over months of live trading. Walked backwards because deleting by |
+//| index shifts everything after it forward.                         |
+//+------------------------------------------------------------------+
+void PruneOldHandled()
+{
+   datetime now = TimeCurrent();
+   int total = GlobalVariablesTotal();
+   for(int i = total - 1; i >= 0; i--)
    {
-      for(int i = 1; i < 100; i++) g_doneIds[i - 1] = g_doneIds[i];
-      g_doneIds[99] = id;
+      string name = GlobalVariableName(i);
+      if(StringFind(name, GV_PREFIX) != 0) continue;
+      datetime ts = (datetime)GlobalVariableGet(name);
+      if(now - ts > GV_TTL_S)
+         GlobalVariableDel(name);
    }
 }
 
 //+------------------------------------------------------------------+
-//| Execute one bot command: id|OPEN|side|lots|sl|tp  or  id|CLOSE   |
+//| Execute one bot command:                                         |
+//|   id|OPEN|side|lots|sl|tp|rawSymbol|expiresAt   (2.12+)          |
+//|   id|OPEN|side|lots|sl|tp                       (pre-2.12 server) |
+//|   id|CLOSE|ticket|expiresAt                     (2.12+)          |
+//|   id|CLOSE                                      (pre-2.12 server) |
 //+------------------------------------------------------------------+
 void HandleCommand(string cmd)
 {
@@ -328,6 +371,32 @@ void HandleCommand(string cmd)
 
    if(action == "OPEN" && n >= 6)
    {
+      // A 2.12+ command carries the symbol and expiry it was built for.
+      // Checked BEFORE anything is sent to the trade server: a command
+      // that sat queued across several sync cycles must not execute
+      // against a chart that has since changed, or long after the moment
+      // it was meant for — see place_order()'s own comment in
+      // apex/brokers/mt5_bridge.py for why this matters.
+      if(n >= 8)
+      {
+         string wantSymbol = p[6];
+         datetime expiresAt = (datetime)StringToInteger(p[7]);
+         if(TimeCurrent() > expiresAt)
+         {
+            MarkHandled(id);
+            g_acks += "ACK=" + id + "|EXPIRED|0\n";
+            Print("ApexBridge: OPEN ", id, " expired before it could run — skipped");
+            return;
+         }
+         if(StringCompare(wantSymbol, _Symbol, false) != 0)
+         {
+            MarkHandled(id);
+            g_acks += "ACK=" + id + "|WRONG_SYMBOL|0\n";
+            Print("ApexBridge: OPEN ", id, " was for ", wantSymbol,
+                  " but this chart is ", _Symbol, " — refused, not executed here");
+            return;
+         }
+      }
       double lots = NormalizeLots(StringToDouble(p[3]));
       double sl   = StringToDouble(p[4]);
       double tp   = StringToDouble(p[5]);
@@ -345,10 +414,40 @@ void HandleCommand(string cmd)
    }
    else if(action == "CLOSE")
    {
+      // A 2.12+ command carries the ticket it means to close and an
+      // expiry. An empty ticket (an older server, or no position known
+      // when the close was queued) falls back to the pre-2.12 behaviour
+      // of closing whatever is open on this chart.
+      string wantTicket = (n >= 3) ? p[2] : "";
+      if(n >= 4)
+      {
+         datetime expiresAt = (datetime)StringToInteger(p[3]);
+         if(TimeCurrent() > expiresAt)
+         {
+            MarkHandled(id);
+            g_acks += "ACK=" + id + "|EXPIRED|0\n";
+            Print("ApexBridge: CLOSE ", id, " expired before it could run — skipped");
+            return;
+         }
+      }
       bool ok = true;
       double px = 0;
       if(PositionSelect(_Symbol))
       {
+         string haveTicket = (string)PositionGetInteger(POSITION_TICKET);
+         if(StringLen(wantTicket) > 0 && wantTicket != haveTicket)
+         {
+            // The position this close was meant for is gone — a different
+            // one is open now. Closing it anyway would be exactly the
+            // review finding this field closes: a stale CLOSE landing on
+            // the WRONG position because none of this was checked.
+            MarkHandled(id);
+            g_acks += "ACK=" + id + "|WRONG_POSITION|0\n";
+            Print("ApexBridge: CLOSE ", id, " was for ticket ", wantTicket,
+                  " but the open position here is ", haveTicket,
+                  " — refused, not closed");
+            return;
+         }
          ok = trade.PositionClose(_Symbol);
          px = trade.ResultPrice();
       }

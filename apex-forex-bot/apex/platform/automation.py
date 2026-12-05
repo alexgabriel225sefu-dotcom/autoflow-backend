@@ -476,6 +476,49 @@ def why(user_id, *, loop_reader=None, declines_reader=None,
     return out
 
 
+def _mt5_preflight_tail(user_id, rule):
+    """The MT5 equivalent of the cTrader block in `_preflight` below it:
+    entitlement, a broker-confirmed mode, and the emergency re-check now
+    that the mode and instruments are known.
+
+    Deliberately NOT threaded through the cTrader-specific middle of
+    `_preflight` — there is no ctid to compare across two reads
+    (ACCOUNT_CHANGED), no live pilot allowlist keyed by one, and no
+    separate "stored at link time" vs "broker-reconfirmed now" readings to
+    reconcile: the MT5 bridge state IS the broker's own answer, as of the
+    EA's last sync, read fresh here exactly as it would be read fresh a
+    second time.
+
+    A live MT5 account needs no bespoke refusal of its own: `_ent.
+    require_automation` already asks `entitlement.account_mode`, which is
+    now MT5-aware (see that module) and routes a live MT5 account through
+    the exact same global release-switch refusal every live cTrader
+    account already gets when the switch is closed. Nothing here can let a
+    live MT5 loop start that a live cTrader one could not.
+    """
+    _ent.require_automation(user_id)            # raises NotEntitled
+    from apex.brokers import mt5_bridge as _mb
+    try:
+        mode = _mb.account_mode(user_id)
+    except Exception as e:
+        raise AutomationRefused(
+            "STORE_UNAVAILABLE",
+            f"could not confirm this MT5 account's mode, so nothing was "
+            f"started: {e}")
+    if mode not in (DEMO, LIVE):
+        raise AutomationRefused(
+            "MODE_UNVERIFIED",
+            "the EA has not reported a verified demo/live mode yet — make "
+            "sure it is running and has synced at least once since "
+            "activating MT5")
+    conn = {"mode": mode, "ctid": None, "provider": "mt5"}
+    # Asked a second time, now that the mode and the instruments are known —
+    # same reasoning as the cTrader path's own second call just below.
+    for symbol in (rule.get("symbols") or [None]):
+        _emerg.check(user_id=user_id, symbol=symbol, mode=mode)
+    return rule, conn
+
+
 def _preflight(user_id, rule_doc_id, *, mode_lister=None):
     """(rule, connection) or raise. Every refusal names its own cause.
 
@@ -511,30 +554,26 @@ def _preflight(user_id, rule_doc_id, *, mode_lister=None):
             f"has never been validated and frozen, so there are no terms to "
             f"trade")
 
-    # MT5 AUTOMATION IS REFUSED HERE, NOT LEFT TO FAIL AT RUNTIME.
+    # MT5 TAKES A DIFFERENT PATH FROM HERE, NOT THE CTRADER-SPECIFIC ONE BELOW.
     #
     # Everything below this line assumes the loop it is about to start will
-    # trade through the cTrader adapter. For an account whose `broker_kind`
-    # is "mt5", `user_loop._make_broker` returns the MT5 one instead — which has
-    # no `get_open_position()` and no `leverage_for()`, both called on every
-    # tick of the non-paper trading loop. Before this check, a DUAL-linked
-    # user (an MT5 account activated, but who still has an older cTrader
-    # connection sitting around) passed every check below unchanged — this
-    # function only ever looked at the cTrader connection, never at which
-    # broker `_make_broker` would actually build — and started a loop that
-    # then failed silently on every single tick. Found during Codex's review
-    # of this PR, grouped with the MT5-only P1s rather than invented new.
-    #
-    # Refusing here, rather than half-implementing the missing broker
-    # methods under time pressure, is the explicit choice Codex's review
-    # offered: "implement the complete MT5 broker contract, or refuse at
-    # activation with a clear, tested reason." The full contract (confirmed
-    # fills, real position/deal reconciliation, command binding) is tracked
-    # separately; until it lands, no MT5 account — demo or live — starts
-    # automation. This is strictly a new refusal, not a loosening of
-    # anything: every account that could start automation before this line
-    # still can, unless it is MT5-active, which could never have ticked
-    # successfully anyway.
+    # trade through the cTrader adapter — a stored connection, a ctid, a
+    # broker-reconfirmed mode compared against it, the live pilot's
+    # ctid-keyed allowlist. None of that exists for an MT5 account, and this
+    # function used to not even ask: it only ever looked at the cTrader
+    # connection, never at which broker `user_loop._make_broker` would
+    # actually build, so a DUAL-linked user (MT5 activated, an older
+    # cTrader connection still on file) passed every check below unchanged
+    # and started a loop that failed on every tick calling broker methods
+    # `MT5Broker` did not yet implement. Earlier in this PR that was closed
+    # by refusing MT5 automation outright; now that `get_open_position()`,
+    # `leverage_for()` and bound/expiring commands exist on the MT5 side
+    # (see apex/brokers/mt5_bridge.py), the refusal is narrowed to what is
+    # still actually missing: a live engine extension for MT5, which this
+    # delegates to the SAME global release switch every live account is
+    # already refused by (via `entitlement.account_mode`, now MT5-aware —
+    # see that module). A verified MT5 DEMO account starts exactly like a
+    # cTrader demo account always has.
     try:
         _is_mt5 = _mt5_link.broker_kind(user_id) == "mt5"
     except Exception as e:
@@ -547,11 +586,7 @@ def _preflight(user_id, rule_doc_id, *, mode_lister=None):
             f"could not read this account's broker selection, so nothing "
             f"was started: {e}")
     if _is_mt5:
-        raise AutomationRefused(
-            "MT5_AUTOMATION_UNAVAILABLE",
-            "automation cannot start on an MT5 account yet — the MT5 "
-            "broker's open-position and sizing contract isn't complete. "
-            "Switch back to cTrader to run automation for now")
+        return _mt5_preflight_tail(user_id, rule)
 
     conn = _link.get_ctrader_connection(user_id)
     if not conn:
