@@ -11,6 +11,7 @@ implementation and so never exercise this path at all.
 
 Run: python3 tests/test_mt5_durable_queue.py
 """
+import json
 import os
 import sys
 import types
@@ -53,7 +54,7 @@ class SharedBackend:
     def install(self):
         self.saved = {n: getattr(user_store, n) for n in (
             "load", "update", "get_blob", "get_blob_strict", "set_blob",
-            "del_blob", "_USE_REDIS")}
+            "del_blob", "_eval", "_USE_REDIS")}
         user_store._USE_REDIS = True
         user_store.load = lambda uid: dict(self.users.get(str(uid), {}))
         user_store.update = (lambda uid, patch, **k:
@@ -62,6 +63,22 @@ class SharedBackend:
         user_store.get_blob_strict = lambda k: self.kv.get(k)
         user_store.set_blob = lambda k, v, ttl_s=None: self.kv.__setitem__(k, v) or True
         user_store.del_blob = lambda k: (1 if self.kv.pop(k, None) is not None else 0)
+
+        # apex.platform.store.replace_if_unchanged's compare-and-set goes
+        # through user_store._eval (a real Lua script in production) — a
+        # faithful fake so the atomic path, not just a plain get/set, is
+        # what this file's "two instances" scenarios actually exercise.
+        def _fake_eval(script, keys, args):
+            key = keys[0]
+            expected, new = args[0], args[1]
+            cur = self.kv.get(key)
+            if cur is None:
+                return 0
+            if cur != expected:
+                return -1
+            self.kv[key] = new
+            return 1
+        user_store._eval = _fake_eval
 
     def restore(self):
         for n, f in self.saved.items():
@@ -72,6 +89,7 @@ backend = SharedBackend()
 backend.install()
 
 from apex.brokers import mt5_bridge as mb  # noqa: E402
+from apex.platform import store as _store  # noqa: E402
 
 try:
     print("\n1. a command placed on one instance reaches the EA via another")
@@ -122,6 +140,41 @@ try:
     check("both commands are present, not one clobbering the other",
           resp.count("CMD=") == 2, resp)
 
+    print("\n4b. a genuine concurrent write is retried, not clobbered — the P1 "
+          "a plain get-then-set around the queue could not have closed")
+    with mb._lock:
+        mb._by_user.pop("durable-user", None)
+    key = mb._cmdq_key("durable-user")
+    calls = {"n": 0}
+    real_replace = _store.replace_if_unchanged
+
+    def flaky_replace(k, expected, new):
+        # On the FIRST attempt only, simulate another instance's write
+        # landing between this call's read and its write — exactly the
+        # interleaving Codex's harness found. The real implementation
+        # must see its `expected` no longer matches and retry against the
+        # now-current value instead of overwriting it.
+        calls["n"] += 1
+        if calls["n"] == 1:
+            backend.kv[k] = json.dumps(
+                json.loads(backend.kv[k]) + [{"id": 999999, "line": "999999|CLOSE"}])
+        return real_replace(k, expected, new)
+
+    _store.replace_if_unchanged = flaky_replace
+    try:
+        new_list, ok = mb._cas_queue(
+            "durable-user", lambda cur: cur + [{"id": 1, "line": "1|CLOSE"}])
+    finally:
+        _store.replace_if_unchanged = real_replace
+    check("the retry succeeded", ok is True, (new_list, ok))
+    check("the interleaved writer's entry (999999) survived the retry — "
+          "not clobbered by a blind overwrite",
+          any(c["id"] == 999999 for c in new_list), new_list)
+    check("this call's own entry (1) is also present",
+          any(c["id"] == 1 for c in new_list), new_list)
+    check("more than one attempt was actually needed — this proved the "
+          "retry path, not just the happy path", calls["n"] >= 2, calls["n"])
+
     print("\n5. disconnecting clears the durable queue, not just the in-process one")
     mb.revoke("durable-user")
     raw = user_store.get_blob(mb._cmdq_key("durable-user"))
@@ -133,6 +186,34 @@ try:
     raw = user_store.get_blob(mb._cmdq_key("durable-user"))
     check("a fresh secret does not inherit a stale queue",
           raw in (None, "[]"), raw)
+
+    print("\n7. place_order() refuses to say QUEUED when a configured "
+          "backend cannot confirm the write — the other half of the P1: "
+          "a silent gap between 'in memory has it' and 'durable has it' "
+          "is exactly how an accepted order used to vanish on the next sync")
+    with mb._lock:
+        mb._by_user.pop("durable-user", None)
+    broker_c = mb.MT5Broker(types.SimpleNamespace(USER_ID="durable-user"))
+    sync_c = (f"SECRET={tok2}\nSYMBOL=EURUSD\nBID=1.08\nASK=1.0801\n"
+              f"BALANCE=1000\nEQUITY=1000\nMODE=DEMO\nPOSITION=NONE\n")
+    mb.handle_sync(sync_c)
+
+    def always_unavailable(k, expected, new):
+        return "unavailable"
+
+    _store.replace_if_unchanged = always_unavailable
+    try:
+        try:
+            broker_c.place_order("BUY", 100_000, "EURUSD")
+            check("place_order raises instead of claiming QUEUED", False)
+        except RuntimeError as e:
+            check("place_order raises instead of claiming QUEUED",
+                  "could not confirm" in str(e), str(e))
+    finally:
+        _store.replace_if_unchanged = real_replace
+    raw = user_store.get_blob(mb._cmdq_key("durable-user"))
+    check("the unconfirmed order never made it into the durable queue either",
+          json.loads(raw) == [], raw)
 
 finally:
     backend.restore()

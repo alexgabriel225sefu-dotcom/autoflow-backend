@@ -75,6 +75,7 @@ import time
 
 from apex import config as cfg
 from apex import user_store
+from apex.platform import store as _store
 
 PROVIDER = "mt5_bridge"
 # The single source of truth for the EA's sync path — platform_server.py
@@ -92,7 +93,7 @@ _lock = threading.Lock()
 # decided to place, and losing one on a restart, or splitting a user's
 # syncs and orders across two instances that each keep their own copy,
 # means an order is silently never sent — found as a real P1 during review.
-# See _load_durable_queue/_save_durable_queue: the command queue is mirrored
+# See _load_durable_queue/_cas_queue: the command queue is mirrored
 # to the shared store (when one is configured) on every read and write, so
 # every instance converges on the same queue instead of each guessing from
 # its own memory. Nothing here is a credential, so nothing here needs
@@ -152,25 +153,81 @@ def _cmdq_key(user_id: str) -> str:
     return f"mt5cmdq:{user_id}"
 
 
+def _durable_configured() -> bool:
+    """Whether a shared backend was ever meant to back this queue. This is
+    a static fact about the deployment (production always has one), never
+    the outcome of one call — the two must stay separate, see _cas_queue's
+    docstring for why conflating them was a P1."""
+    return bool(user_store._USE_REDIS)
+
+
+def _ensure_queue_record(user_id: str) -> None:
+    """Create an empty durable queue record if none exists yet.
+    generate_secret()/revoke() both call this so a read never sees
+    "missing" (no record ever written) just because nobody has written to
+    it, and so a fresh secret or a disconnect starts from a clean queue —
+    any command still pending under a previous secret belonged to a
+    connection this replaces, not to the one about to be used."""
+    _store.write_raw(_cmdq_key(user_id), "[]")
+
+
 def _load_durable_queue(user_id: str):
-    """The pending-command queue from the shared store, or None when there
-    is no shared store to read it from — dev-local has only the in-process
-    cache, same limitation user_store's own blob functions already
-    document for every other blob. None means "could not ask", never
-    "empty": a caller must not overwrite the in-process cache with nothing
-    just because this failed to reach the store."""
-    raw = user_store.get_blob(_cmdq_key(user_id))
+    """(queue, raw) from the shared store. queue is None when there is no
+    record at all — no shared backend configured (dev-local, nothing ever
+    written via _ensure_queue_record) or the store could not answer even
+    once. raw is the exact string read, needed to compare-and-set it back
+    unchanged by anyone else in between."""
+    raw = _store.read_raw(_cmdq_key(user_id))
     if raw is None:
-        return None
+        return None, None
     try:
         data = json.loads(raw)
     except (ValueError, TypeError):
-        return []
-    return data if isinstance(data, list) else []
+        data = []
+    return (data if isinstance(data, list) else []), raw
 
 
-def _save_durable_queue(user_id: str, queue: list) -> None:
-    user_store.set_blob(_cmdq_key(user_id), json.dumps(queue))
+def _cas_queue(user_id: str, mutate):
+    """Atomically apply `mutate(list) -> list` to the durable queue and
+    report whether it is actually confirmed saved.
+
+    A plain GET-then-SET around one JSON blob is not safe across
+    instances: a sync on instance A and a place_order() on instance B can
+    both read the same queue and each overwrite it with their own version,
+    silently dropping whichever write landed second — found during review,
+    with a harness that ran two copies of this module against one fake
+    store and got two accepted orders but only one survived. This instead
+    uses `apex.platform.store.replace_if_unchanged`, a real compare-and-set
+    (a Lua script against a real Redis/Upstash backend, not two round
+    trips with a window between them): a conflicting write is retried
+    against the now-current value instead of clobbering it.
+
+    Returns (new_list, ok). ok is False when there is no durable record at
+    all (dev-local, nothing ever written — see _durable_configured(), which
+    tells that case apart from this one) or a configured backend could not
+    confirm the write after a few attempts. Callers MUST NOT treat ok=False
+    as "saved": a configured backend that cannot confirm a write is exactly
+    the case that must not be reported as queued, which is the other half
+    of the same review finding — place_order() used to say QUEUED even
+    when the save underneath it had silently failed.
+    """
+    attempt_list = []
+    for _ in range(5):
+        current, raw = _load_durable_queue(user_id)
+        if raw is None:
+            return (current or []), False
+        new_list = mutate(list(current))
+        attempt_list = new_list
+        result = _store.replace_if_unchanged(
+            _cmdq_key(user_id), raw, json.dumps(new_list))
+        if result == "written":
+            return new_list, True
+        if result == "missing":
+            return new_list, False
+        # "conflict" (someone else wrote in between) or "unavailable" (the
+        # backend could not be reached this attempt) — both are worth a
+        # retry against whatever is current now before giving up.
+    return attempt_list, False
 
 
 def _new_command_id() -> int:
@@ -245,7 +302,7 @@ def generate_secret(user_id: str) -> str:
     # A fresh secret starts with an empty queue — any command still pending
     # under the old secret belonged to a connection this user just replaced,
     # not to the one they are about to use.
-    _save_durable_queue(user_id, [])
+    _ensure_queue_record(user_id)
     with _lock:
         _by_user[user_id] = _fresh_user_state()
     return token
@@ -260,7 +317,7 @@ def revoke(user_id: str) -> None:
     if token:
         user_store.del_blob(_token_index_key(token))
     user_store.update(user_id, {"mt5_bridge_secret": "", "mt5_linked_at": None})
-    _save_durable_queue(user_id, [])
+    _ensure_queue_record(user_id)
     with _lock:
         _by_user.pop(user_id, None)
 
@@ -333,8 +390,13 @@ def handle_sync(body: str) -> tuple:
         # Reconcile with the durable queue before deciding what to tell the
         # EA: another instance may have taken a place_order() since this
         # process's last sync, and this process's own in-memory copy would
-        # otherwise never learn about it, silently dropping the order.
-        durable = _load_durable_queue(user_id)
+        # otherwise never learn about it, silently dropping the order. A
+        # plain read is enough here (not the CAS helper) — nothing is
+        # written back until the acks below are known, and a read failing
+        # to reach a configured backend falls back to whatever this
+        # process already has, which is strictly no worse than before this
+        # queue was durable at all.
+        durable, _ = _load_durable_queue(user_id)
         if durable is not None:
             st["commands"] = durable
         st["symbol"] = _to_bot_symbol(fields.get("SYMBOL", ""))
@@ -424,9 +486,21 @@ def handle_sync(body: str) -> tuple:
             except (ValueError, IndexError):
                 pass
         acked = set(st["acks"])
-        st["commands"][:] = [c for c in st["commands"] if c["id"] not in acked]
         if durable is not None:
-            _save_durable_queue(user_id, st["commands"])
+            # Atomic remove-acked, against whatever the queue currently
+            # holds — not the snapshot read above, which another instance
+            # may have already moved on from. Best-effort: a sync is the
+            # EA's heartbeat, not an order being placed, so a queue write
+            # that cannot be confirmed here still answers the EA with
+            # this process's own view rather than failing the whole sync
+            # (which would drop market data over a queue hiccup). The
+            # stricter rule — refuse to CONFIRM an order the durable write
+            # could not prove — belongs to place_order(), not here.
+            new_list, _ok = _cas_queue(
+                user_id, lambda cur: [c for c in cur if c["id"] not in acked])
+            st["commands"] = new_list
+        else:
+            st["commands"][:] = [c for c in st["commands"] if c["id"] not in acked]
         out = "OK\n" + "".join(f"CMD={c['line']}\n" for c in st["commands"])
     return 200, out
 
@@ -611,27 +685,41 @@ class MT5Broker:
             print(f"[PAPER][MT5] {side} {units} {instrument} (not sent to EA)")
             return {"orderId": "PAPER_" + str(int(time.time() * 1000)), "status": "FILLED"}
         self._check_symbol(instrument)
+        cmd_id = _new_command_id()
         with _lock:
             # NOT self._state() — that takes _lock itself, and this block
             # already holds it. threading.Lock is not reentrant, so that
             # would deadlock the very first live order every time.
             st = _state_for(self.user_id)
-            # Reconcile first — another instance's sync may have appended
-            # or cleared commands since this process last touched the
-            # queue, and appending onto a stale in-memory copy would
-            # silently drop whatever the other instance added.
-            durable = _load_durable_queue(self.user_id)
-            if durable is not None:
-                st["commands"] = durable
-            cmd_id = _new_command_id()
             if side == "CLOSE":
                 line = f"{cmd_id}|CLOSE"
             else:
                 lots = max(0.01, round(units / _contract_size(st), 2))
                 line = (f"{cmd_id}|OPEN|{side}|{lots:.2f}|"
                         f"{(sl or 0):.5f}|{(tp or 0):.5f}")
-            st["commands"].append({"id": cmd_id, "line": line})
-            if durable is not None:
-                _save_durable_queue(self.user_id, st["commands"])
+            new_cmd = {"id": cmd_id, "line": line}
+            if _durable_configured():
+                # A configured backend MUST confirm the write before this
+                # call is allowed to say QUEUED — the review finding this
+                # closes is exactly a silent gap between "the in-process
+                # copy has it" and "the durable copy does too": if the
+                # save is never confirmed, the very next sync reloads the
+                # OLD durable queue over the in-process one and the order
+                # this call just claimed to have queued disappears with
+                # nobody told. Refusing here is the honest answer, not an
+                # unimplemented one — the caller can retry.
+                new_list, ok = _cas_queue(
+                    self.user_id, lambda cur: cur + [new_cmd])
+                if not ok:
+                    raise RuntimeError(
+                        "MT5 bridge: the order queue is configured but "
+                        "could not confirm this order was saved — refusing "
+                        "to report it as queued")
+                st["commands"] = new_list
+            else:
+                # No shared backend at all (dev-local only) — the
+                # in-process cache is the only copy there has ever been,
+                # same limitation as before this queue became durable.
+                st["commands"].append(new_cmd)
         print(f"[MT5:{self.user_id}] queued -> {line}")
         return {"orderId": cmd_id, "status": "QUEUED"}

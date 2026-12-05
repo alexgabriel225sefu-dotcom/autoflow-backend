@@ -41,7 +41,7 @@ class MemStore:
     def install(self):
         self.saved = {n: getattr(user_store, n) for n in (
             "load", "update", "get_blob_strict", "set_blob", "del_blob",
-            "_USE_REDIS")}
+            "_eval", "_USE_REDIS")}
         user_store._USE_REDIS = True
         user_store.load = lambda uid: dict(self.users.get(str(uid), {}))
         user_store.update = (lambda uid, patch, **k:
@@ -49,6 +49,23 @@ class MemStore:
         user_store.get_blob_strict = lambda k: self.kv.get(k)
         user_store.set_blob = lambda k, v, ttl_s=None: self.kv.__setitem__(k, v) or True
         user_store.del_blob = lambda k: (1 if self.kv.pop(k, None) is not None else 0)
+        # apex.platform.store.replace_if_unchanged's compare-and-set, which
+        # mt5_bridge's durable command queue relies on, goes through
+        # user_store._eval (a real Lua script in production) — fake the
+        # same 0/-1/1 (missing/conflict/written) contract here so that
+        # path is actually exercised rather than always reporting
+        # "unavailable" against an unmocked real _eval.
+        def _fake_eval(script, keys, args):
+            key = keys[0]
+            expected, new = args[0], args[1]
+            cur = self.kv.get(key)
+            if cur is None:
+                return 0
+            if cur != expected:
+                return -1
+            self.kv[key] = new
+            return 1
+        user_store._eval = _fake_eval
 
     def restore(self):
         for n, f in self.saved.items():

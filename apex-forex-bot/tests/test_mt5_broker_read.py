@@ -40,7 +40,7 @@ class MemStore:
         import apex.user_store as us
         self.saved = {n: getattr(us, n) for n in (
             "load", "update", "get_blob_strict", "set_blob", "del_blob",
-            "_USE_REDIS")}
+            "_eval", "_USE_REDIS")}
         us._USE_REDIS = True
         us.load = lambda uid: dict(self.users.get(str(uid), {}))
         us.update = (lambda uid, patch, **k:
@@ -48,6 +48,18 @@ class MemStore:
         us.get_blob_strict = lambda k: self.kv.get(k)
         us.set_blob = lambda k, v, ttl_s=None: self.kv.__setitem__(k, v) or True
         us.del_blob = lambda k: (1 if self.kv.pop(k, None) is not None else 0)
+
+        def _fake_eval(script, keys, args):
+            key = keys[0]
+            expected, new = args[0], args[1]
+            cur = self.kv.get(key)
+            if cur is None:
+                return 0
+            if cur != expected:
+                return -1
+            self.kv[key] = new
+            return 1
+        us._eval = _fake_eval
 
     def restore(self):
         import apex.user_store as us
