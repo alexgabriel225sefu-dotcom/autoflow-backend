@@ -95,15 +95,42 @@ def activate(user_id: str) -> dict:
     return {"activated": True, "mode": mode}
 
 
+class DisconnectRefused(Exception):
+    """Raised by disconnect() with a (code, message) pair, the same shape
+    ActivationRefused already gives api.py to turn into a 4xx."""
+
+    def __init__(self, code: str, message: str):
+        self.code = code
+        self.message = message
+        super().__init__(message)
+
+
 def disconnect(user_id: str) -> None:
     """Revoke the bridge and fall back to cTrader as this user's broker.
 
     Falling back rather than leaving `broker_kind` as "mt5" with no secret
     matters: the alternative is `_make_broker` building an MT5Broker that can
     never sync, which looks like an outage rather than the disconnect it is.
+
+    Refuses while automation is RUNNING, for the same reason activate() does:
+    a running loop's broker must never be swapped out from under it. Before
+    this check, disconnect() flipped `broker_kind` back to "ctrader"
+    unconditionally — the in-memory loop kept trading through its already-
+    built MT5Broker regardless, but a supervisor restart would revive the
+    SAME automation record with a freshly-built cTrader adapter instead,
+    handing a rule that was validated against MT5 a completely different
+    account, candles and position state without the user ever stopping
+    anything. `activate()` already refused the mirror-image case; this closes
+    the one direction it left open. Found in Codex's review of this PR.
     """
     from apex.brokers import mt5_bridge
+    from apex.platform import automation as _auto
     user_id = str(user_id)
+    if _auto._read(user_id).get("state") == _auto.RUNNING:
+        raise DisconnectRefused(
+            "AUTOMATION_RUNNING",
+            "stop automation before disconnecting the broker it is trading "
+            "through")
     mt5_bridge.revoke(user_id)
     user_store.update(user_id, {"broker_kind": "ctrader"})
 

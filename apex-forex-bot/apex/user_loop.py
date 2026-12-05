@@ -6340,6 +6340,24 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
     # neither — so the one path where a human explicitly said "do this" was
     # the one that lied about the outcome.
     _status = str((_res or {}).get("status") or "").strip().upper()
+    if _status == "QUEUED":
+        # MT5Broker.place_order only confirms the command reached the
+        # durable queue the EA polls — not that anything has filled. UN-
+        # like UNPROTECTED/SAFETY_CLOSED above, which are cTrader's own
+        # synchronous answers, this is MT5's honest "not yet". Falling
+        # through to the code below, which persists `open_pos` as a
+        # confirmed fill with the requested SL/TP, is exactly the P1 Codex's
+        # review found: a position record written before the broker (here,
+        # the EA relaying through the bridge) has confirmed anything. The
+        # pre-send snapshot written above stays `pending` — nothing here
+        # promotes it to a confirmed open position, and the caller is told
+        # the truth instead of "placed".
+        return {"ok": True, "pending": True, "side": side, "symbol": sym,
+                "units": units,
+                "sl": round(sl_price, 5) if sl_price else None,
+                "tp": round(tp_price, 5) if tp_price else None,
+                "detail": "order queued for the MT5 terminal; it will show "
+                          "as open once the EA confirms the fill"}
     if _status == "UNPROTECTED":
         # Persisted so the loop keeps managing it — it is a real position
         # and abandoning it is worse — but with NO stop recorded, because
@@ -6502,6 +6520,21 @@ def force_close(user_id, origin="manual", emergency=False):
         # reopened in between. The next tick re-reads the broker and settles it.
         return {"ok": False, "error": str(e), "symbol": sym,
                 "ambiguous": broker_result_ambiguous(e)}
+    _close_status = str((_close_res or {}).get("status") or "").strip().upper()
+    if _close_status == "QUEUED":
+        # MT5Broker.close_position only confirms the CLOSE command reached
+        # the durable queue — not that the EA has actually closed anything.
+        # Wiping `open_pos` and recording "closed" here, before that
+        # confirmation, is the manual-close half of the same P1: the
+        # dashboard would show no position and a fabricated P&L for one that
+        # may still be open at the broker. The snapshot is left exactly as
+        # it was; the EA's next sync is what will actually clear it once the
+        # close confirms.
+        ledger.record(_close_rid, {"closed": False, "pending": True,
+                                   "symbol": sym})
+        return {"ok": True, "pending": True, "symbol": sym,
+                "detail": "close queued for the MT5 terminal; it will clear "
+                          "once the EA confirms the position is gone"}
     # Record the outcome against the intent, so a duplicate request is answered
     # with what actually happened instead of a bare refusal the caller might
     # respond to by trying again.

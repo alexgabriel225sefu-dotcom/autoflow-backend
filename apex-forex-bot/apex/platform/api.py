@@ -623,7 +623,10 @@ def _dispatch(method, route, headers, body, query=None):
             except _mt5link.ActivationRefused as e:
                 return _err(409, e.code, e.message)
         if action == "disconnect":
-            _mt5link.disconnect(p.user_id)
+            try:
+                _mt5link.disconnect(p.user_id)
+            except _mt5link.DisconnectRefused as e:
+                return _err(409, e.code, e.message)
             return _ok(_mt5link.public_status(p.user_id))
         return _err(404, "NOT_FOUND", "no such MT5 action")
 

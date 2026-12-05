@@ -138,12 +138,38 @@ check("activation succeeds again once automation is stopped",
       status == 200, (status, body))
 
 print("\n[9] disconnecting falls back to cTrader, not a half-linked MT5")
+status, body = _call("mt5/activate", method="POST")
+check("re-activated for this section", status == 200, (status, body))
 status, body = _call("mt5/disconnect", method="POST")
 check("200", status == 200, status)
 check("disconnect answers the resource flat, like ctrader/disconnect's convention",
       body.get("linked") is False, body)
 check("broker_kind fell back to ctrader — never left dangling on mt5 with no secret",
       _ustore.load(USER).get("broker_kind") == "ctrader", _ustore.load(USER))
+
+print("\n[9b] a RUNNING automation blocks disconnect too — the mirror image "
+      "of [8], found in Codex's review: activate() already refused while "
+      "RUNNING, disconnect() did not, so a running MT5 loop's broker could "
+      "be silently swapped out from under it")
+# [9] revoked the secret via disconnect() — reconnect and re-sync from
+# scratch before this section can activate again.
+status, body = _call("mt5/connect", method="POST")
+check("reconnected for this section", status == 200, (status, body))
+secret = (body.get("mt5") or {}).get("secret")
+_MB.handle_sync(f"SECRET={secret}\nSYMBOL=EURUSD\nBID=1.1\nASK=1.1\n"
+                f"BALANCE=100\nEQUITY=100\nMODE=DEMO\nPOSITION=NONE\n")
+status, body = _call("mt5/activate", method="POST")
+check("re-activated for this section", status == 200, (status, body))
+_AUTO._write(USER, {"state": _AUTO.RUNNING})
+status, body = _call("mt5/disconnect", method="POST")
+check("409 AUTOMATION_RUNNING — never swap the broker under a running loop",
+      status == 409 and (body.get("error") or {}).get("code") == "AUTOMATION_RUNNING",
+      (status, body))
+check("broker_kind stayed on mt5", _ustore.load(USER).get("broker_kind") == "mt5")
+_AUTO._write(USER, {"state": _AUTO.STOPPED})
+status, body = _call("mt5/disconnect", method="POST")
+check("disconnect succeeds again once automation is stopped",
+      status == 200, (status, body))
 
 print("\n[10] an unknown mt5/ action 404s instead of falling through to another route")
 status, body = _call("mt5/nonsense", method="POST")

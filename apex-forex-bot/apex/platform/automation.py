@@ -47,6 +47,7 @@ from apex.platform import emergency as _emerg
 from apex.platform import engine_config as _ecfg
 from apex.platform import entitlement as _ent
 from apex.platform import journal_store as _jstore
+from apex.platform import mt5_link as _mt5_link
 from apex.platform import notifications as _notify
 from apex.platform import ruledoc as _rd
 from apex.platform import signals as _signals
@@ -509,6 +510,48 @@ def _preflight(user_id, rule_doc_id, *, mode_lister=None):
             f"this rule is {rule.get('state')!r}. Activate it first — a draft "
             f"has never been validated and frozen, so there are no terms to "
             f"trade")
+
+    # MT5 AUTOMATION IS REFUSED HERE, NOT LEFT TO FAIL AT RUNTIME.
+    #
+    # Everything below this line assumes the loop it is about to start will
+    # trade through the cTrader adapter. For an account whose `broker_kind`
+    # is "mt5", `user_loop._make_broker` returns the MT5 one instead — which has
+    # no `get_open_position()` and no `leverage_for()`, both called on every
+    # tick of the non-paper trading loop. Before this check, a DUAL-linked
+    # user (an MT5 account activated, but who still has an older cTrader
+    # connection sitting around) passed every check below unchanged — this
+    # function only ever looked at the cTrader connection, never at which
+    # broker `_make_broker` would actually build — and started a loop that
+    # then failed silently on every single tick. Found during Codex's review
+    # of this PR, grouped with the MT5-only P1s rather than invented new.
+    #
+    # Refusing here, rather than half-implementing the missing broker
+    # methods under time pressure, is the explicit choice Codex's review
+    # offered: "implement the complete MT5 broker contract, or refuse at
+    # activation with a clear, tested reason." The full contract (confirmed
+    # fills, real position/deal reconciliation, command binding) is tracked
+    # separately; until it lands, no MT5 account — demo or live — starts
+    # automation. This is strictly a new refusal, not a loosening of
+    # anything: every account that could start automation before this line
+    # still can, unless it is MT5-active, which could never have ticked
+    # successfully anyway.
+    try:
+        _is_mt5 = _mt5_link.broker_kind(user_id) == "mt5"
+    except Exception as e:
+        # Fails closed like every other read in this function: an account
+        # record nobody could read cannot be confirmed NOT to be MT5-active,
+        # and starting a loop on that silence is the one outcome this check
+        # exists to rule out.
+        raise AutomationRefused(
+            "STORE_UNAVAILABLE",
+            f"could not read this account's broker selection, so nothing "
+            f"was started: {e}")
+    if _is_mt5:
+        raise AutomationRefused(
+            "MT5_AUTOMATION_UNAVAILABLE",
+            "automation cannot start on an MT5 account yet — the MT5 "
+            "broker's open-position and sizing contract isn't complete. "
+            "Switch back to cTrader to run automation for now")
 
     conn = _link.get_ctrader_connection(user_id)
     if not conn:
