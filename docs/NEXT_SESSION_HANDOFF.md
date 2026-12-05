@@ -1421,3 +1421,90 @@ the two commits below were cherry-picked here clean, with no conflicts.
     automation) is the explicit opposite of that document's V1.5
     recommendation, made directly by the owner in a chat session, not
     recorded anywhere else in the repository before this entry.
+
+## MT5 Phase 2 and 3 — account model, EA v2/broker_read parity, connect API — 2026-12-05
+
+Continuation of the same owner request (MT5 = full automation parity with
+cTrader, same sections, same modes). Three commits land Phase 2, one lands
+Phase 3; all four were already pushed to `claude/apex4traders-platform-v1`
+by the time this entry's test run (Phase 3's) completed, except Phase 3's own
+commit which is made right after this entry in the same session.
+
+1. **Current branch:** `claude/apex4traders-platform-v1`.
+2. **Current commits, in order:**
+   - `a5a58a0` / `691b597` — Phase 2a: MT5 shows up in `account_kind.classify`
+     (new optional `mt5_status` parameter, always classified `"unverified"`
+     since the EA never reports a demo/live flag) and `multi_account.isolate`
+     (keyed by the literal string `"mt5"` instead of a numeric `ctid`).
+     `691b597` only narrows a stale CI invariant in
+     `test_platform_provider_safety.py` that had assumed "mentions mt5
+     anywhere in api.py" meant "wires up the unused cloud-vendor spike" —
+     no longer true once MT5 is a real, separately-tested feature.
+   - `f4aece7` — Phase 2b: EA v2 (`mt5/ApexBridge.mq5` now reports
+     position ticket/SL/TP and a closed-trade `DEAL=` history) and
+     `apex/platform/broker_read.py` parity (`_open_mt5`/`_mt5_requested`,
+     wired at the top of `_open()`) — Positions, Orders, Closed trades,
+     Performance and the Risk map now read through MT5 the same way they
+     read through cTrader, with zero changes to the cTrader branch.
+   - (this entry's own commit, made right after it) — Phase 3: an
+     `apex/platform/api.py` route block, `mt5/status` (GET),
+     `mt5/connect` (POST), `mt5/disconnect` (POST), mirroring the
+     `ctrader/*` convention exactly — a read answers the resource flat, an
+     action answers it under a key naming what changed
+     (`{"mt5": {"secret": ..., "provider": "mt5"}}` on connect). `connect`
+     requires a verified email, same as `ctrader/connect`, and both
+     `connect`/`disconnect` use `fresh=True` auth — neither trusts a cached
+     session, same reasoning as `ctrader/complete`/`ctrader/disconnect`.
+     **No page was added anywhere under a `web/` directory** — this
+     repository (`apex-forex-bot`) has no frontend code at all (confirmed:
+     `find . -maxdepth 1 -type d` lists no `web`); the Apex4Traders web
+     client is a separate project this session has no access to. So Phase 3
+     here is the backend contract only — the EA-download-link-plus-secret
+     page described in the Phase 1 handoff entry has to be built in that
+     other project, against this route block.
+3. **Changed files (Phase 3 commit):** `apex-forex-bot/apex/platform/api.py`
+   (new `mt5/*` route block, ~20 lines, plus the `mt5_link` import). New:
+   `apex-forex-bot/tests/test_mt5_connect_api.py`.
+4. **Tests:** new — `test_mt5_connect_api.py`, through the real HTTP
+   dispatcher (`apex.platform.api._handle`), not a unit test of
+   `mt5_link` directly: not-connected status, a GET on an action route
+   refused (405), connecting with an unverified email refused (401
+   `AUTH_REQUIRED`, matching `ctrader/connect`'s own behaviour exactly —
+   checked against the real dispatcher output, not assumed), connecting
+   returns the secret exactly once and it round-trips through storage,
+   status flips `isCurrentBroker`/`linked` and `user_store`'s
+   `broker_kind` after connecting, disconnecting falls back to
+   `broker_kind: "ctrader"` (never left dangling on `"mt5"` with no
+   secret), and an unknown `mt5/*` action 404s instead of falling through
+   to another route. 15 checks, all passing. `test_mt5_broker_read.py`
+   (20 checks) and the two `test_mt5_bridge.py` v2 sections (6b/6c) from
+   the Phase 2b commit were re-run clean, not just assumed still passing.
+   Full backend suite after the Phase 3 commit: **[fill in after the
+   background run this session started finishes — see the run started
+   immediately after this entry was written, `/tmp/run_all_phase3.out`]**.
+5. **Failures:** none found in any targeted run so far.
+6. **Unverified integrations:** same as Phase 1/2 — nothing here has been
+   exercised against a real MT5 terminal or a real `ApexBridge.mq5`
+   instance; the v2 EA file (`BuildDealHistory()` specifically) still has
+   not been opened in MetaEditor or compiled by anyone. The new `mt5/*`
+   API route block has not been called from a real browser session either
+   — only through the test dispatcher above.
+7. **Security concerns:** none new. The Phase 3 route block is a thin
+   dispatch layer over `mt5_link`, which Phase 1's handoff entry already
+   flagged for a second pair of eyes (the reverse-index hashing in
+   `mt5_bridge.py`); nothing in this entry changes that surface's trust
+   boundary.
+8. **Not done, deliberately flagged (owner decision needed):**
+   `apex/platform/position_close.py` (manual close from the browser) still
+   requires a cTrader-reported `demo` mode to authorise a close. MT5 never
+   reports demo/live, so this path is refused for MT5 accounts rather than
+   guessed at. Needs either an EA extension to report a real mode flag, or
+   a redesigned safety check, before it is built. Flagged to Codex in the
+   PR #6 review-request comment for this same reason.
+9. **Next concrete task:** build the actual connect-MT5 page (EA download
+   link, secret shown once, connection status) in the separate web-client
+   project, against the `mt5/status`/`mt5/connect`/`mt5/disconnect`
+   contract landed here. Then resolve item 8 above with the owner.
+10. **Blockers:** none for the backend work. The web-client page is
+    blocked only on this session (or another one) having access to that
+    other repository — it does not exist here.

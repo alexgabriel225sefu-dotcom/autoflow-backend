@@ -36,6 +36,7 @@ from apex.platform import billing as _billing
 from apex.platform import broker_read as _read
 from apex.platform import position_close as _close
 from apex.platform import ctrader_link as _link
+from apex.platform import mt5_link as _mt5link
 from apex.platform import emergency as _emerg
 from apex.platform import emergency_stop as _panic
 from apex.platform import engine_config as _ecfg
@@ -595,6 +596,28 @@ def _dispatch(method, route, headers, body, query=None):
         if action == "disconnect":
             return _ok(_link.disconnect(p.user_id))
         return _err(404, "NOT_FOUND", "no such cTrader action")
+
+    if route.startswith("mt5/"):
+        action = route.split("/", 1)[1]
+        if method != "POST" and action not in ("status",):
+            return _err(405, "METHOD_NOT_ALLOWED", f"{method} not allowed")
+        # connect/disconnect both switch which broker a user's account is
+        # scoped to, same reasoning as ctrader/complete and ctrader/disconnect
+        # above: neither trusts a cached session.
+        p = _authenticate(headers, fresh=action in ("connect", "disconnect"))
+        if action == "status":
+            return _ok(_mt5link.public_status(p.user_id))
+        if action == "connect":
+            _id.require_verified_email(p)
+            # The secret is returned exactly once, the same way an API key
+            # is shown once — the client pastes it into the EA's Secret
+            # input now, because this response is the only time it exists
+            # outside encrypted storage.
+            return _ok({"mt5": _mt5link.connect(p.user_id)})
+        if action == "disconnect":
+            _mt5link.disconnect(p.user_id)
+            return _ok(_mt5link.public_status(p.user_id))
+        return _err(404, "NOT_FOUND", "no such MT5 action")
 
     # Accounts are the connected ones, read from the link. Never fabricated:
     # a client with nothing connected gets connected=false and an empty list
