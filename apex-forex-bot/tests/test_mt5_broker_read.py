@@ -173,6 +173,26 @@ try:
     check("a cTrader user with nothing linked gets the cTrader refusal, not MT5's",
           out.get("status") == R.NOT_CONNECTED and out.get("accountId") != "mt5", out)
 
+    print("\n[10b] a DUAL-broker client (MT5 active, a cTrader account still "
+          "connected too) asking for that cTrader account BY CTID never gets "
+          "MT5 data back — the review finding: user_loop._make_broker ignored "
+          "ctid and handed back an MT5Broker, which has no _ctid() for "
+          "broker_read's own account-binding check to catch")
+    us.update(USER, {"broker_kind": "mt5"})  # USER is still MT5-linked from [2]/[3]
+
+    def fake_ctrader_connection(uid, *, ctid, purpose=None):
+        check("the cTrader connection getter is asked for the right account",
+              str(ctid) == "555", ctid)
+        return {"ctid": 555, "mode": "demo", "accessToken": "tok-555"}
+
+    out = R.positions(USER, ctid=555, connection_fn=fake_ctrader_connection)
+    check("not the mt5 sentinel account id",
+          out.get("accountId") != "mt5", out)
+    check("not the EA's real synced position (ticket 777, EUR_USD) — "
+          "that would mean MT5Broker served this cTrader-ctid request",
+          not any(p.get("positionId") == "777"
+                  for p in (out.get("positions") or [])), out)
+
     print("\n[11] disconnecting MT5 falls back to cTrader's own (empty) answer")
     _mt5link.disconnect(USER)
     out = R.positions(USER)

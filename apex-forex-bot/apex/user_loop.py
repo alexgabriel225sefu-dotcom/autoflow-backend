@@ -1434,7 +1434,21 @@ def _make_broker(user, user_id=None, ctid=None):
     #
     # Defaults to "ctrader" for every account that has never touched MT5, so
     # this branch changes nothing for any existing client.
-    if user.get("broker_kind") == "mt5":
+    #
+    # `and ctid is None` is load-bearing, not a style choice. Every OTHER
+    # caller of this function calls it with no ctid at all, so this guard
+    # changes nothing for them — broker_kind alone still decides.
+    # The one caller that DOES pass a ctid is broker_read._open's cTrader
+    # branch, reached only when broker_read._mt5_requested already decided
+    # this read is NOT for MT5 (an explicit, real cTrader account id was
+    # asked for). Without this guard, a dual-broker client (MT5 as their
+    # active broker_kind, a cTrader account still connected too) asking for
+    # that cTrader account by ctid got an MT5Broker back anyway — which has
+    # no _ctid() for broker_read's own binding check to catch, so it served
+    # MT5 positions labelled with the cTrader account's id and mode. Found
+    # during review; reproduced with a harness that asked for a real ctid on
+    # an MT5-active account and got MT5 data back silently.
+    if user.get("broker_kind") == "mt5" and ctid is None:
         from apex.brokers.mt5_bridge import MT5Broker
         if not user_id:
             raise ValueError("an MT5 account requires user_id to build its broker")

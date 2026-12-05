@@ -193,6 +193,23 @@ try:
     check("the previous sync's deal is gone — replaced whole, not merged",
           hist2["deals"] == {}, hist2)
 
+    print("\n6d. a position closed in two tranches is aggregated, not overwritten")
+    body = ea_sync(tok_b2, position="NONE")
+    # Same DEAL_POSITION_ID (701), two tranches: 10 profit then 20 profit.
+    body += "DEAL=701|EURUSD|BUY|0.10|1.08000|1.08300|10.00|1700000000|1700001000|0|0\n"
+    body += "DEAL=701|EURUSD|BUY|0.10|1.08000|1.08500|20.00|1700000000|1700002000|0|0\n"
+    mb.handle_sync(body)
+    hist3 = bc.get_deal_history(0, 2_000_000_000)
+    check("still one row for the position, not two", len(hist3["deals"]) == 1, hist3)
+    row3 = hist3["deals"]["701"]
+    check("profit is the SUM of both tranches (30), not just the last (20)",
+          row3["grossPnl"] == 30.00, row3)
+    check("units are summed too", row3["units"] == 20_000.0, row3)
+    check("exit price is the volume-weighted average of both tranches",
+          abs(row3["exitPrice"] - 1.084) < 1e-9, row3)
+    check("closedAt is the LATER tranche's time",
+          row3["closedAt"] == 1700002000, row3)
+
     print("\n7. Construction without a user_id is refused")
     try:
         mb.MT5Broker(types.SimpleNamespace())

@@ -63,6 +63,18 @@ broker, cfg = UL._make_broker({"paper": True, "broker_kind": "oanda"}, "user-wei
 check("an unknown broker_kind is treated as cTrader (the existing allowlist, "
       "unchanged)", isinstance(broker, CtraderBroker), type(broker))
 
+print("\n[6] an explicit ctid is never served by MT5, even on an MT5-active "
+      "account that still has a cTrader account connected too — the review "
+      "finding: broker_read asks for a REAL ctid, the factory used to hand "
+      "back MT5Broker anyway because it only read broker_kind")
+broker, cfg = UL._make_broker(
+    {"paper": False, "broker_kind": "mt5"}, "user-dual", ctid=987654)
+check("a real ctid forces the cTrader branch regardless of broker_kind",
+      isinstance(broker, CtraderBroker), type(broker))
+check("and with no ctid at all, the same account still gets MT5",
+      isinstance(UL._make_broker(
+          {"paper": False, "broker_kind": "mt5"}, "user-dual")[0], MT5Broker))
+
 print()
 if _fails:
     print(f"FAILED ({len(_fails)}):")

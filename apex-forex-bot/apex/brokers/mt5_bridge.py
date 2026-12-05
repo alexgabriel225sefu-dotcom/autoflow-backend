@@ -153,14 +153,6 @@ def _cmdq_key(user_id: str) -> str:
     return f"mt5cmdq:{user_id}"
 
 
-def _durable_configured() -> bool:
-    """Whether a shared backend was ever meant to back this queue. This is
-    a static fact about the deployment (production always has one), never
-    the outcome of one call — the two must stay separate, see _cas_queue's
-    docstring for why conflating them was a P1."""
-    return bool(user_store._USE_REDIS)
-
-
 def _ensure_queue_record(user_id: str) -> None:
     """Create an empty durable queue record if none exists yet.
     generate_secret()/revoke() both call this so a read never sees
@@ -173,11 +165,25 @@ def _ensure_queue_record(user_id: str) -> None:
 
 def _load_durable_queue(user_id: str):
     """(queue, raw) from the shared store. queue is None when there is no
-    record at all — no shared backend configured (dev-local, nothing ever
-    written via _ensure_queue_record) or the store could not answer even
+    record at all — nothing ever written via _ensure_queue_record (should
+    not happen for a connected user) or the store could not answer even
     once. raw is the exact string read, needed to compare-and-set it back
-    unchanged by anyone else in between."""
-    raw = _store.read_raw(_cmdq_key(user_id))
+    unchanged by anyone else in between.
+
+    store.read_raw is the STRICT read (user_store.get_blob_strict): a
+    configured backend that cannot be reached right now raises
+    StoreUnavailable rather than returning None, so that a caller which
+    actually needs to tell "empty" from "could not ask" can. Here, both
+    outcomes mean the same thing — no queue to reconcile against this
+    round — so the exception is caught and folded into the same (None,
+    None) a missing record already produces. Without this, a transient
+    read failure used to propagate straight out of handle_sync() and fail
+    the EA's entire heartbeat sync over a queue blip that should, at
+    worst, leave the queue reconciliation best-effort for one tick."""
+    try:
+        raw = _store.read_raw(_cmdq_key(user_id))
+    except user_store.StoreUnavailable:
+        return None, None
     if raw is None:
         return None, None
     try:
@@ -203,13 +209,24 @@ def _cas_queue(user_id: str, mutate):
     against the now-current value instead of clobbering it.
 
     Returns (new_list, ok). ok is False when there is no durable record at
-    all (dev-local, nothing ever written — see _durable_configured(), which
-    tells that case apart from this one) or a configured backend could not
-    confirm the write after a few attempts. Callers MUST NOT treat ok=False
-    as "saved": a configured backend that cannot confirm a write is exactly
-    the case that must not be reported as queued, which is the other half
-    of the same review finding — place_order() used to say QUEUED even
-    when the save underneath it had silently failed.
+    all (should not happen for a connected user — generate_secret() always
+    creates one via _ensure_queue_record, in dev-local too, through the
+    same local-file fallback store.read_raw/write_raw already use for
+    every other call) or the store could not confirm the write after a
+    few attempts. Callers MUST NOT treat ok=False as "saved": a backend
+    that cannot confirm a write is exactly the case that must not be
+    reported as queued, which is the other half of the same review
+    finding — place_order() used to say QUEUED even when the save
+    underneath it had silently failed. This also closes a second gap a
+    later review pass found: place_order() used to decide whether to
+    persist at all from a SEPARATE signal (user_store._USE_REDIS) than
+    the one handle_sync()'s reconciliation reads from (whether a record
+    exists) — in dev-local that meant place_order() appended in memory
+    only while a real (empty) file record already existed from
+    _ensure_queue_record, so the very next sync reloaded that stale empty
+    file over memory and the order vanished despite having "worked" by
+    every local test's reckoning. There is now exactly one source of
+    truth: does a durable record exist, read fresh, every time.
     """
     attempt_list = []
     for _ in range(5):
@@ -268,6 +285,39 @@ def account_mode(user_id: str):
     active broker while this is None."""
     st = _by_user.get(str(user_id))
     return st["mode"] if st else None
+
+
+def _merge_mt5_close_row(prev: dict, new: dict) -> dict:
+    """Add one more partial close of the SAME position to its row.
+
+    Same convention as apex.brokers.ctrader._merge_close_rows: money and
+    volume are summed, the exit price becomes the volume-weighted average,
+    the close time is the latest part's. Without this, a position closed in
+    two tranches (two DEAL= lines sharing one DEAL_POSITION_ID) had its
+    second row silently overwrite the first — the history and totals kept
+    only the LAST tranche's profit/swap/commission/units, not the sum of
+    both. Found during review: two closes of 10 and 20 profit reported 20.
+    """
+    out = dict(prev)
+    for k in ("netPnl", "grossPnl", "swap", "commissionUsd"):
+        out[k] = round((prev.get(k) or 0.0) + (new.get(k) or 0.0), 2)
+    u0, u1 = prev.get("units") or 0.0, new.get("units") or 0.0
+    out["units"] = round(u0 + u1, 8)
+    p0, p1 = prev.get("exitPrice"), new.get("exitPrice")
+    if p0 is not None and p1 is not None and (u0 + u1) > 0:
+        out["exitPrice"] = (p0 * u0 + p1 * u1) / (u0 + u1)
+    elif p1 is not None:
+        out["exitPrice"] = p1
+    out["closedAt"] = max(prev.get("closedAt") or 0, new.get("closedAt") or 0)
+    # entryPrice/openedAt: whichever tranche's own search actually found the
+    # opening deal (it can miss when the open fell outside the EA's history
+    # window) — kept rather than overwritten by a tranche that found none.
+    if out.get("entryPrice") is None and new.get("entryPrice") is not None:
+        out["entryPrice"] = new["entryPrice"]
+        out["openedAt"] = new.get("openedAt")
+    if out.get("openedAt") and out.get("closedAt"):
+        out["durationS"] = out["closedAt"] - out["openedAt"]
+    return out
 
 
 def _contract_size(st: dict) -> float:
@@ -665,7 +715,7 @@ class MT5Broker:
             duration = (closed_at - opened_at) if opened_at else None
             gross = d["net"]
             net = gross + d.get("swap", 0.0) + d.get("commission", 0.0)
-            out[pos_id] = {
+            row = {
                 "symbol": d["symbol"], "side": d["side"],
                 "units": round(d["lots"] * contract, 2),
                 "entryPrice": d.get("entry"), "exitPrice": d["exit"],
@@ -675,6 +725,12 @@ class MT5Broker:
                 "strategyId": None, "swap": d.get("swap"),
                 "commissionUsd": d.get("commission"),
             }
+            # A position closed in several tranches reports one DEAL= line
+            # per tranche, all sharing the same position id — merge them
+            # instead of letting the later tranche overwrite the earlier
+            # one. See _merge_mt5_close_row.
+            out[pos_id] = (_merge_mt5_close_row(out[pos_id], row)
+                          if pos_id in out else row)
         return {"ok": True, "deals": out}
 
     def close_position(self, instrument=None):
@@ -698,28 +754,22 @@ class MT5Broker:
                 line = (f"{cmd_id}|OPEN|{side}|{lots:.2f}|"
                         f"{(sl or 0):.5f}|{(tp or 0):.5f}")
             new_cmd = {"id": cmd_id, "line": line}
-            if _durable_configured():
-                # A configured backend MUST confirm the write before this
-                # call is allowed to say QUEUED — the review finding this
-                # closes is exactly a silent gap between "the in-process
-                # copy has it" and "the durable copy does too": if the
-                # save is never confirmed, the very next sync reloads the
-                # OLD durable queue over the in-process one and the order
-                # this call just claimed to have queued disappears with
-                # nobody told. Refusing here is the honest answer, not an
-                # unimplemented one — the caller can retry.
-                new_list, ok = _cas_queue(
-                    self.user_id, lambda cur: cur + [new_cmd])
-                if not ok:
-                    raise RuntimeError(
-                        "MT5 bridge: the order queue is configured but "
-                        "could not confirm this order was saved — refusing "
-                        "to report it as queued")
-                st["commands"] = new_list
-            else:
-                # No shared backend at all (dev-local only) — the
-                # in-process cache is the only copy there has ever been,
-                # same limitation as before this queue became durable.
-                st["commands"].append(new_cmd)
+            # Always the durable path, never a branch on whether one is
+            # "configured" — generate_secret() guarantees a record exists
+            # (dev-local's local-file fallback included), and the save
+            # MUST be confirmed before this call is allowed to say QUEUED:
+            # the review finding this closes is exactly a silent gap
+            # between "the in-process copy has it" and "the durable copy
+            # does too". If the save is never confirmed, the very next
+            # sync reloads the OLD durable queue over the in-process one
+            # and the order this call just claimed to have queued
+            # disappears with nobody told. Refusing here is the honest
+            # answer, not an unimplemented one — the caller can retry.
+            new_list, ok = _cas_queue(self.user_id, lambda cur: cur + [new_cmd])
+            if not ok:
+                raise RuntimeError(
+                    "MT5 bridge: could not confirm this order was saved — "
+                    "refusing to report it as queued")
+            st["commands"] = new_list
         print(f"[MT5:{self.user_id}] queued -> {line}")
         return {"orderId": cmd_id, "status": "QUEUED"}

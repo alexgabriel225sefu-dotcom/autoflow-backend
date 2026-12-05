@@ -35,10 +35,22 @@
 //| Also closes a duplicate-order gap: a command is now executed at |
 //| most once even if its ack never reached the server and the same |
 //| command comes back on a later sync.                              |
+//|                                                                  |
+//| VERSION 2.11 (2026-12): closed-trade history fixes. A netting     |
+//| reversal (DEAL_ENTRY_INOUT) now reports its realized profit        |
+//| instead of being dropped entirely; the opening deal looked up     |
+//| for a close is the LATEST one at or before it, not the first ever |
+//| found, so a reversal's own entry is no longer mistaken for the    |
+//| position's original one; the entry side's commission is now      |
+//| summed in, not just the exit side's; and prices are formatted     |
+//| with the DEAL's OWN symbol's decimal precision, not the current   |
+//| chart's — a history entry for a different symbol than the one     |
+//| this EA is attached to no longer has its prices corrupted to the  |
+//| chart symbol's decimal count.                                     |
 //+------------------------------------------------------------------+
 #property copyright "Apex4Traders"
 #property link      "https://apex4traders.com"
-#property version   "2.10"
+#property version   "2.11"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -165,6 +177,19 @@ string AccountModeString()
 }
 
 //+------------------------------------------------------------------+
+//| A symbol's own price precision, not the current chart's. History  |
+//| can hold deals for a symbol other than the one this EA is         |
+//| attached to (an account traded outside the bridge, or a symbol    |
+//| change) — formatting its prices with _Digits silently corrupts    |
+//| them to the chart symbol's decimal count instead.                 |
+//+------------------------------------------------------------------+
+int DigitsOf(string symbol)
+{
+   long d = SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+   return (d > 0) ? (int)d : _Digits;
+}
+
+//+------------------------------------------------------------------+
 //| Closed-trade history for the last HistoryDays, one DEAL= line per |
 //| closed position. Sent in full on every sync — the bridge server   |
 //| replaces its cached copy each time rather than tracking deltas,   |
@@ -178,13 +203,15 @@ string BuildDealHistory()
 
    int total = HistoryDealsTotal();
    string out = "";
-   // Only OUT deals become a closed-trade row; each one looks back through
-   // the same selected window for the IN deal that opened its position.
-   // Partial closes are not merged here — every OUT deal (full or partial)
-   // is its own row, same as the platform never aggregates cTrader's own
-   // partial-close deals into one line. A position opened before the
-   // window (no IN deal found inside it) still gets a row: entry fields
-   // are sent empty rather than the row being dropped or a price guessed.
+   // OUT, OUT_BY and INOUT deals all become a closed-trade row. INOUT is a
+   // netting-account reversal: an opposite order larger than the open
+   // position closes it AND opens the new direction in the SAME deal —
+   // excluding it entirely (as an earlier version of this EA did) drops
+   // the realized profit on the closed portion from the history the
+   // platform sees. Partial closes are not merged here — every closing
+   // deal is its own row, same as the platform never aggregates cTrader's
+   // own partial-close deals into one line; the bridge server merges rows
+   // that share a position id.
    for(int i = 0; i < total; i++)
    {
       ulong outTicket = HistoryDealGetTicket(i);
@@ -192,10 +219,12 @@ string BuildDealHistory()
       long dealType = HistoryDealGetInteger(outTicket, DEAL_TYPE);
       if(dealType != DEAL_TYPE_BUY && dealType != DEAL_TYPE_SELL) continue;
       long entryType = HistoryDealGetInteger(outTicket, DEAL_ENTRY);
-      if(entryType != DEAL_ENTRY_OUT && entryType != DEAL_ENTRY_OUT_BY) continue;
+      if(entryType != DEAL_ENTRY_OUT && entryType != DEAL_ENTRY_OUT_BY
+         && entryType != DEAL_ENTRY_INOUT) continue;
 
-      long   posId   = (long)HistoryDealGetInteger(outTicket, DEAL_POSITION_ID);
-      string symbol  = HistoryDealGetString(outTicket, DEAL_SYMBOL);
+      long     posId   = (long)HistoryDealGetInteger(outTicket, DEAL_POSITION_ID);
+      string   symbol  = HistoryDealGetString(outTicket, DEAL_SYMBOL);
+      int      symDigits = DigitsOf(symbol);
       // The OUT deal's own side is the closing trade; the position's side
       // is the opposite (closing a BUY position is a SELL deal).
       string side    = (dealType == DEAL_TYPE_SELL) ? "BUY" : "SELL";
@@ -206,21 +235,37 @@ string BuildDealHistory()
       double comm    = HistoryDealGetDouble(outTicket, DEAL_COMMISSION);
       long   closeTs = (long)HistoryDealGetInteger(outTicket, DEAL_TIME);
 
+      // The opening deal for THIS closing leg: the position id can be
+      // reused across a netting reversal, so the right opening deal is not
+      // "the first IN found" but the LATEST IN-or-INOUT deal on this
+      // position id that happened at or before this close — a later
+      // reversal's own entry, not the position's original one. INOUT
+      // counts here too: it is simultaneously the close of the old leg
+      // and the open of the new one.
       string entryPxStr = "", openTsStr = "";
+      long   bestOpenTs = -1;
       for(int j = 0; j < total; j++)
       {
          ulong inTicket = HistoryDealGetTicket(j);
-         if(inTicket == 0) continue;
+         if(inTicket == 0 || inTicket == outTicket) continue;
          if((long)HistoryDealGetInteger(inTicket, DEAL_POSITION_ID) != posId) continue;
-         if(HistoryDealGetInteger(inTicket, DEAL_ENTRY) != DEAL_ENTRY_IN) continue;
-         entryPxStr = DoubleToString(HistoryDealGetDouble(inTicket, DEAL_PRICE), _Digits);
-         openTsStr  = (string)HistoryDealGetInteger(inTicket, DEAL_TIME);
-         break;
+         long inEntry = HistoryDealGetInteger(inTicket, DEAL_ENTRY);
+         if(inEntry != DEAL_ENTRY_IN && inEntry != DEAL_ENTRY_INOUT) continue;
+         long inTs = (long)HistoryDealGetInteger(inTicket, DEAL_TIME);
+         if(inTs > closeTs) continue;              // opened after this close: not it
+         if(inTs < bestOpenTs) continue;            // an earlier open already found
+         bestOpenTs = inTs;
+         entryPxStr = DoubleToString(HistoryDealGetDouble(inTicket, DEAL_PRICE), symDigits);
+         openTsStr  = (string)inTs;
+         // The entry side's own commission, where the broker charges one on
+         // the opening leg too — summed into this row's total rather than
+         // only ever reporting the exit side's.
+         comm += HistoryDealGetDouble(inTicket, DEAL_COMMISSION);
       }
 
       out += "DEAL=" + (string)posId + "|" + symbol + "|" + side + "|" +
              DoubleToString(lots, 2) + "|" + entryPxStr + "|" +
-             DoubleToString(exitPx, _Digits) + "|" +
+             DoubleToString(exitPx, symDigits) + "|" +
              DoubleToString(net, 2) + "|" + openTsStr + "|" +
              (string)closeTs + "|" + DoubleToString(swap, 2) + "|" +
              DoubleToString(comm, 2) + "\n";
