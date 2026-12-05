@@ -1,0 +1,177 @@
+# Checklist verificare `ApexBridge.mq5` (v2.13) — cont MT5 DEMO, manual, în MetaEditor/MetaTrader
+
+Acest document e pentru tine (owner), nu pentru automatizare. Nimic din el nu poate
+fi rulat de Claude — nu există toolchain MQL5 în mediul cloud, și scopul explicit
+al verificării e să confirmi manual, pe un cont DEMO real, ce review-ul static și
+testele Python nu pot dovedi.
+
+**Reguli obligatorii cât timp faci asta:**
+- Cont **MT5 DEMO**, niciodată live. Verifică explicit în MetaTrader (titlul
+  ferestrei / Account tab) că e demo înainte de orice pas care trimite o comandă.
+- Nu-mi trimite parole, token-uri, chei API sau secretul de bridge — nici în chat,
+  nici în vreun fișier pe care mi-l arăți. Dacă ai nevoie să confirmi ceva din
+  `.env`/secret, descrie rezultatul ("a mers" / "a dat eroare X"), nu valoarea.
+- `A4T_LIVE_EXECUTION` trebuie să rămână **neschimbat** (dezactivat) pe tot
+  parcursul — nu e nevoie să-l activezi pentru niciun pas de mai jos.
+- Dacă vreun pas îți cere o acțiune pe care nu o înțelegi sau care ți se pare
+  riscantă, oprește-te și întreabă înainte de a continua.
+
+Rulează pașii în ordine. La final, raportează-mi rezultatul fiecărei secțiuni
+(✅ / ❌ + mesajul exact din Journal/Experts), nu doar un "a mers".
+
+---
+
+## 0. Pregătire
+
+- [ ] Un cont MT5 **demo** deschis, cu fonduri de test, pe un broker care oferă MT5.
+- [ ] `mt5/ApexBridge.mq5` (branch `claude/apex4traders-platform-v1`, versiunea
+      din antet trebuie să fie **2.13**) copiat în `MQL5/Experts`.
+- [ ] URL-ul bot-ului adăugat la **Tools → Options → Expert Advisors → Allow
+      WebRequest for listed URL**.
+- [ ] Contul tău de platformă are MT5 **conectat** (`POST mt5/connect` din
+      pagina/flow-ul de conectare) — secretul de bridge e introdus în câmpul
+      `Secret` al EA-ului.
+- [ ] **Algo Trading** activat (butonul din toolbar MT5).
+
+---
+
+## 1. Compilare fără erori
+
+- [ ] Deschide `ApexBridge.mq5` în MetaEditor, apasă **F7** (Compile).
+- [ ] Tab-ul **Errors** din MetaEditor: 0 erori. Avertismente (warnings) sunt
+      acceptabile, dar notează-le dacă apar.
+- [ ] Atașează EA-ul pe chart-ul simbolului dorit (ex. EURUSD, M5 — timeframe-ul
+      trebuie să corespundă cu `TIMEFRAME` setat pe platformă).
+- [ ] Journal-ul MT5 arată linia de start:
+      `ApexBridge started → <BotURL> (<SYMBOL> <TIMEFRAME>)`
+
+**Dacă pică aici:** trimite-mi mesajul EXACT de eroare din tab-ul Errors (linie +
+cod), nu o reformulare — e singurul lucru care-mi permite să repar fără acces la
+MetaEditor.
+
+---
+
+## 2. Sync: MODE / SPEC / TIMEFRAME / LEVERAGE
+
+- [ ] După primul sync (≤ `SyncSeconds`, implicit 10s), pagina de status MT5 din
+      platformă (`GET mt5/status`) arată `connected: true` și un `mode` concret
+      (`demo`, niciodată gol).
+- [ ] `canActivate` devine `true` (confirmă că `MODE=` a fost citit).
+- [ ] Activează MT5 ca broker activ (`POST mt5/activate`) — trebuie să răspundă
+      200, cu `mode: "demo"`.
+- [ ] Dacă ai acces la Experts/Journal tab cu logging verbose, sau poți inspecta
+      traficul (ex. un proxy local doar pentru tine, nu-mi trimite conținutul),
+      confirmă că body-ul de sync conține linii `SPEC=...` (5 câmpuri) și
+      `LEVERAGE=<număr>` — nu e obligatoriu să-mi arăți body-ul brut, e suficient
+      să confirmi că activarea a mers și că `leverage_for` nu dă eroare mai jos.
+
+**Ce verifică asta:** fără `MODE=`, platforma refuză să activeze MT5 ca broker
+(`MODE_UNVERIFIED`); fără `LEVERAGE=`, dimensionarea automată a poziției e
+refuzată explicit, nu ghicită.
+
+---
+
+## 3. OPEN, ACK, reject, expiry
+
+### 3a. OPEN normal → FILLED
+- [ ] Pornește automatizarea pe acest cont (demo) cu o regulă simplă, SAU
+      folosește un buton manual de trade dacă platforma îl oferă pentru conturi
+      MT5.
+- [ ] În Journal: `ApexBridge: OPEN BUY/SELL X.XX → filled @ ...`
+- [ ] Poziția apare în MT5 (tab **Trade**) cu SL/TP vizibile pe chart, exact ca
+      cele trimise.
+- [ ] Pe platformă, poziția apare ca deschisă (nu mai "pending") după ce EA-ul a
+      confirmat fill-ul.
+
+### 3b. Reject (opțional, dacă poți simula ușor)
+- [ ] Dacă poți forța un reject (ex. cerând un lot peste `SYMBOL_VOLUME_MAX`,
+      sau cu piața închisă pentru acel instrument), Journal arată
+      `ApexBridge: OPEN ... → REJECTED <retcode>`.
+- [ ] Platforma NU afișează poziția ca deschisă pentru acel ordin.
+
+### 3c. Expiry
+- [ ] Acesta e cel mai greu de provocat manual (fereastra e scurtă, ~90s pe
+      server). Dacă vrei să-l testezi explicit, cel mai simplu e: oprești
+      Algo Trading pe chart imediat după ce o comandă e emisă de platformă (ca
+      EA-ul să NU o execute la următorul sync), aștepți >90s, repornești Algo
+      Trading. Ar trebui să vezi în Journal:
+      `ApexBridge: OPEN <id> expired before it could run — skipped`
+      și pe platformă comanda dispare din coadă fără să fie niciodată trimisă
+      la broker.
+- [ ] Dacă acest pas e prea greu de reprodus manual, e acceptabil să-l marchezi
+      "neverificat manual" — spune-mi explicit, nu raporta ca trecut dacă nu
+      l-ai văzut cu ochii tăi în Journal.
+
+---
+
+## 4. CLOSE pe ticket
+
+- [ ] Cu poziția din pasul 3a încă deschisă, cere o închidere din platformă
+      (manual sau automatizare care decide să închidă).
+- [ ] Journal: `ApexBridge: CLOSE → done`.
+- [ ] Poziția dispare din tab-ul **Trade**, apare în **History** cu P&L corect.
+- [ ] Pe platformă, poziția devine "closed" abia DUPĂ ce vezi confirmarea de mai
+      sus — nu imediat ce ai apăsat butonul de close (asta e exact fix-ul din
+      `312580d`: nu mai e "pending" fals confirmat).
+- [ ] (Avansat, opțional) Dacă vrei să testezi explicit protecția pe ticket:
+      deschide manual o poziție NOUĂ pe același simbol direct din MT5 (nu prin
+      platformă) chiar înainte ca o comandă CLOSE veche să ajungă la EA, și
+      verifică în Journal că apare `WRONG_POSITION` în loc ca EA-ul să-ți
+      închidă poziția nouă. E un test de nișă — nu insista dacă e complicat să-l
+      aranjezi.
+
+---
+
+## 5. Restart EA fără replay (dedup persistent)
+
+- [ ] Plasează un ordin (ca la 3a) și, IMEDIAT după ce vezi `filled` în Journal
+      dar ÎNAINTE de următorul sync (ai ~10s), scoate EA-ul de pe chart și
+      repune-l (sau restart complet MetaTrader).
+- [ ] După restart, urmărește Journal-ul câteva cicluri de sync.
+- [ ] **Nu trebuie să apară un al doilea ordin** pentru același id — dacă
+      serverul retrimite comanda (pentru că ACK-ul inițial nu a ajuns), EA-ul
+      trebuie să răspundă cu `ACK=<id>|DUPLICATE|0` fără să mai cheme
+      `trade.Buy`/`trade.Sell`.
+- [ ] Nu trebuie să apară o a doua poziție deschisă pe cont pentru acel ordin.
+- [ ] (Opțional, confirmare tehnică) Dacă vrei să verifici mecanismul direct:
+      în MetaEditor → **Toolbox → Global Variables** (sau meniul corespunzător
+      din MT5), ar trebui să vezi variabile cu prefixul `ApexBridgeDone_`
+      rămânând acolo și după restart.
+
+**Acesta e testul cel mai important din listă** — exact bug-ul pe care l-a
+semnalat Codex (dedup doar în memorie, pierdut la restart).
+
+---
+
+## 6. Confirmare: nicio comandă nu ajunge pe live
+
+- [ ] Verifică explicit, înainte și după toate testele de mai sus, că contul
+      folosit în MetaTrader e **demo** (titlul ferestrei MT5, sau Account →
+      Properties).
+- [ ] Pe platformă, verifică (`GET mt5/status`) că `mode` raportat e mereu
+      `"demo"` pe tot parcursul testelor — dacă vezi vreodată `"live"` sau
+      `"contest"` fără să te fi conectat intenționat la un cont de alt tip,
+      oprește-te și spune-mi.
+- [ ] Confirmă (fără să-mi trimiți valoarea) că `A4T_LIVE_EXECUTION` e în
+      continuare dezactivat în mediul platformei — nu l-ai setat și nu a fost
+      cerut de niciun pas de mai sus.
+- [ ] Niciun pas din acest checklist nu ar fi trebuit să-ți cumfirme vreodată
+      intrarea pe un cont live. Dacă la vreun punct platforma a încercat sau a
+      părut să trimită un ordin către un cont live, STOP și raportează-mi exact
+      ce s-a întâmplat — asta ar fi un bypass al P0-ului deja reparat și trebuie
+      tratat ca incident, nu ca bug obișnuit.
+
+---
+
+## Raportare
+
+Pentru fiecare secțiune (1-6), spune-mi:
+- ✅ / ❌ / neverificat
+- Mesajul exact din Journal/Experts pentru pasul relevant (copiere directă, nu
+  rezumat) — mai ales pentru secțiunile 3 și 5, unde textul exact confirmă CE
+  branch de cod a rulat.
+- Orice avertisment sau comportament neașteptat, chiar dacă nu a blocat testul.
+
+Nu voi considera `ApexBridge.mq5` verificat — și nu voi propune merge/deploy —
+până nu am acest raport, indiferent de ce spune review-ul Codex pe partea
+server-side.
