@@ -52,6 +52,11 @@ ENV_MISMATCH = "env_mismatch"
 MALFORMED = "malformed"
 OK = "ok"
 
+# The fixed account-id sentinel for a user's MT5 bridge. There is exactly one
+# per user (no broker-issued account list the way cTrader has one), so unlike
+# a real ctid this never needs to be looked up — it IS the lookup.
+MT5_ACCOUNT_ID = "mt5"
+
 
 class MalformedPayload(ValueError):
     """The broker answered with a shape this reader cannot trust."""
@@ -227,9 +232,75 @@ def _observe(operation, started, result):
     return out
 
 
+def _mt5_requested(user_id, ctid, connection_fn, broker_fn) -> bool:
+    """Whether THIS read is for the user's MT5 bridge rather than cTrader.
+
+    Only when nothing cTrader-specific was handed in (a test double's own
+    connection_fn/broker_fn always wins, unchanged), and either the caller
+    named the MT5 sentinel explicitly, or named no account at all and this
+    user's broker_kind is "mt5" — the same default `user_loop._make_broker`
+    already uses, so a read without an accountId agrees with what the
+    engine itself would trade on.
+    """
+    if connection_fn is not None or broker_fn is not None:
+        return False
+    if ctid == MT5_ACCOUNT_ID:
+        return True
+    if ctid is not None:
+        return False
+    from apex.platform import mt5_link as _mt5
+    return _mt5.broker_kind(user_id) == "mt5"
+
+
+def _open_mt5(user_id, *, expected_mode=None):
+    """The MT5 analogue of the cTrader branch below: (broker, conn) or
+    (None, status). `conn` here is a stand-in, not an OAuth connection —
+    MT5 has no token and no broker-issued account id, so `ctid` is the
+    fixed sentinel MT5_ACCOUNT_ID and `accessToken`/`mode` are always None.
+    Reusing the `conn` shape (rather than inventing a second one) is what
+    lets every function downstream of `_open` — caching keys, the
+    `{connected, status, accountId, mode}` envelope, `_observe` — work on
+    an MT5 read without its own branch."""
+    from apex.platform import mt5_link as _mt5
+    status = _mt5.public_status(user_id)
+    conn = {"ctid": MT5_ACCOUNT_ID, "mode": None, "accessToken": None}
+    if not status.get("linked"):
+        return None, _disconnected("no MT5 bridge is connected")
+    if expected_mode in ("demo", "live"):
+        # MT5 never reports which one it is (see mt5_bridge's own docstring
+        # on why), so it can never satisfy a caller that named a specific
+        # environment — ENV_MISMATCH is the honest answer, not a guess.
+        return None, {
+            "connected": True, "status": ENV_MISMATCH, "accountId": MT5_ACCOUNT_ID,
+            "mode": None,
+            "reason": "the MT5 bridge does not report demo or live, so it "
+                      "cannot be filtered by environment",
+            "errorCode": "ENV_MISMATCH",
+        }
+    if not status.get("connected"):
+        return None, {
+            "connected": True, "status": UNAVAILABLE, "accountId": MT5_ACCOUNT_ID,
+            "mode": None,
+            "reason": "the MT5 bridge has not synced recently — is the "
+                      "ApexBridge EA running in MetaTrader?",
+            "errorCode": "BROKER_UNAVAILABLE",
+        }
+    import types
+    from apex.brokers.mt5_bridge import MT5Broker
+    try:
+        broker = MT5Broker(types.SimpleNamespace(USER_ID=str(user_id)))
+    except Exception as e:                                   # noqa: BLE001
+        return None, {"connected": True, "status": UNAVAILABLE,
+                      "accountId": MT5_ACCOUNT_ID, "mode": None,
+                      "reason": _human_broker_fault(e)}
+    return broker, conn
+
+
 def _open(user_id, *, ctid=None, connection_fn=None, broker_fn=None,
           expected_mode=None):
     """(broker, connection) or a status dict that the caller returns as-is."""
+    if _mt5_requested(user_id, ctid, connection_fn, broker_fn):
+        return _open_mt5(user_id, expected_mode=expected_mode)
     getter = connection_fn or _link.get_ctrader_connection
     try:
         conn = _connect(getter, user_id, ctid)

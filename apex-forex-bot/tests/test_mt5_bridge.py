@@ -127,15 +127,54 @@ try:
 
     print("\n6. Broker interface shape matches CtraderBroker")
     bc = mb.MT5Broker(types.SimpleNamespace(USER_ID="user-b"))
+    # v1-shaped POSITION= (no ticket/sl/tp) must still parse — an EA that
+    # has not been upgraded keeps working.
     mb.handle_sync(ea_sync(tok_b2, position="BUY|0.10|1.08400"))
     check("get_bid_ask", bc.get_bid_ask() == (1.08500, 1.08512), bc.get_bid_ask())
     check("get_price is the midpoint", abs(bc.get_price() - 1.085060) < 1e-6, bc.get_price())
-    check("position_reported", bc.position_reported() == {"side": "BUY", "lots": 0.10, "entry": 1.08400})
+    check("position_reported (v1 EA shape)",
+          bc.position_reported() == {"ticket": None, "side": "BUY", "lots": 0.10,
+                                     "entry": 1.08400, "sl": None, "tp": None})
     check("is_connected is true right after a sync", bc.is_connected())
     candles = bc.get_candles(limit=5)
     check("get_candles returns the trailing window", len(candles) == 5, len(candles))
     result = bc.close_position()
     check("close_position queues a CLOSE", result["status"] == "QUEUED")
+
+    print("\n6b. v2 POSITION= (ticket/sl/tp) and DEAL= closed-trade history")
+    body = ea_sync(tok_b2, position="555|SELL|0.20|1.09000|1.09500|1.08000")
+    body += "DEAL=901|EURUSD|BUY|0.10|1.08000|1.08500|45.00|1700000000|1700003600|-0.50|-1.00\n"
+    mb.handle_sync(body)
+    pos = bc.position_reported()
+    check("v2 ticket/sl/tp parsed",
+          pos == {"ticket": "555", "side": "SELL", "lots": 0.20, "entry": 1.09000,
+                  "sl": 1.09500, "tp": 1.08000}, pos)
+    positions = bc.get_all_positions()
+    check("get_all_positions has exactly the open position", len(positions) == 1, positions)
+    check("units are lots * 100_000", positions[0]["units"] == 20_000.0, positions[0])
+    check("positionId is the EA's ticket", positions[0]["positionId"] == "555")
+    check("get_pending_orders is always empty, honestly", bc.get_pending_orders() == [])
+    hist = bc.get_deal_history(1699999999, 1700003601)
+    check("get_deal_history reports ok", hist["ok"] is True)
+    check("the closed trade is keyed by position id", "901" in hist["deals"], hist["deals"])
+    row = hist["deals"]["901"]
+    check("gross is the EA's own net field (price profit only)",
+          row["grossPnl"] == 45.00, row)
+    check("net adds swap and commission",
+          row["netPnl"] == 45.00 - 0.50 - 1.00, row)
+    check("duration is close minus open", row["durationS"] == 3600, row)
+    hist_out_of_range = bc.get_deal_history(0, 100)
+    check("a window that excludes the deal reports it as not there",
+          hist_out_of_range["deals"] == {}, hist_out_of_range)
+
+    print("\n6c. an empty deal list on the next sync clears the old one")
+    mb.handle_sync(ea_sync(tok_b2, position="NONE"))
+    check("no position reported", bc.position_reported() is None)
+    check("get_all_positions is empty once the EA reports none",
+          bc.get_all_positions() == [])
+    hist2 = bc.get_deal_history(0, 2_000_000_000)
+    check("the previous sync's deal is gone — replaced whole, not merged",
+          hist2["deals"] == {}, hist2)
 
     print("\n7. Construction without a user_id is refused")
     try:

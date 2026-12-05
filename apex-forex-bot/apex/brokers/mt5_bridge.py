@@ -32,15 +32,26 @@ No MT5 login, no MT5 password, no broker server name. The bridge secret this
 module hands out authorises *relaying through our server*, nothing at the
 broker. The EA itself holds the only thing that can reach the trade server.
 
-WIRE FORMAT (unchanged from the old module, so the existing EA just works):
+WIRE FORMAT (v2, 2026-12 — see mt5/ApexBridge.mq5's own version note):
 
     SECRET=...                          this user's bridge token
     SYMBOL=EURUSD
     BID=1.08500 / ASK=1.08512
     BALANCE=10000.00 / EQUITY=10005.20
-    POSITION=BUY|0.12|1.08400           or POSITION=NONE
+    POSITION=ticket|BUY|0.12|1.08400|sl|tp     or POSITION=NONE
+    DEAL=posId|EURUSD|BUY|0.12|entry|exit|net|openTs|closeTs|swap|comm
+                                         (repeated, one per recently closed
+                                          trade — see BuildDealHistory in the
+                                          EA; entry/openTs are "" when the
+                                          opening deal fell outside the EA's
+                                          history window)
     ACK=42|FILLED|1.08501               (repeated, optional)
     CANDLE=1718000000|o|h|l|c|v         (repeated, oldest->newest)
+
+A v1 EA (no ticket/sl/tp, no DEAL= lines) still parses: POSITION with only
+3 fields after the leading one is read as ticket=None, sl=tp=0, and the
+absence of any DEAL= line simply means no closed-trade history is reported
+— `get_deal_history` then answers {"ok": True, "deals": {}}, not a failure.
 
 Response:
     OK
@@ -78,6 +89,11 @@ def _fresh_user_state() -> dict:
         "balance": 0.0, "equity": 0.0,
         "position": None,
         "candles": [],
+        # The EA's own most recent closed-trade report, replaced whole on
+        # every successful sync — not accumulated. See BuildDealHistory's
+        # docstring in the EA: it resends its full history window each
+        # time, so there is nothing here to merge or deduplicate.
+        "deals": [],
         "last_sync": 0.0,
         "commands": [],      # [{"id", "line"}]
         "acks": {},          # id -> (status, price)
@@ -177,6 +193,7 @@ def handle_sync(body: str) -> tuple:
     fields = {}
     candles = []
     acks = []
+    deals = []
     for ln in lines:
         key, _, val = ln.partition("=")
         key = key.upper()
@@ -191,6 +208,10 @@ def handle_sync(body: str) -> tuple:
                     pass
         elif key == "ACK":
             acks.append(val)
+        elif key == "DEAL":
+            p = val.split("|")
+            if len(p) >= 11:
+                deals.append(p)
         else:
             fields[key] = val
 
@@ -213,11 +234,47 @@ def handle_sync(body: str) -> tuple:
             st["position"] = None
         else:
             p = pos.split("|")
-            st["position"] = {"side": p[0],
-                              "lots": float(p[1]) if len(p) > 1 else 0,
-                              "entry": float(p[2]) if len(p) > 2 else 0}
+            # v2: ticket|side|lots|entry|sl|tp. v1 (old EA, never changed):
+            # side|lots|entry — told apart by whether field 0 parses as a
+            # side string. A ticket is always numeric, so this cannot
+            # misread one format as the other.
+            if p and p[0] not in ("BUY", "SELL") and len(p) >= 4:
+                ticket = p[0] or None
+                side, lots_s, entry_s = p[1], p[2], p[3]
+                sl = float(p[4]) if len(p) > 4 and p[4] else 0.0
+                tp = float(p[5]) if len(p) > 5 and p[5] else 0.0
+            else:
+                ticket = None
+                side = p[0] if p else ""
+                lots_s = p[1] if len(p) > 1 else "0"
+                entry_s = p[2] if len(p) > 2 else "0"
+                sl = tp = 0.0
+            st["position"] = {
+                "ticket": ticket, "side": side,
+                "lots": float(lots_s or 0), "entry": float(entry_s or 0),
+                "sl": sl or None, "tp": tp or None,
+            }
         if candles:
             st["candles"] = candles
+        # Replaced whole, unconditionally — including with an empty list,
+        # which honestly means "the EA reported zero closed trades in its
+        # window" (or is a v1 EA that never reports any). See
+        # _fresh_user_state's comment: there is nothing to merge here, only
+        # a most-recent snapshot to hold until the next sync overwrites it.
+        rows = []
+        for p in deals:
+            try:
+                rows.append({
+                    "positionId": p[0], "symbol": p[1], "side": p[2],
+                    "lots": float(p[3]), "entry": float(p[4]) if p[4] else None,
+                    "exit": float(p[5]), "net": float(p[6]),
+                    "openedAt": int(p[7]) if p[7] else None,
+                    "closedAt": int(p[8]),
+                    "swap": float(p[9]), "commission": float(p[10]),
+                })
+            except (ValueError, IndexError):
+                continue
+        st["deals"] = rows
         st["last_sync"] = time.time()
 
         for a in acks:
@@ -279,18 +336,99 @@ class MT5Broker:
         bid, ask = self.get_bid_ask(instrument)
         return round((bid + ask) / 2, 6)
 
-    def get_candles(self, instrument=None, interval=None, limit=None):
+    def get_candles(self, instrument=None, interval=None, limit=None, to_ts=None):
+        # to_ts (historical anchoring) is accepted, not honoured: the EA only
+        # ever streams its current CandleCount-wide window, with no concept
+        # of "as of an earlier time". A caller that asked for an anchored
+        # read gets the live window rather than a silently wrong one.
         self._fresh()
         candles = list(self._state()["candles"])
         if not candles:
             raise RuntimeError("MT5 bridge: no candle data received from the EA yet")
         return candles[-(limit or cfg.CANDLES):]
 
+    def list_symbols(self):
+        """The one symbol the EA's chart is attached to, or none yet known.
+
+        The wire protocol has no symbol-list query — the EA reports market
+        data for whatever chart it sits on and nothing else — so this is
+        not "every tradable instrument", only the honest single-element (or
+        empty) answer to what this account can actually show data for right
+        now."""
+        self._fresh()
+        sym = self._state()["symbol"]
+        return [sym] if sym else []
+
     def get_balance(self):
         if cfg.PAPER_TRADING:
             return cfg.PAPER_BALANCE
         self._fresh()
         return self._state()["balance"]
+
+    def get_all_positions(self):
+        """Every open position — at most one, because the EA (and the
+        platform's own risk policy) never holds more than one at a time.
+        Same row shape as CtraderBroker.get_all_positions, with the fields
+        the EA actually reports and nothing invented for the rest: no swap,
+        commission, margin or label, because mt5/ApexBridge.mq5's POSITION=
+        line does not carry them."""
+        if cfg.PAPER_TRADING:
+            return []
+        self._fresh()
+        pos = self._state()["position"]
+        if not pos:
+            return []
+        symbol = self._state()["symbol"]
+        return [{
+            "symbol": symbol, "side": pos["side"],
+            "units": round(pos["lots"] * UNITS_PER_LOT, 2),
+            "entryPrice": pos["entry"] or None,
+            "stopLoss": pos.get("sl"), "takeProfit": pos.get("tp"),
+            "positionId": pos.get("ticket"),
+        }]
+
+    def get_pending_orders(self):
+        """Always empty: the EA's wire protocol has no concept of a working
+        (not-yet-filled) order — OPEN commands fill immediately at market or
+        are rejected. Empty is the honest answer, not an unimplemented one."""
+        if cfg.PAPER_TRADING:
+            return []
+        self._fresh()
+        return []
+
+    def get_deal_history(self, from_ts, to_ts, max_pages=None):
+        """Closed trades the EA has reported, filtered to the requested
+        window. Same return shape as CtraderBroker.get_deal_history:
+        {"ok": bool, "deals": {positionId(str): {...}}}.
+
+        `max_pages` is accepted and ignored — there is no pagination here,
+        the EA sends its whole (bounded, HistoryDays-wide) window every
+        sync. A deal outside [from_ts, to_ts] is filtered out rather than
+        trusted, in case the EA's own window is wider than what was asked.
+        """
+        if cfg.PAPER_TRADING:
+            return {"ok": True, "deals": {}}
+        self._fresh()
+        out = {}
+        for d in self._state()["deals"]:
+            closed_at = d.get("closedAt")
+            if closed_at is None or not (from_ts <= closed_at <= to_ts):
+                continue
+            pos_id = str(d["positionId"])
+            opened_at = d.get("openedAt")
+            duration = (closed_at - opened_at) if opened_at else None
+            gross = d["net"]
+            net = gross + d.get("swap", 0.0) + d.get("commission", 0.0)
+            out[pos_id] = {
+                "symbol": d["symbol"], "side": d["side"], "units": d["lots"],
+                "entryPrice": d.get("entry"), "exitPrice": d["exit"],
+                "netPnl": round(net, 2), "grossPnl": round(gross, 2),
+                "closedAt": closed_at, "openedAt": opened_at,
+                "durationS": duration, "positionId": pos_id,
+                "strategyId": None, "swap": d.get("swap"),
+                "commissionUsd": d.get("commission"),
+            }
+        return {"ok": True, "deals": out}
 
     def close_position(self, instrument=None):
         return self.place_order("CLOSE", 0, instrument)
