@@ -68,10 +68,17 @@
 //|  - LEVERAGE= reports AccountInfoInteger(ACCOUNT_LEVERAGE) so the   |
 //|    platform's position sizing has a real number instead of no     |
 //|    leverage_for() at all.                                          |
+//|                                                                  |
+//| VERSION 2.13 (2026-12): a position closed in several tranches     |
+//| no longer has the opening deal's FULL commission added to EVERY   |
+//| tranche's history row — each row now gets its allocated share     |
+//| (proportional to the tranche's volume), so the bridge server's    |
+//| own sum across tranches adds back up to the one real commission   |
+//| the broker charged instead of counting it once per tranche.       |
 //+------------------------------------------------------------------+
 #property copyright "Apex4Traders"
 #property link      "https://apex4traders.com"
-#property version   "2.12"
+#property version   "2.13"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -282,7 +289,23 @@ string BuildDealHistory()
          // The entry side's own commission, where the broker charges one on
          // the opening leg too — summed into this row's total rather than
          // only ever reporting the exit side's.
-         comm += HistoryDealGetDouble(inTicket, DEAL_COMMISSION);
+         //
+         // ALLOCATED BY THIS CLOSE'S SHARE OF THE OPENING VOLUME, not added
+         // in full. A position closed in several tranches reaches this loop
+         // once PER tranche (the outer loop is over every OUT/OUT_BY/INOUT
+         // deal), and each time it re-finds the SAME opening deal — adding
+         // its full commission to every tranche's row would double- (or
+         // N-times-) count it once the bridge server sums the tranches back
+         // together (see _merge_mt5_close_row in mt5_bridge.py). Dividing by
+         // this tranche's fraction of the opening volume means the tranches'
+         // allocated shares sum back to exactly the one real commission the
+         // broker charged, whatever the partial-close sizes were. Found
+         // during review, grouped with the P1s as a P2: this duplicated
+         // commission cost, overstating it and understating net P&L, but
+         // never affected execution.
+         double inVolume = HistoryDealGetDouble(inTicket, DEAL_VOLUME);
+         double inComm   = HistoryDealGetDouble(inTicket, DEAL_COMMISSION);
+         comm += (inVolume > 0) ? inComm * (lots / inVolume) : inComm;
       }
 
       out += "DEAL=" + (string)posId + "|" + symbol + "|" + side + "|" +
