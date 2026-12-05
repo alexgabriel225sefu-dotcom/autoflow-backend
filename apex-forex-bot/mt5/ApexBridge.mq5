@@ -1,33 +1,94 @@
 //+------------------------------------------------------------------+
-//| ApexBridge.mq5 — connects MetaTrader 5 to your Apex Forex Bot    |
+//| ApexBridge.mq5 — connects MetaTrader 5 to Apex4Traders           |
 //|                                                                  |
-//| The bot (running on your Railway server) does all the analysis. |
-//| This EA only feeds it market data and executes its commands —   |
-//| so every trade appears right here in your MetaTrader, with      |
-//| SL/TP visible on the chart.                                     |
+//| The platform does all the analysis. This EA only feeds it       |
+//| market data, your closed-trade history and the current position —|
+//| and executes the commands it sends back — so every trade         |
+//| appears right here in your MetaTrader, with SL/TP visible on     |
+//| the chart.                                                        |
 //|                                                                  |
 //| SETUP                                                            |
 //| 1. Copy this file to MetaTrader: File → Open Data Folder →      |
 //|    MQL5/Experts, then restart MT5 (or refresh the Navigator).   |
 //| 2. Tools → Options → Expert Advisors →                          |
 //|    ✓ "Allow WebRequest for listed URL" → add your bot URL       |
-//|      (e.g. https://your-app.up.railway.app)                     |
+//|      (e.g. https://apex4traders-api.onrender.com)               |
 //| 3. Drag the EA onto the chart of the pair you want to trade.    |
-//| 4. Set BotURL + Secret (same as MT_BRIDGE_SECRET in the bot).   |
+//| 4. Set BotURL + Secret (the bridge secret Apex4Traders gave you).|
 //| 5. Enable Algo Trading (toolbar button). Done.                  |
+//|                                                                  |
+//| VERSION 2 (2026-12): adds position ticket/SL/TP and recent       |
+//| closed-trade history to the sync, for parity with the cTrader   |
+//| integration (Positions, Closed trades, Performance). The wire    |
+//| format is additive — a v1 server still parses a v2 POSITION=     |
+//| line's first three fields, and ignores DEAL= lines it does not   |
+//| expect — but the reverse is not promised, so update the bridge   |
+//| server alongside this file, not after it.                        |
+//|                                                                  |
+//| VERSION 2.10 (2026-12): adds MODE= (your account's real demo/   |
+//| live status), SPEC= (this symbol's real contract size and       |
+//| volume limits) and TIMEFRAME= (minutes per candle this chart    |
+//| actually samples). The platform refuses to make MT5 your active |
+//| trading broker, and refuses to size an order, until it has seen |
+//| these at least once — a 2.00 install still reports market data  |
+//| and your position, but automation stays off until you update.    |
+//| Also closes a duplicate-order gap: a command is now executed at |
+//| most once even if its ack never reached the server and the same |
+//| command comes back on a later sync.                              |
+//|                                                                  |
+//| VERSION 2.11 (2026-12): closed-trade history fixes. A netting     |
+//| reversal (DEAL_ENTRY_INOUT) now reports its realized profit        |
+//| instead of being dropped entirely; the opening deal looked up     |
+//| for a close is the LATEST one at or before it, not the first ever |
+//| found, so a reversal's own entry is no longer mistaken for the    |
+//| position's original one; the entry side's commission is now      |
+//| summed in, not just the exit side's; and prices are formatted     |
+//| with the DEAL's OWN symbol's decimal precision, not the current   |
+//| chart's — a history entry for a different symbol than the one     |
+//| this EA is attached to no longer has its prices corrupted to the  |
+//| chart symbol's decimal count.                                     |
+//|                                                                  |
+//| VERSION 2.12 (2026-12): command binding + persistent dedup, and   |
+//| a LEVERAGE= field so the platform can size positions on MT5 the   |
+//| same way it does on cTrader.                                      |
+//|  - OPEN now carries the symbol it was built for and an expiry;    |
+//|    this EA refuses one for a different symbol (the chart changed  |
+//|    since the command was queued) or one that has outlived its     |
+//|    window, instead of executing it against whatever is current.   |
+//|  - CLOSE now carries the position ticket it means to close; this  |
+//|    EA refuses one that no longer matches the open position         |
+//|    instead of closing whatever happens to be open. A command with |
+//|    no ticket (an older server, or no position known when it was    |
+//|    queued) falls back to the old "close whatever is open" rule.   |
+//|  - Already-handled command ids now persist in the terminal's      |
+//|    global variables, not a 100-slot in-memory ring buffer — an EA |
+//|    restart no longer forgets which commands it already executed,  |
+//|    which is what let the server's own resend-until-ACK behaviour  |
+//|    execute the SAME order twice across a restart.                 |
+//|  - LEVERAGE= reports AccountInfoInteger(ACCOUNT_LEVERAGE) so the   |
+//|    platform's position sizing has a real number instead of no     |
+//|    leverage_for() at all.                                          |
+//|                                                                  |
+//| VERSION 2.13 (2026-12): a position closed in several tranches     |
+//| no longer has the opening deal's FULL commission added to EVERY   |
+//| tranche's history row — each row now gets its allocated share     |
+//| (proportional to the tranche's volume), so the bridge server's    |
+//| own sum across tranches adds back up to the one real commission   |
+//| the broker charged instead of counting it once per tranche.       |
 //+------------------------------------------------------------------+
-#property copyright "Apex Forex Bot"
-#property link      "https://aicashsystem.space"
-#property version   "1.00"
+#property copyright "Apex4Traders"
+#property link      "https://apex4traders.com"
+#property version   "2.13"
 #property strict
 
 #include <Trade/Trade.mqh>
 
-input string BotURL      = "https://your-app.up.railway.app"; // Bot URL (no trailing slash)
-input string Secret      = "";                                // MT_BRIDGE_SECRET from the bot
+input string BotURL      = "https://apex4traders-api.onrender.com"; // Bot URL (no trailing slash)
+input string Secret      = "";                                // Bridge secret from Apex4Traders
 input int    SyncSeconds = 10;                                // Sync interval (seconds)
 input int    CandleCount = 210;                               // Candles sent to the bot
 input ENUM_TIMEFRAMES Timeframe = PERIOD_M5;                  // Must match bot TIMEFRAME
+input int    HistoryDays = 30;                                // Closed-trade history window sent each sync
 
 CTrade  trade;
 string  g_acks = "";        // ACK lines queued for the next sync
@@ -63,16 +124,32 @@ void OnTimer()
    body += "ASK=" + DoubleToString(tick.ask, _Digits) + "\n";
    body += "BALANCE=" + DoubleToString(AccountInfoDouble(ACCOUNT_BALANCE), 2) + "\n";
    body += "EQUITY=" + DoubleToString(AccountInfoDouble(ACCOUNT_EQUITY), 2) + "\n";
+   body += "MODE=" + AccountModeString() + "\n";
+   body += "SPEC=" + DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_TRADE_CONTRACT_SIZE), 2) + "|" +
+           DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN), 2) + "|" +
+           DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP), 2) + "|" +
+           DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX), 2) + "|" +
+           (string)_Digits + "\n";
+   body += "TIMEFRAME=" + (string)(PeriodSeconds(Timeframe) / 60) + "\n";
+   body += "LEVERAGE=" + (string)AccountInfoInteger(ACCOUNT_LEVERAGE) + "\n";
 
    if(PositionSelect(_Symbol))
    {
       string side = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? "BUY" : "SELL";
-      body += "POSITION=" + side + "|" +
+      // ticket|side|lots|entry|sl|tp — v1 servers read only the first three
+      // fields after SECRET/SYMBOL and ignore the rest; sl/tp of 0 means
+      // "none set", same as an absent stop in the platform's own position
+      // rows (a stop that was never set is not reported as a number).
+      body += "POSITION=" + (string)PositionGetInteger(POSITION_TICKET) + "|" +
+              side + "|" +
               DoubleToString(PositionGetDouble(POSITION_VOLUME), 2) + "|" +
-              DoubleToString(PositionGetDouble(POSITION_PRICE_OPEN), _Digits) + "\n";
+              DoubleToString(PositionGetDouble(POSITION_PRICE_OPEN), _Digits) + "|" +
+              DoubleToString(PositionGetDouble(POSITION_SL), _Digits) + "|" +
+              DoubleToString(PositionGetDouble(POSITION_TP), _Digits) + "\n";
    }
    else body += "POSITION=NONE\n";
 
+   body += BuildDealHistory();
    body += g_acks;
 
    MqlRates rates[];
@@ -115,7 +192,190 @@ void OnTimer()
 }
 
 //+------------------------------------------------------------------+
-//| Execute one bot command: id|OPEN|side|lots|sl|tp  or  id|CLOSE   |
+//| The account's real trade mode, read from the terminal/broker,    |
+//| never from an input or a guess — this is what unlocks letting    |
+//| the platform treat MT5 as your active automation broker.         |
+//+------------------------------------------------------------------+
+string AccountModeString()
+{
+   long mode = AccountInfoInteger(ACCOUNT_TRADE_MODE);
+   if(mode == ACCOUNT_TRADE_MODE_DEMO)    return("DEMO");
+   if(mode == ACCOUNT_TRADE_MODE_CONTEST) return("CONTEST");
+   if(mode == ACCOUNT_TRADE_MODE_REAL)    return("REAL");
+   return("");
+}
+
+//+------------------------------------------------------------------+
+//| A symbol's own price precision, not the current chart's. History  |
+//| can hold deals for a symbol other than the one this EA is         |
+//| attached to (an account traded outside the bridge, or a symbol    |
+//| change) — formatting its prices with _Digits silently corrupts    |
+//| them to the chart symbol's decimal count instead.                 |
+//+------------------------------------------------------------------+
+int DigitsOf(string symbol)
+{
+   long d = SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+   return (d > 0) ? (int)d : _Digits;
+}
+
+//+------------------------------------------------------------------+
+//| Closed-trade history for the last HistoryDays, one DEAL= line per |
+//| closed position. Sent in full on every sync — the bridge server   |
+//| replaces its cached copy each time rather than tracking deltas,   |
+//| so a missed sync or a restarted server loses nothing: the next    |
+//| successful sync repopulates it, same as bid/ask/balance/position. |
+//+------------------------------------------------------------------+
+string BuildDealHistory()
+{
+   datetime from = TimeCurrent() - HistoryDays * 86400;
+   if(!HistorySelect(from, TimeCurrent())) return("");
+
+   int total = HistoryDealsTotal();
+   string out = "";
+   // OUT, OUT_BY and INOUT deals all become a closed-trade row. INOUT is a
+   // netting-account reversal: an opposite order larger than the open
+   // position closes it AND opens the new direction in the SAME deal —
+   // excluding it entirely (as an earlier version of this EA did) drops
+   // the realized profit on the closed portion from the history the
+   // platform sees. Partial closes are not merged here — every closing
+   // deal is its own row, same as the platform never aggregates cTrader's
+   // own partial-close deals into one line; the bridge server merges rows
+   // that share a position id.
+   for(int i = 0; i < total; i++)
+   {
+      ulong outTicket = HistoryDealGetTicket(i);
+      if(outTicket == 0) continue;
+      long dealType = HistoryDealGetInteger(outTicket, DEAL_TYPE);
+      if(dealType != DEAL_TYPE_BUY && dealType != DEAL_TYPE_SELL) continue;
+      long entryType = HistoryDealGetInteger(outTicket, DEAL_ENTRY);
+      if(entryType != DEAL_ENTRY_OUT && entryType != DEAL_ENTRY_OUT_BY
+         && entryType != DEAL_ENTRY_INOUT) continue;
+
+      long     posId   = (long)HistoryDealGetInteger(outTicket, DEAL_POSITION_ID);
+      string   symbol  = HistoryDealGetString(outTicket, DEAL_SYMBOL);
+      int      symDigits = DigitsOf(symbol);
+      // The OUT deal's own side is the closing trade; the position's side
+      // is the opposite (closing a BUY position is a SELL deal).
+      string side    = (dealType == DEAL_TYPE_SELL) ? "BUY" : "SELL";
+      double lots    = HistoryDealGetDouble(outTicket, DEAL_VOLUME);
+      double exitPx  = HistoryDealGetDouble(outTicket, DEAL_PRICE);
+      double net     = HistoryDealGetDouble(outTicket, DEAL_PROFIT);
+      double swap    = HistoryDealGetDouble(outTicket, DEAL_SWAP);
+      double comm    = HistoryDealGetDouble(outTicket, DEAL_COMMISSION);
+      long   closeTs = (long)HistoryDealGetInteger(outTicket, DEAL_TIME);
+
+      // The opening deal for THIS closing leg: the position id can be
+      // reused across a netting reversal, so the right opening deal is not
+      // "the first IN found" but the LATEST IN-or-INOUT deal on this
+      // position id that happened at or before this close — a later
+      // reversal's own entry, not the position's original one. INOUT
+      // counts here too: it is simultaneously the close of the old leg
+      // and the open of the new one.
+      string entryPxStr = "", openTsStr = "";
+      long   bestOpenTs = -1;
+      for(int j = 0; j < total; j++)
+      {
+         ulong inTicket = HistoryDealGetTicket(j);
+         if(inTicket == 0 || inTicket == outTicket) continue;
+         if((long)HistoryDealGetInteger(inTicket, DEAL_POSITION_ID) != posId) continue;
+         long inEntry = HistoryDealGetInteger(inTicket, DEAL_ENTRY);
+         if(inEntry != DEAL_ENTRY_IN && inEntry != DEAL_ENTRY_INOUT) continue;
+         long inTs = (long)HistoryDealGetInteger(inTicket, DEAL_TIME);
+         if(inTs > closeTs) continue;              // opened after this close: not it
+         if(inTs < bestOpenTs) continue;            // an earlier open already found
+         bestOpenTs = inTs;
+         entryPxStr = DoubleToString(HistoryDealGetDouble(inTicket, DEAL_PRICE), symDigits);
+         openTsStr  = (string)inTs;
+         // The entry side's own commission, where the broker charges one on
+         // the opening leg too — summed into this row's total rather than
+         // only ever reporting the exit side's.
+         //
+         // ALLOCATED BY THIS CLOSE'S SHARE OF THE OPENING VOLUME, not added
+         // in full. A position closed in several tranches reaches this loop
+         // once PER tranche (the outer loop is over every OUT/OUT_BY/INOUT
+         // deal), and each time it re-finds the SAME opening deal — adding
+         // its full commission to every tranche's row would double- (or
+         // N-times-) count it once the bridge server sums the tranches back
+         // together (see _merge_mt5_close_row in mt5_bridge.py). Dividing by
+         // this tranche's fraction of the opening volume means the tranches'
+         // allocated shares sum back to exactly the one real commission the
+         // broker charged, whatever the partial-close sizes were. Found
+         // during review, grouped with the P1s as a P2: this duplicated
+         // commission cost, overstating it and understating net P&L, but
+         // never affected execution.
+         double inVolume = HistoryDealGetDouble(inTicket, DEAL_VOLUME);
+         double inComm   = HistoryDealGetDouble(inTicket, DEAL_COMMISSION);
+         comm += (inVolume > 0) ? inComm * (lots / inVolume) : inComm;
+      }
+
+      out += "DEAL=" + (string)posId + "|" + symbol + "|" + side + "|" +
+             DoubleToString(lots, 2) + "|" + entryPxStr + "|" +
+             DoubleToString(exitPx, symDigits) + "|" +
+             DoubleToString(net, 2) + "|" + openTsStr + "|" +
+             (string)closeTs + "|" + DoubleToString(swap, 2) + "|" +
+             DoubleToString(comm, 2) + "\n";
+   }
+   return(out);
+}
+
+//+------------------------------------------------------------------+
+//| Command ids already executed (or rejected), persisted as the      |
+//| terminal's own global variables rather than an in-memory ring     |
+//| buffer — a ring buffer resets if the EA restarts, and the server  |
+//| re-sends a command on every sync until it sees the matching ACK,  |
+//| in case the ACK never arrived (a dropped response, a lost sync).  |
+//| An in-memory-only record of "already done" means an EA restart    |
+//| between a fill and its ACK getting through forgets the fill ever  |
+//| happened, and the next resend of that same command executes the   |
+//| SAME order a second time — found during review as the exact gap   |
+//| the original 2.10 ring buffer closed only until the next restart. |
+//| GlobalVariable* persists in the TERMINAL (not this EA's own       |
+//| memory) across both an EA restart and a terminal restart, which   |
+//| is what actually closes it. Pruned by age rather than left to      |
+//| grow forever — a command's own expiry (far shorter than GV_TTL_S) |
+//| means nothing legitimate is still "pending" this long after it    |
+//| was marked handled; this is housekeeping, not a safety window.    |
+//+------------------------------------------------------------------+
+#define GV_PREFIX "ApexBridgeDone_"
+#define GV_TTL_S  (7 * 86400)
+
+bool AlreadyHandled(string idStr)
+{
+   return(GlobalVariableCheck(GV_PREFIX + idStr));
+}
+
+void MarkHandled(string idStr)
+{
+   GlobalVariableSet(GV_PREFIX + idStr, (double)TimeCurrent());
+   PruneOldHandled();
+}
+
+//+------------------------------------------------------------------+
+//| Housekeeping: drop handled-command markers older than GV_TTL_S so |
+//| this terminal's global-variable list does not grow without bound  |
+//| over months of live trading. Walked backwards because deleting by |
+//| index shifts everything after it forward.                         |
+//+------------------------------------------------------------------+
+void PruneOldHandled()
+{
+   datetime now = TimeCurrent();
+   int total = GlobalVariablesTotal();
+   for(int i = total - 1; i >= 0; i--)
+   {
+      string name = GlobalVariableName(i);
+      if(StringFind(name, GV_PREFIX) != 0) continue;
+      datetime ts = (datetime)GlobalVariableGet(name);
+      if(now - ts > GV_TTL_S)
+         GlobalVariableDel(name);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Execute one bot command:                                         |
+//|   id|OPEN|side|lots|sl|tp|rawSymbol|expiresAt   (2.12+)          |
+//|   id|OPEN|side|lots|sl|tp                       (pre-2.12 server) |
+//|   id|CLOSE|ticket|expiresAt                     (2.12+)          |
+//|   id|CLOSE                                      (pre-2.12 server) |
 //+------------------------------------------------------------------+
 void HandleCommand(string cmd)
 {
@@ -124,8 +384,42 @@ void HandleCommand(string cmd)
    if(n < 2) return;
    string id = p[0], action = p[1];
 
+   if(AlreadyHandled(id))
+   {
+      // Already executed (or already rejected) — resend the ack in case
+      // the first one never reached the server, but never trade twice.
+      g_acks += "ACK=" + id + "|DUPLICATE|0\n";
+      return;
+   }
+
    if(action == "OPEN" && n >= 6)
    {
+      // A 2.12+ command carries the symbol and expiry it was built for.
+      // Checked BEFORE anything is sent to the trade server: a command
+      // that sat queued across several sync cycles must not execute
+      // against a chart that has since changed, or long after the moment
+      // it was meant for — see place_order()'s own comment in
+      // apex/brokers/mt5_bridge.py for why this matters.
+      if(n >= 8)
+      {
+         string wantSymbol = p[6];
+         datetime expiresAt = (datetime)StringToInteger(p[7]);
+         if(TimeCurrent() > expiresAt)
+         {
+            MarkHandled(id);
+            g_acks += "ACK=" + id + "|EXPIRED|0\n";
+            Print("ApexBridge: OPEN ", id, " expired before it could run — skipped");
+            return;
+         }
+         if(StringCompare(wantSymbol, _Symbol, false) != 0)
+         {
+            MarkHandled(id);
+            g_acks += "ACK=" + id + "|WRONG_SYMBOL|0\n";
+            Print("ApexBridge: OPEN ", id, " was for ", wantSymbol,
+                  " but this chart is ", _Symbol, " — refused, not executed here");
+            return;
+         }
+      }
       double lots = NormalizeLots(StringToDouble(p[3]));
       double sl   = StringToDouble(p[4]);
       double tp   = StringToDouble(p[5]);
@@ -135,6 +429,7 @@ void HandleCommand(string cmd)
       else
          ok = trade.Sell(lots, _Symbol, 0.0, sl, tp, "ApexBot");
       double fill = trade.ResultPrice();
+      MarkHandled(id);
       g_acks += "ACK=" + id + "|" + (ok ? "FILLED" : "REJECTED") + "|" +
                 DoubleToString(fill, _Digits) + "\n";
       Print("ApexBridge: OPEN ", p[2], " ", DoubleToString(lots, 2), " → ",
@@ -142,13 +437,44 @@ void HandleCommand(string cmd)
    }
    else if(action == "CLOSE")
    {
+      // A 2.12+ command carries the ticket it means to close and an
+      // expiry. An empty ticket (an older server, or no position known
+      // when the close was queued) falls back to the pre-2.12 behaviour
+      // of closing whatever is open on this chart.
+      string wantTicket = (n >= 3) ? p[2] : "";
+      if(n >= 4)
+      {
+         datetime expiresAt = (datetime)StringToInteger(p[3]);
+         if(TimeCurrent() > expiresAt)
+         {
+            MarkHandled(id);
+            g_acks += "ACK=" + id + "|EXPIRED|0\n";
+            Print("ApexBridge: CLOSE ", id, " expired before it could run — skipped");
+            return;
+         }
+      }
       bool ok = true;
       double px = 0;
       if(PositionSelect(_Symbol))
       {
+         string haveTicket = (string)PositionGetInteger(POSITION_TICKET);
+         if(StringLen(wantTicket) > 0 && wantTicket != haveTicket)
+         {
+            // The position this close was meant for is gone — a different
+            // one is open now. Closing it anyway would be exactly the
+            // review finding this field closes: a stale CLOSE landing on
+            // the WRONG position because none of this was checked.
+            MarkHandled(id);
+            g_acks += "ACK=" + id + "|WRONG_POSITION|0\n";
+            Print("ApexBridge: CLOSE ", id, " was for ticket ", wantTicket,
+                  " but the open position here is ", haveTicket,
+                  " — refused, not closed");
+            return;
+         }
          ok = trade.PositionClose(_Symbol);
          px = trade.ResultPrice();
       }
+      MarkHandled(id);
       g_acks += "ACK=" + id + "|" + (ok ? "CLOSED" : "REJECTED") + "|" +
                 DoubleToString(px, _Digits) + "\n";
       Print("ApexBridge: CLOSE → ", ok ? "done" : "REJECTED");
@@ -156,6 +482,7 @@ void HandleCommand(string cmd)
    else
    {
       // Unknown command — ack it so the queue doesn't jam
+      MarkHandled(id);
       g_acks += "ACK=" + id + "|REJECTED|0\n";
    }
 }

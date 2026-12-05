@@ -1,0 +1,176 @@
+"""MT5 connection lifecycle for one platform user — the MT5 analogue of
+ctrader_link.py, deliberately much smaller.
+
+WHY THIS IS SIMPLER THAN ctrader_link.py
+
+cTrader linking is an OAuth dance: a signed nonce, a callback, a token
+exchange, a refresh cycle. MT5 has none of that — there is no broker server
+to authenticate against from here at all, because the bridge secret this
+module hands out never reaches a broker. It only authorises the client's own
+EA to relay through our server. So linking MT5 is just: issue a secret, store
+which broker an account uses, and report whether the EA has synced lately.
+See apex/brokers/mt5_bridge.py for what the secret actually does, and
+docs/MT5_CLOUD_CONNECTOR_SPIKE.md for why a client-run EA is the only way to
+get MT5 order placement without a vendor holding a trading-capable password.
+
+BROKER_KIND IS OFF BY DEFAULT, FOR EVERY EXISTING USER
+
+`user_loop._make_broker` reads `user.get("broker_kind")`, defaulting to
+"ctrader" exactly as it always has. A user becomes "mt5" ONLY by calling
+`connect()` here, which is the one function that sets it. Every account that
+has never touched MT5 is bit-for-bit the same cTrader-only path it was before
+this module existed.
+"""
+import time
+
+from apex import user_store
+
+PROVIDER = "mt5"
+STALE_AFTER = 90  # mirrors apex.brokers.mt5_bridge.STALE_AFTER
+
+
+class ActivationRefused(Exception):
+    """Raised by activate() with a (code, message) pair, the same shape
+    api.py already turns into a 4xx with a branchable code elsewhere."""
+
+    def __init__(self, code: str, message: str):
+        self.code = code
+        self.message = message
+        super().__init__(message)
+
+
+def connect(user_id: str) -> dict:
+    """Issue a fresh bridge secret. Linking is NOT the same as making MT5
+    the account's active broker — see activate() for why those are kept
+    apart, and why connect() no longer flips broker_kind itself.
+
+    Returns the secret ONCE, the same way an API key is shown once — the
+    client pastes it into the EA's Secret input and we do not keep a display
+    copy; user_store holds it encrypted from here on.
+    """
+    from apex.brokers import mt5_bridge
+    user_id = str(user_id)
+    secret = mt5_bridge.generate_secret(user_id)
+    return {"secret": secret, "provider": PROVIDER}
+
+
+def activate(user_id: str) -> dict:
+    """Make MT5 this user's active broker. Two things must both hold, and
+    neither is trusted from a cached flag — both are read fresh:
+
+    1. No automation is RUNNING for this user. A running loop's broker must
+       never be swapped out from under it — `user_loop._make_broker` reads
+       `broker_kind` on every revive, so flipping it mid-run would hand a
+       cTrader-configured rule a completely different account, candles and
+       position state without the user ever stopping anything. Found as a
+       real bypass path during review: automation stays RUNNING, a
+       supervisor restart revives it, and `_make_broker` would have built an
+       MT5Broker for a rule that was validated against cTrader.
+    2. The EA has reported a real account mode (demo/live/contest) at least
+       once. A pre-2.10 EA, or one that has never synced, never has — see
+       mt5_bridge.account_mode(). Activating MT5 before that is known would
+       let automation run against an account nobody has verified is demo,
+       which is the one thing this platform refuses to guess.
+    """
+    from apex.brokers import mt5_bridge
+    from apex.platform import automation as _auto
+    user_id = str(user_id)
+    rec = user_store.load(user_id)
+    if not rec.get("mt5_bridge_secret"):
+        raise ActivationRefused(
+            "NOT_LINKED", "connect MT5 before activating it")
+    if _auto._read(user_id).get("state") == _auto.RUNNING:
+        raise ActivationRefused(
+            "AUTOMATION_RUNNING",
+            "stop automation before switching which broker it trades "
+            "through")
+    mode = mt5_bridge.account_mode(user_id)
+    if mode not in ("demo", "live", "contest"):
+        raise ActivationRefused(
+            "MODE_UNVERIFIED",
+            "the EA has not reported a verified account mode yet — make "
+            "sure it is running and has synced at least once since "
+            "updating to version 2.10 or later")
+    user_store.update(user_id, {"broker_kind": "mt5"})
+    return {"activated": True, "mode": mode}
+
+
+class DisconnectRefused(Exception):
+    """Raised by disconnect() with a (code, message) pair, the same shape
+    ActivationRefused already gives api.py to turn into a 4xx."""
+
+    def __init__(self, code: str, message: str):
+        self.code = code
+        self.message = message
+        super().__init__(message)
+
+
+def disconnect(user_id: str) -> None:
+    """Revoke the bridge and fall back to cTrader as this user's broker.
+
+    Falling back rather than leaving `broker_kind` as "mt5" with no secret
+    matters: the alternative is `_make_broker` building an MT5Broker that can
+    never sync, which looks like an outage rather than the disconnect it is.
+
+    Refuses while automation is RUNNING, for the same reason activate() does:
+    a running loop's broker must never be swapped out from under it. Before
+    this check, disconnect() flipped `broker_kind` back to "ctrader"
+    unconditionally — the in-memory loop kept trading through its already-
+    built MT5Broker regardless, but a supervisor restart would revive the
+    SAME automation record with a freshly-built cTrader adapter instead,
+    handing a rule that was validated against MT5 a completely different
+    account, candles and position state without the user ever stopping
+    anything. `activate()` already refused the mirror-image case; this closes
+    the one direction it left open. Found in Codex's review of this PR.
+    """
+    from apex.brokers import mt5_bridge
+    from apex.platform import automation as _auto
+    user_id = str(user_id)
+    if _auto._read(user_id).get("state") == _auto.RUNNING:
+        raise DisconnectRefused(
+            "AUTOMATION_RUNNING",
+            "stop automation before disconnecting the broker it is trading "
+            "through")
+    mt5_bridge.revoke(user_id)
+    user_store.update(user_id, {"broker_kind": "ctrader"})
+
+
+def broker_kind(user_id: str) -> str:
+    kind = (user_store.load(str(user_id)).get("broker_kind") or "ctrader").strip().lower()
+    return kind if kind in ("ctrader", "mt5") else "ctrader"
+
+
+def public_status(user_id: str) -> dict:
+    """What the web UI may show about this user's MT5 link.
+
+    Never the secret — only whether one has been issued, whether the EA has
+    synced recently, and when it last did, which is enough to tell "linked
+    but your VPS/EA is down" from "never linked" from "working right now".
+    """
+    from apex.brokers import mt5_bridge
+    from apex.platform import automation as _auto
+    user_id = str(user_id)
+    rec = user_store.load(user_id)
+    linked = bool(rec.get("mt5_bridge_secret"))
+    if not linked:
+        return {"status": "ok", "provider": PROVIDER, "linked": False,
+                "connected": False, "lastSyncAgoSec": None, "mode": None,
+                "isCurrentBroker": broker_kind(user_id) == "mt5",
+                "canActivate": False}
+    st = mt5_bridge._by_user.get(user_id)
+    last_sync = st["last_sync"] if st else 0.0
+    ago = (time.time() - last_sync) if last_sync else None
+    mode = mt5_bridge.account_mode(user_id)
+    automation_running = _auto._read(user_id).get("state") == _auto.RUNNING
+    return {
+        "status": "ok", "provider": PROVIDER, "linked": True,
+        "connected": bool(ago is not None and ago <= STALE_AFTER),
+        "lastSyncAgoSec": ago,
+        "mode": mode,
+        "isCurrentBroker": broker_kind(user_id) == "mt5",
+        # Mirrors activate()'s own two checks exactly, so a screen can grey
+        # the button out with the right reason instead of letting the user
+        # click it and discover why it failed.
+        "canActivate": (mode in ("demo", "live", "contest")
+                         and not automation_running),
+    }
