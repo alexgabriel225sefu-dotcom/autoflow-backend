@@ -328,30 +328,61 @@ def record_outcome(cmd_id, outcome: str):
     outcome — the EA executed it (any ack other than UNCERTAIN or a
     WRONG_SYMBOL/WRONG_POSITION redelivery reset), the EA explicitly
     confirmed it never saw it (NOT_SEEN, tombstoned on its side), or it
-    expired without ever having been delivered at all (so it provably
-    never reached the EA). Deliberately NOT called for MT5_ACCOUNT_REFUSED
-    or STOP_REQUESTED, both server-side synthetic refusals that can fire
-    on a command that was ALREADY delivered in an earlier sync — Codex
-    round 7: the EA may have executed that one with its ack simply lost,
-    so this id's fate is still genuinely unconfirmed and must never be
-    treated as safe to release (see _stable_command_id below).
+    reached a terminal state without EVER having been delivered at all
+    (EXPIRED, or a STOP_REQUESTED/MT5_ACCOUNT_REFUSED refusal while
+    delivered == False — see docs/mt5-command-id-lifecycle.md). Never
+    called for STOP_REQUESTED/MT5_ACCOUNT_REFUSED on a command that WAS
+    already delivered: the EA may have executed that one with its ack
+    simply lost, so that id's fate is still genuinely unconfirmed and
+    must never be treated as safe to release (see _stable_command_id).
 
-    A plain SET, not a CAS: recording an outcome never depends on
-    anything else having happened first, so calling this more than once
-    for the same (cmd_id, outcome) — which _cas_queue's own retry loop
-    can do, since reconcile() may run several times speculatively before
-    its queue write actually commits — is harmless and idempotent. This
-    is what makes _stable_command_id's "is this mapping stale" check
-    below durable even when the queue write that removed the command
-    never gets credited to the attempt that triggered it (Codex round
+    Raises user_store.StoreUnavailable if the write cannot be CONFIRMED
+    — round 8's 1st finding: the previous version used the fire-and-
+    forget _store.write_raw(), which on the Redis path cannot tell a
+    successful write from a silently dropped one. Every call site in
+    reconcile() lets this propagate out of the whole _cas_queue()
+    attempt rather than catching it, so the queue mutation that would
+    otherwise drop this same command is never committed either — see
+    docs/mt5-command-id-lifecycle.md's "ordering" section for why that
+    is what keeps invariant 1 (one intent, one id, until its fate is
+    known) from being violated by a half-written outcome.
+
+    Otherwise a plain SET, not a CAS: recording an outcome never depends
+    on anything else having happened first, so calling this more than
+    once for the same (cmd_id, outcome) — which _cas_queue's own retry
+    loop can do, since reconcile() may run several times speculatively
+    before its queue write actually commits — is harmless and
+    idempotent. This is what makes _stable_command_id's "is this mapping
+    stale" check durable even when the queue write that removed the
+    command never gets credited to the attempt that triggered it (round
     7's second finding): the outcome record does not depend on that
     queue write succeeding at all.
     """
-    _store.write_raw(_outcome_key(cmd_id), outcome)
+    key = _outcome_key(cmd_id)
+    if user_store._USE_REDIS:
+        if not user_store.set_blob(key, outcome):
+            raise user_store.StoreUnavailable(
+                f"could not durably confirm the outcome for MT5 command {cmd_id}")
+        return
+    _store.write_raw(key, outcome)
 
 
 def _outcome_for(cmd_id):
     return _store.read_raw(_outcome_key(cmd_id))
+
+
+_STABLE_ID_ATTEMPTS = 5
+
+
+def _live_mapping(key):
+    """Read the intent->id mapping at `key` and say whether it is still
+    LIVE (exists, and its id has no recorded outcome yet) — the only
+    condition under which it is safe to hand back without writing
+    anything. Returns (raw_value_or_None, is_live)."""
+    existing = _store.read_raw(key)
+    if existing and not _outcome_for(existing):
+        return existing, True
+    return existing, False
 
 
 def _stable_command_id(user_id, intent_key) -> int:
@@ -359,93 +390,73 @@ def _stable_command_id(user_id, intent_key) -> int:
     every call for as long as the intent's last-assigned id has no
     recorded terminal outcome, regardless of how much time passes
     between calls or whether the queue write that would otherwise have
-    released the mapping ever actually committed.
+    released the mapping ever actually committed. See
+    docs/mt5-command-id-lifecycle.md for the full design this
+    implements; this docstring covers only the mechanics.
 
-    Three cases:
-      * no mapping yet -> mint a fresh, random id (_new_command_id() —
-        deliberately not a deterministic hash of intent_key) and create
-        the mapping (first-writer-wins).
-      * mapping exists, and record_outcome() was never called for the id
-        it holds -> still genuinely unconfirmed (in flight, delivered
-        with an ack that may yet arrive, or a server-side refusal that
-        never reached the EA) — hand back that SAME id. This is Codex
-        round 7's first finding: releasing here, instead of only on a
-        truly confirmed outcome, is exactly what let a retry mint a
-        second id for an order that had already executed.
-      * mapping exists, and the id it holds DOES have a recorded
-        outcome -> stale. The command this intent originally produced is
-        done, so a NEW invocation of the SAME intent_key (a genuinely
-        new, later order with the same parameters) must mint its OWN
-        fresh id rather than reuse the resolved one — reusing it would
-        hand the EA an id its own dedup (AlreadyHandled) already knows
-        and answers DUPLICATE to, silently refusing a real trade. This is
-        Codex round 7's second finding's resolution: even if the queue
-        write that resolved the command never got credited to this
-        attempt (a lost CAS confirmation), the outcome record was
-        written unconditionally in reconcile() and is what this check
-        reads — so the stale mapping is detected and replaced here
-        instead of staying stuck forever.
+    THE ONE RULE THIS FUNCTION MUST NEVER BREAK (round 8's 2nd finding):
+    it may return a value in exactly two situations — (a) a read found a
+    LIVE mapping (see _live_mapping), so nothing needs to be written at
+    all, or (b) a write's OWN result code says this attempt is the one
+    that actually committed it. Every other outcome (NX refused, CAS
+    "conflict", CAS "missing", an unreachable store) goes back to the
+    top of the retry loop and re-reads the CURRENT state rather than
+    falling through to a locally-generated candidate that was never
+    confirmed persisted — a value like that is a "ghost" id: a second
+    caller for the same intent would never see it (nothing was stored),
+    mint its OWN different candidate, and now two uncommitted ids exist
+    for one intent with no way to tell they were ever the same.
+
+    Raises user_store.StoreUnavailable (fail closed, invariant 4) if the
+    retry budget is exhausted without converging.
     """
     user_id = str(user_id)
     key = _intent_store_key(user_id, intent_key)
-    existing = _store.read_raw(key)
-    if existing and not _outcome_for(existing):
-        try:
-            return int(existing)
-        except ValueError:
-            existing = None
-    stale = existing is not None
-    candidate = str(_new_command_id())
-    if user_store._USE_REDIS:
-        if stale:
+    for _ in range(_STABLE_ID_ATTEMPTS):
+        existing, live = _live_mapping(key)
+        if live:
+            try:
+                return int(existing)
+            except ValueError:
+                pass  # corrupt mapping — treat as absent, fall through
+
+        candidate = str(_new_command_id())
+
+        if existing is None:
+            # No mapping at all -> create it (first-writer-wins).
+            if user_store._USE_REDIS:
+                written = user_store.set_blob_nx(key, candidate)
+                if written is True:
+                    return int(candidate)
+                if written is None:
+                    raise user_store.StoreUnavailable(
+                        "could not reach the store to assign an MT5 command id")
+                # written is False: someone else created it first — loop
+                # around and re-read what they actually wrote.
+                continue
+            # Dev-local: no shared store, single process, not truly
+            # atomic — same accepted caveat _cas_queue's own dev-local
+            # fallback already has. A plain existence check is enough.
+            if _store.read_raw(key) is None:
+                _store.write_raw(key, candidate)
+            continue  # re-read on the next iteration to confirm it
+
+        # A mapping exists but is STALE (its id already has a recorded
+        # outcome) -> replace it, but only via a write whose own result
+        # says it won.
+        if user_store._USE_REDIS:
             result = _store.replace_if_unchanged(key, existing, candidate)
             if result == "written":
                 return int(candidate)
-            # "conflict": another process already replaced (or re-created)
-            # it first — honor whatever is there now unless IT is also
-            # stale, in which case our own candidate is as good as any.
-            # "missing": the mapping vanished between our read and this
-            # write (e.g. a concurrent process is also racing to replace
-            # it) — fall through to the plain NX-create path below, which
-            # handles "no mapping" correctly either way.
-            reread = _store.read_raw(key)
-            if reread and not _outcome_for(reread):
-                try:
-                    return int(reread)
-                except ValueError:
-                    pass
-            if result == "conflict":
-                return int(candidate)
-        written = user_store.set_blob_nx(key, candidate)
-        if written is False:
-            # Another process created it first, in the gap between our
-            # own read_raw() miss and this write attempt — read back
-            # whatever won, rather than trusting our own candidate,
-            # unless that too is already stale.
-            reread = _store.read_raw(key)
-            if reread and not _outcome_for(reread):
-                try:
-                    return int(reread)
-                except ValueError:
-                    pass
-            return int(candidate)
-        if written is None:
-            # Could not reach the shared store. Degrade to a local-only
-            # record rather than refuse the order outright — the same
-            # fail-open posture every other primitive in this module
-            # takes when the backend is unreachable (see _write_bridge_record).
-            _store.write_raw(key, candidate)
-            return int(candidate)
-        return int(candidate)
-    # Dev-local (no shared store, single process): not truly atomic, same
-    # accepted caveat _cas_queue's own dev-local fallback already has.
-    if stale or _store.read_raw(key) is None:
+            # "conflict" (someone else replaced it first) or "missing"
+            # (it vanished between our read and this write) — either
+            # way, re-read and try again rather than trust `candidate`.
+            continue
         _store.write_raw(key, candidate)
-    stored = _store.read_raw(key)
-    if stored and _outcome_for(stored):
-        _store.write_raw(key, candidate)
-        stored = candidate
-    return int(stored) if stored else int(candidate)
+        continue  # re-read on the next iteration to confirm it
+    raise user_store.StoreUnavailable(
+        "could not establish a durable MT5 command id for this intent "
+        "after repeated attempts")
 
 
 def _cmd_expires_at(line: str):
@@ -907,22 +918,43 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                 if not allow_dispatch or account_refused:
                     refused[command_id] = ("MT5_ACCOUNT_REFUSED", 0)
                     account_refused = True
-                    result.append({**cmd, "refused": "MT5_ACCOUNT_REFUSED"})
-                    # NOT recorded as an outcome — Codex round 7's 1st
-                    # finding: this is a server-side synthetic refusal
-                    # that can fire on a command ALREADY delivered in an
-                    # earlier sync, whose real outcome at the EA may
-                    # still be an executed fill with its ack lost. The id
-                    # must keep being handed back by _stable_command_id,
-                    # never replaced, until something authoritative (an
-                    # ack, or an EA-confirmed NOT_SEEN) resolves it.
+                    if cmd.get("delivered"):
+                        # Codex round 7's 1st finding: this synthetic
+                        # refusal can fire on a command ALREADY delivered
+                        # in an earlier sync, whose real outcome at the EA
+                        # may still be an executed fill with its ack lost.
+                        # NOT recorded as an outcome — the id must keep
+                        # being handed back by _stable_command_id, never
+                        # replaced, until something authoritative (an ack,
+                        # or an EA-confirmed NOT_SEEN) resolves it.
+                        result.append({**cmd, "refused": "MT5_ACCOUNT_REFUSED"})
+                    else:
+                        # Codex round 8's 3rd finding: NEVER delivered —
+                        # this id provably never reached the EA, so it
+                        # cannot have executed. Unlike the delivered case,
+                        # leaving it in the queue "refused" forever would
+                        # violate invariant 3 (a command that can never be
+                        # delivered must not block future orders): it is
+                        # excluded from the EXPIRED branch above once
+                        # marked refused, never gets a CHECK= (that
+                        # requires delivered=True), and _stable_command_id
+                        # would keep handing its id back for a retry that
+                        # then has NOWHERE to go — _append_if_absent sees
+                        # the id already "in queue" and reports QUEUED for
+                        # an order that will never be sent. Safe to record
+                        # and drop, same as EXPIRED.
+                        record_outcome(command_id, "MT5_ACCOUNT_REFUSED")
                     continue
                 if cmd.get("engine_order") and rec.get("active") is False:
                     refused[command_id] = ("STOP_REQUESTED", 0)
-                    result.append({**cmd, "refused": "STOP_REQUESTED"})
-                    # Same reasoning as MT5_ACCOUNT_REFUSED just above:
-                    # synthetic, can follow an already-delivered command,
-                    # never recorded as a confirmed outcome.
+                    if cmd.get("delivered"):
+                        # Same reasoning as the delivered MT5_ACCOUNT_
+                        # REFUSED case just above.
+                        result.append({**cmd, "refused": "STOP_REQUESTED"})
+                    else:
+                        # Same reasoning as the undelivered MT5_ACCOUNT_
+                        # REFUSED case just above.
+                        record_outcome(command_id, "STOP_REQUESTED")
                     continue
                 # A delivered command that is simply expired with no ack at
                 # all is NOT treated as resolved here — Codex round 5: the

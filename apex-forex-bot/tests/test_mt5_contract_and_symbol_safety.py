@@ -50,7 +50,7 @@ class MemStore:
 
     def install(self):
         self.saved = {n: getattr(user_store, n) for n in (
-            "load", "update", "get_blob_strict", "set_blob", "del_blob",
+            "load", "update", "get_blob_strict", "set_blob", "set_blob_nx", "del_blob",
             "_eval", "_USE_REDIS", "claim_value", "release_claim")}
         user_store._USE_REDIS = True
         def claim(key, owner, ttl_s):
@@ -73,6 +73,7 @@ class MemStore:
                              self.users.setdefault(str(uid), {}).update(patch) or True)
         user_store.get_blob_strict = lambda k: self.kv.get(k)
         user_store.set_blob = lambda k, v, ttl_s=None: self.kv.__setitem__(k, v) or True
+        user_store.set_blob_nx = lambda k, v: (False if k in self.kv else (self.kv.__setitem__(k, v) or True))
         user_store.del_blob = lambda k: (1 if self.kv.pop(k, None) is not None else 0)
 
         def _fake_eval(script, keys, args):

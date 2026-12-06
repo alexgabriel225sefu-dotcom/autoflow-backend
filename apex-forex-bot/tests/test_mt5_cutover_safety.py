@@ -41,8 +41,20 @@ assert status == 409 and "MT5_ACCOUNT_REFUSED" in body and "CMD=" not in body
 assert automation._read(uid)["state"] == automation.STOPPED
 assert automation._read(uid)["blockReason"] == "MT5_ACCOUNT_REFUSED"
 pending, _ = bridge._load_durable_queue(uid)
-assert {c["id"] for c in pending if c["refused"]} == {opened, closed}
+# `opened` was already DELIVERED when the account-level refusal landed —
+# its real outcome at the EA is unknown (it may have already executed
+# with the ack lost), so round 7/8's design keeps it in the queue,
+# marked refused, with NO recorded outcome — _require_empty_queue below
+# still treats it as pending. `closed` was never delivered at all, so
+# round 8's fix records its outcome as MT5_ACCOUNT_REFUSED and drops it
+# from the queue entirely — it can never be delivered, so it must not
+# sit there blocking a future identical close forever (see
+# docs/mt5-command-id-lifecycle.md).
+assert {c["id"] for c in pending} == {opened}
+assert {c["id"] for c in pending if c["refused"]} == {opened}
 assert {c["id"] for c in pending if c.get("delivered")} == {opened}
+assert bridge._outcome_for(opened) is None
+assert bridge._outcome_for(closed) == "MT5_ACCOUNT_REFUSED"
 
 for change in (mt5_link.connect, mt5_link.disconnect):
     try:

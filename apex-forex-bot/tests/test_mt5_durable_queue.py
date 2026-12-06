@@ -54,7 +54,8 @@ class SharedBackend:
     def install(self):
         self.saved = {n: getattr(user_store, n) for n in (
             "load", "update", "get_blob", "get_blob_strict", "set_blob",
-            "del_blob", "_eval", "_USE_REDIS", "claim_value", "release_claim")}
+            "set_blob_nx", "del_blob", "_eval", "_USE_REDIS",
+            "claim_value", "release_claim")}
         user_store._USE_REDIS = True
         def claim(key, owner, ttl_s):
             if key in self.transition_claims:
@@ -77,6 +78,7 @@ class SharedBackend:
         user_store.get_blob = lambda k: self.kv.get(k)
         user_store.get_blob_strict = lambda k: self.kv.get(k)
         user_store.set_blob = lambda k, v, ttl_s=None: self.kv.__setitem__(k, v) or True
+        user_store.set_blob_nx = lambda k, v: (False if k in self.kv else (self.kv.__setitem__(k, v) or True))
         user_store.del_blob = lambda k: (1 if self.kv.pop(k, None) is not None else 0)
 
         # apex.platform.store.replace_if_unchanged's compare-and-set goes
@@ -231,7 +233,14 @@ try:
     _store.replace_if_unchanged = always_unavailable
     try:
         try:
-            broker_c.place_order("BUY", 100_000, "EURUSD")
+            # Deliberately distinct sl/tp from every earlier BUY/EURUSD
+            # call in this file: this must be a genuinely FRESH intent, so
+            # _stable_command_id() takes its "no mapping yet" path
+            # (set_blob_nx, unaffected by this test's replace_if_unchanged
+            # override) and succeeds — isolating the failure this section
+            # tests to the DURABLE QUEUE's own CAS, not id-assignment
+            # (which test_mt5_round8_security_followups.py covers).
+            broker_c.place_order("BUY", 100_000, "EURUSD", sl=1.05, tp=1.15)
             check("place_order raises instead of claiming QUEUED", False)
         except RuntimeError as e:
             check("place_order raises instead of claiming QUEUED",
