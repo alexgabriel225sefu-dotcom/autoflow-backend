@@ -288,8 +288,6 @@ def _new_command_id() -> int:
     return int(time.time() * 1000) * 1000 + secrets.randbelow(1000)
 
 
-# _new_command_id()'s values stay far below this for millennia (it is a
-# millisecond epoch times 1000, roughly 1.8e15 today) — offsetting
 def _open_intent_key(user_id, side, units, instrument, sl, tp) -> str:
     """A time-INDEPENDENT key for one OPEN trading intent.
 
@@ -321,40 +319,116 @@ def _intent_store_key(user_id, intent_key) -> str:
     return f"mt5intent:{user_id}:{intent_key}"
 
 
+def _outcome_key(cmd_id) -> str:
+    return f"mt5cmdoutcome:{cmd_id}"
+
+
+def record_outcome(cmd_id, outcome: str):
+    """Durably record that `cmd_id` has reached a CONFIRMED terminal
+    outcome — the EA executed it (any ack other than UNCERTAIN or a
+    WRONG_SYMBOL/WRONG_POSITION redelivery reset), the EA explicitly
+    confirmed it never saw it (NOT_SEEN, tombstoned on its side), or it
+    expired without ever having been delivered at all (so it provably
+    never reached the EA). Deliberately NOT called for MT5_ACCOUNT_REFUSED
+    or STOP_REQUESTED, both server-side synthetic refusals that can fire
+    on a command that was ALREADY delivered in an earlier sync — Codex
+    round 7: the EA may have executed that one with its ack simply lost,
+    so this id's fate is still genuinely unconfirmed and must never be
+    treated as safe to release (see _stable_command_id below).
+
+    A plain SET, not a CAS: recording an outcome never depends on
+    anything else having happened first, so calling this more than once
+    for the same (cmd_id, outcome) — which _cas_queue's own retry loop
+    can do, since reconcile() may run several times speculatively before
+    its queue write actually commits — is harmless and idempotent. This
+    is what makes _stable_command_id's "is this mapping stale" check
+    below durable even when the queue write that removed the command
+    never gets credited to the attempt that triggered it (Codex round
+    7's second finding): the outcome record does not depend on that
+    queue write succeeding at all.
+    """
+    _store.write_raw(_outcome_key(cmd_id), outcome)
+
+
+def _outcome_for(cmd_id):
+    return _store.read_raw(_outcome_key(cmd_id))
+
+
 def _stable_command_id(user_id, intent_key) -> int:
     """The durable command id for one trading intent — the SAME id on
-    every call for as long as the intent is unreconciled, regardless of
-    how much time passes between calls. First-writer-wins: the first
-    caller to ask for this intent_key mints a FRESH, RANDOM id (via
-    _new_command_id() — deliberately not a deterministic hash of
-    intent_key) and persists it; every later caller, including one
-    retrying long after any caller-side dedup window has expired, gets
-    back that SAME stored id instead of a fresh one. Randomness here
-    matters: clear_intent() below releases the mapping once the intent's
-    outcome is known, so a genuinely NEW, LATER order that happens to
-    share the same parameters (side/symbol/size/sl/tp) is free to mint
-    its own id — if this were a deterministic function of intent_key
-    instead, that later order would be handed the EXACT SAME id as the
-    one that already filled, and the EA's own dedup (AlreadyHandled)
-    would answer DUPLICATE and silently refuse to execute a genuinely
-    new, distinct trade."""
+    every call for as long as the intent's last-assigned id has no
+    recorded terminal outcome, regardless of how much time passes
+    between calls or whether the queue write that would otherwise have
+    released the mapping ever actually committed.
+
+    Three cases:
+      * no mapping yet -> mint a fresh, random id (_new_command_id() —
+        deliberately not a deterministic hash of intent_key) and create
+        the mapping (first-writer-wins).
+      * mapping exists, and record_outcome() was never called for the id
+        it holds -> still genuinely unconfirmed (in flight, delivered
+        with an ack that may yet arrive, or a server-side refusal that
+        never reached the EA) — hand back that SAME id. This is Codex
+        round 7's first finding: releasing here, instead of only on a
+        truly confirmed outcome, is exactly what let a retry mint a
+        second id for an order that had already executed.
+      * mapping exists, and the id it holds DOES have a recorded
+        outcome -> stale. The command this intent originally produced is
+        done, so a NEW invocation of the SAME intent_key (a genuinely
+        new, later order with the same parameters) must mint its OWN
+        fresh id rather than reuse the resolved one — reusing it would
+        hand the EA an id its own dedup (AlreadyHandled) already knows
+        and answers DUPLICATE to, silently refusing a real trade. This is
+        Codex round 7's second finding's resolution: even if the queue
+        write that resolved the command never got credited to this
+        attempt (a lost CAS confirmation), the outcome record was
+        written unconditionally in reconcile() and is what this check
+        reads — so the stale mapping is detected and replaced here
+        instead of staying stuck forever.
+    """
     user_id = str(user_id)
     key = _intent_store_key(user_id, intent_key)
     existing = _store.read_raw(key)
-    if existing:
+    if existing and not _outcome_for(existing):
         try:
             return int(existing)
         except ValueError:
-            pass
+            existing = None
+    stale = existing is not None
     candidate = str(_new_command_id())
     if user_store._USE_REDIS:
+        if stale:
+            result = _store.replace_if_unchanged(key, existing, candidate)
+            if result == "written":
+                return int(candidate)
+            # "conflict": another process already replaced (or re-created)
+            # it first — honor whatever is there now unless IT is also
+            # stale, in which case our own candidate is as good as any.
+            # "missing": the mapping vanished between our read and this
+            # write (e.g. a concurrent process is also racing to replace
+            # it) — fall through to the plain NX-create path below, which
+            # handles "no mapping" correctly either way.
+            reread = _store.read_raw(key)
+            if reread and not _outcome_for(reread):
+                try:
+                    return int(reread)
+                except ValueError:
+                    pass
+            if result == "conflict":
+                return int(candidate)
         written = user_store.set_blob_nx(key, candidate)
         if written is False:
             # Another process created it first, in the gap between our
             # own read_raw() miss and this write attempt — read back
-            # whatever won, rather than trusting our own candidate.
-            existing = _store.read_raw(key)
-            return int(existing) if existing else int(candidate)
+            # whatever won, rather than trusting our own candidate,
+            # unless that too is already stale.
+            reread = _store.read_raw(key)
+            if reread and not _outcome_for(reread):
+                try:
+                    return int(reread)
+                except ValueError:
+                    pass
+            return int(candidate)
         if written is None:
             # Could not reach the shared store. Degrade to a local-only
             # record rather than refuse the order outright — the same
@@ -365,28 +439,13 @@ def _stable_command_id(user_id, intent_key) -> int:
         return int(candidate)
     # Dev-local (no shared store, single process): not truly atomic, same
     # accepted caveat _cas_queue's own dev-local fallback already has.
-    if _store.read_raw(key) is None:
+    if stale or _store.read_raw(key) is None:
         _store.write_raw(key, candidate)
     stored = _store.read_raw(key)
+    if stored and _outcome_for(stored):
+        _store.write_raw(key, candidate)
+        stored = candidate
     return int(stored) if stored else int(candidate)
-
-
-def clear_intent(user_id, intent_key):
-    """Release the durable per-intent id mapping once the intent's
-    outcome is confirmed — filled, rejected, refused, expired, or an
-    EA-confirmed NOT_SEEN. Called from _sync_account's reconcile() at
-    every point a command leaves the queue (or is marked permanently
-    refused) for one of those reasons. Deliberately NOT called for
-    UNCERTAIN or a WRONG_SYMBOL/WRONG_POSITION reset — both leave the
-    intent's outcome genuinely unresolved, so the SAME id must keep being
-    handed back rather than freed for reuse."""
-    if not intent_key:
-        return
-    key = _intent_store_key(str(user_id), intent_key)
-    try:
-        _store.del_raw(key)
-    except user_store.StoreUnavailable:
-        pass
 
 
 def _cmd_expires_at(line: str):
@@ -798,13 +857,6 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                           and (rec.get("broker_kind") != "mt5" or active_login == login))
         account_refused = False
         refused = {}
-        # Collected during reconcile() and only ACTED on (clear_intent, a
-        # side effect on a DIFFERENT durable store) after _cas_queue
-        # confirms the write — reconcile() itself may run several times
-        # speculatively inside _cas_queue's own retry loop, and clearing a
-        # durable intent mapping on a speculative attempt that never
-        # actually commits would release it too early.
-        to_reconcile = []
 
         def reconcile(queue):
             nonlocal account_refused
@@ -816,7 +868,6 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                 for cmd in queue)
             result = []
             refused.clear()
-            to_reconcile.clear()
             for cmd in queue:
                 command_id = cmd["id"]
                 if cmd.get("delivered") and command_id in acknowledged:
@@ -838,27 +889,40 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                     # Any other ack (FILLED/CLOSED/PARTIAL/REJECTED/
                     # DUPLICATE/MT5_ACCOUNT_REFUSED/NOT_SEEN/...) is a
                     # genuine, EA-confirmed outcome — dropped from the
-                    # queue (fall through with no append) and the intent
-                    # it belongs to is reconciled: free to be reused by a
-                    # genuinely new, later order with the same parameters.
-                    to_reconcile.append(cmd.get("intent_key"))
+                    # queue (fall through with no append). Recorded
+                    # UNCONDITIONALLY here, not deferred until after
+                    # _cas_queue commits — see record_outcome's own
+                    # docstring for why that is what makes this survive a
+                    # lost CAS confirmation (Codex round 7's 2nd finding).
+                    record_outcome(command_id, ack[0])
                     continue
                 expires = _cmd_expires_at(cmd["line"])
                 if (not cmd.get("delivered") and not cmd.get("refused")
                         and (expires is None or now > expires)):
                     refused[command_id] = ("EXPIRED", 0)
-                    to_reconcile.append(cmd.get("intent_key"))
+                    # Never delivered at all — provably never reached the
+                    # EA, so this id's fate is fully known. Safe to record.
+                    record_outcome(command_id, "EXPIRED")
                     continue
                 if not allow_dispatch or account_refused:
                     refused[command_id] = ("MT5_ACCOUNT_REFUSED", 0)
                     account_refused = True
                     result.append({**cmd, "refused": "MT5_ACCOUNT_REFUSED"})
-                    to_reconcile.append(cmd.get("intent_key"))
+                    # NOT recorded as an outcome — Codex round 7's 1st
+                    # finding: this is a server-side synthetic refusal
+                    # that can fire on a command ALREADY delivered in an
+                    # earlier sync, whose real outcome at the EA may
+                    # still be an executed fill with its ack lost. The id
+                    # must keep being handed back by _stable_command_id,
+                    # never replaced, until something authoritative (an
+                    # ack, or an EA-confirmed NOT_SEEN) resolves it.
                     continue
                 if cmd.get("engine_order") and rec.get("active") is False:
                     refused[command_id] = ("STOP_REQUESTED", 0)
                     result.append({**cmd, "refused": "STOP_REQUESTED"})
-                    to_reconcile.append(cmd.get("intent_key"))
+                    # Same reasoning as MT5_ACCOUNT_REFUSED just above:
+                    # synthetic, can follow an already-delivered command,
+                    # never recorded as a confirmed outcome.
                     continue
                 # A delivered command that is simply expired with no ack at
                 # all is NOT treated as resolved here — Codex round 5: the
@@ -901,12 +965,13 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
             return 503, "ERR=queue_unavailable"
         st["commands"] = queue
         st["acks"].update(refused)
-        # Only now, with the write CONFIRMED (not merely attempted — see
-        # the comment on to_reconcile's declaration above), release the
-        # durable per-intent id mappings for every command this call
-        # actually resolved.
-        for _intent_key in to_reconcile:
-            clear_intent(user_id, _intent_key)
+        # No deferred release here: record_outcome() inside reconcile()
+        # already wrote every resolved command's outcome unconditionally,
+        # independent of whether THIS _cas_queue attempt is the one that
+        # ends up committing — see its docstring. _stable_command_id()
+        # reads those records directly the next time this intent's id is
+        # asked for, rather than this function maintaining its own
+        # "what to release" list that could itself be lost the same way.
         current = user_store.load(user_id)
         if current.get("mt5_generation") != generation:
             return 403, "ERR=bad secret"
@@ -1217,8 +1282,8 @@ class MT5Broker:
         # could not survive a retry authorized after that window. The id
         # actually used now comes from _stable_command_id(), keyed on the
         # order's own time-independent parameters (see _open_intent_key /
-        # _close_intent_key below) and persisted durably until the intent
-        # is reconciled — see clear_intent().
+        # _close_intent_key below) and persisted durably until a
+        # record_outcome() call marks it resolved (see _stable_command_id).
         if cfg.PAPER_TRADING:
             print(f"[PAPER][MT5] {side} {units} {instrument} (not sent to EA)")
             return {"orderId": "PAPER_" + str(int(time.time() * 1000)), "status": "FILLED"}

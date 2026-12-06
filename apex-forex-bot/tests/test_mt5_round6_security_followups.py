@@ -297,7 +297,7 @@ try:
           "journal", '#define GV_TOMBSTONE "ApexBridgeNotSeen_"' in EA_SRC)
     check("IsTombstoned()/Tombstone() helpers exist",
           "bool IsTombstoned(string idStr)" in EA_SRC
-          and "void Tombstone(string idStr)" in EA_SRC)
+          and "Tombstone(string idStr)" in EA_SRC)
 
     # CHECK= handling must be inside the SAME GV_EXECUTION_LOCK
     # acquire/release pair HandleCommand()'s CMD= path uses — extract the
@@ -315,9 +315,11 @@ try:
           check_branch.count("GlobalVariableSetOnCondition(GV_EXECUTION_LOCK, 0, 1)") == 1)
     check("NOT_SEEN is tombstoned BEFORE the ack is queued, inside the "
           "same locked section — an atomic 'declare terminal, then say "
-          "so' rather than the other way round",
-          re.search(r"Tombstone\(id\);\s*\n\s*g_acks \+= \"ACK=\" \+ id \+ "
-                    r'\|NOT_SEEN\|0\\n";'.replace("|", r"\|"), check_branch) is not None)
+          "so' rather than the other way round, AND only actually said "
+          "once the tombstone write is confirmed (round 7's note)",
+          re.search(r'if\(Tombstone\(id\)\)\s*\n\s*g_acks \+= '
+                    r'"ACK=" \+ id \+ "\|NOT_SEEN\|0\\n";',
+                    check_branch) is not None)
 
     # HandleCommand() must check the tombstone FIRST, before AlreadyHandled
     # or the in-flight check — so a resent/reordered CMD= for an id this

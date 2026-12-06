@@ -342,9 +342,13 @@ void OnTimer()
                // a reordered/delayed response, or the server simply not
                // having processed our NOT_SEEN yet) must never execute
                // once we have told the server we never saw it — see
-               // HandleCommand()'s own tombstone check.
-               Tombstone(id);
-               g_acks += "ACK=" + id + "|NOT_SEEN|0\n";
+               // HandleCommand()'s own tombstone check. Only actually
+               // SAY NOT_SEEN once Tombstone() confirms the write stuck;
+               // otherwise stay silent rather than tell the server
+               // something this terminal cannot currently back up — the
+               // next sync's CHECK= tries again.
+               if(Tombstone(id))
+                  g_acks += "ACK=" + id + "|NOT_SEEN|0\n";
             }
             GlobalVariableSetOnCondition(GV_EXECUTION_LOCK, 0, 1);
          }
@@ -584,11 +588,22 @@ bool IsTombstoned(string idStr)
    return(GlobalVariableCheck(GV_TOMBSTONE + idStr));
 }
 
-void Tombstone(string idStr)
+// Returns true only if the tombstone is CONFIRMED saved — Codex round 7's
+// note: GlobalVariableSet's own return (0 means failure, per the MQL5
+// docs) was ignored, so a failed write could let NOT_SEEN be sent without
+// the tombstone actually in place, leaving nothing to stop a later
+// resent/reordered CMD= for the same id from executing after all. Checked
+// two ways — the write's own return code, then an independent read-back —
+// because either one failing means the terminal cannot currently prove
+// the tombstone exists.
+bool Tombstone(string idStr)
 {
-   GlobalVariableSet(GV_TOMBSTONE + idStr, (double)TimeCurrent());
+   bool wrote = GlobalVariableSet(GV_TOMBSTONE + idStr, (double)TimeCurrent()) != 0;
    GlobalVariablesFlush();
-   PruneOldHandled();
+   bool confirmed = wrote && GlobalVariableCheck(GV_TOMBSTONE + idStr);
+   if(confirmed)
+      PruneOldHandled();
+   return confirmed;
 }
 
 //+------------------------------------------------------------------+
