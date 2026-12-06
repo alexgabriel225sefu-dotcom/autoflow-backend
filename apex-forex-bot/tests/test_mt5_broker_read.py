@@ -95,7 +95,7 @@ try:
     print("\n[3] the EA syncs: a position, candles, a closed trade, a mode")
     closed_at = int(time.time()) - 3600
     opened_at = closed_at - 3600
-    body = (f"SECRET={secret}\nSYMBOL=EURUSD\nBID=1.10000\nASK=1.10020\n"
+    body = (f"SECRET={secret}\nINSTALL=test-install\nSYMBOL=EURUSD\nBID=1.10000\nASK=1.10020\n"
             f"BALANCE=5000.00\nEQUITY=5010.00\nMODE=DEMO\n"
             f"POSITION=777|BUY|0.50|1.09500|1.09000|1.11000\n"
             f"DEAL=901|EURUSD|SELL|0.20|1.08000|1.08600|120.00|{opened_at}|{closed_at}|-0.40|-0.80\n")

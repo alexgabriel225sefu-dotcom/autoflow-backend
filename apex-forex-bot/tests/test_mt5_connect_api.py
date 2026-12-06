@@ -114,7 +114,7 @@ check("broker_kind is still untouched", _ustore.load(USER).get("broker_kind") !=
 
 print("\n[7] once the EA syncs and reports a real mode, activation is allowed")
 secret = _ustore.load(USER).get("mt5_bridge_secret")
-_MB.handle_sync(f"SECRET={secret}\nSYMBOL=EURUSD\nBID=1.1\nASK=1.1\n"
+_MB.handle_sync(f"SECRET={secret}\nINSTALL=test-install\nSYMBOL=EURUSD\nBID=1.1\nASK=1.1\n"
                 f"BALANCE=100\nEQUITY=100\nMODE=DEMO\nPOSITION=NONE\n")
 status, body = _call("mt5/status")
 check("canActivate is now true", body.get("canActivate") is True, body)
@@ -156,7 +156,7 @@ print("\n[9b] a RUNNING automation blocks disconnect too — the mirror image "
 status, body = _call("mt5/connect", method="POST")
 check("reconnected for this section", status == 200, (status, body))
 secret = (body.get("mt5") or {}).get("secret")
-_MB.handle_sync(f"SECRET={secret}\nSYMBOL=EURUSD\nBID=1.1\nASK=1.1\n"
+_MB.handle_sync(f"SECRET={secret}\nINSTALL=test-install\nSYMBOL=EURUSD\nBID=1.1\nASK=1.1\n"
                 f"BALANCE=100\nEQUITY=100\nMODE=DEMO\nPOSITION=NONE\n")
 status, body = _call("mt5/activate", method="POST")
 check("re-activated for this section", status == 200, (status, body))

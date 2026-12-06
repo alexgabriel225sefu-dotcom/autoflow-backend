@@ -95,7 +95,7 @@ try:
     print("\n1. a command placed on one instance reaches the EA via another")
     tok = mb.generate_secret("durable-user")
     broker_a = mb.MT5Broker(types.SimpleNamespace(USER_ID="durable-user"))
-    sync = (f"SECRET={tok}\nSYMBOL=EURUSD\nBID=1.08\nASK=1.0801\n"
+    sync = (f"SECRET={tok}\nINSTALL=test-install\nSYMBOL=EURUSD\nBID=1.08\nASK=1.0801\n"
             f"BALANCE=1000\nEQUITY=1000\nMODE=DEMO\nPOSITION=NONE\n")
     mb.handle_sync(sync)
     broker_a.place_order("BUY", 100_000, "EURUSD")
@@ -194,7 +194,7 @@ try:
     with mb._lock:
         mb._by_user.pop("durable-user", None)
     broker_c = mb.MT5Broker(types.SimpleNamespace(USER_ID="durable-user"))
-    sync_c = (f"SECRET={tok2}\nSYMBOL=EURUSD\nBID=1.08\nASK=1.0801\n"
+    sync_c = (f"SECRET={tok2}\nINSTALL=test-install\nSYMBOL=EURUSD\nBID=1.08\nASK=1.0801\n"
               f"BALANCE=1000\nEQUITY=1000\nMODE=DEMO\nPOSITION=NONE\n")
     mb.handle_sync(sync_c)
 

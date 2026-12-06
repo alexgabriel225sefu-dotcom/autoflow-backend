@@ -90,7 +90,7 @@ try:
 
     def sync(symbol="XAUUSD", spec=None, mode="DEMO", position="NONE",
              timeframe=None):
-        body = (f"SECRET={tok}\nSYMBOL={symbol}\nBID=2650.00\nASK=2650.30\n"
+        body = (f"SECRET={tok}\nINSTALL=test-install\nSYMBOL={symbol}\nBID=2650.00\nASK=2650.30\n"
                 f"BALANCE=10000\nEQUITY=10000\nMODE={mode}\n")
         if spec:
             body += "SPEC=" + "|".join(str(x) for x in spec) + "\n"
@@ -127,7 +127,7 @@ try:
 
     print("\n5. get_deal_history's units use the same real contract size")
     sync(symbol="XAUUSD", spec=(100, 0.01, 0.01, 50, 2), position="NONE")
-    body = (f"SECRET={tok}\nSYMBOL=XAUUSD\nBID=2650\nASK=2650.3\nBALANCE=10000\n"
+    body = (f"SECRET={tok}\nINSTALL=test-install\nSYMBOL=XAUUSD\nBID=2650\nASK=2650.3\nBALANCE=10000\n"
             f"EQUITY=10000\nMODE=DEMO\nSPEC=100|0.01|0.01|50|2\nPOSITION=NONE\n"
             f"DEAL=701|XAUUSD|BUY|0.50|2600|2650|2500.00|1700000000|1700003600|0|0\n")
     mb.handle_sync(body)
@@ -139,7 +139,7 @@ try:
     print("\n6. a symbol mismatch is refused, not silently served")
     broker_eu = mb.MT5Broker(types.SimpleNamespace(USER_ID="eu-user"))
     tok_eu = mb.generate_secret("eu-user")
-    mb.handle_sync(f"SECRET={tok_eu}\nSYMBOL=EURUSD\nBID=1.08\nASK=1.0801\n"
+    mb.handle_sync(f"SECRET={tok_eu}\nINSTALL=test-install\nSYMBOL=EURUSD\nBID=1.08\nASK=1.0801\n"
                    f"BALANCE=1000\nEQUITY=1000\nMODE=DEMO\nPOSITION=NONE\n"
                    + "".join(f"CANDLE={1718000000+i*300}|1.08|1.081|1.079|1.0805|100\n"
                              for i in range(5)))
@@ -174,7 +174,7 @@ try:
         check("to_ts is refused", "historical" in str(e) or "anchored" in str(e), str(e))
 
     print("\n8. a timeframe mismatch is refused once the EA reports one")
-    mb.handle_sync(f"SECRET={tok_eu}\nSYMBOL=EURUSD\nBID=1.08\nASK=1.0801\n"
+    mb.handle_sync(f"SECRET={tok_eu}\nINSTALL=test-install\nSYMBOL=EURUSD\nBID=1.08\nASK=1.0801\n"
                    f"BALANCE=1000\nEQUITY=1000\nMODE=DEMO\nTIMEFRAME=5\n"
                    f"POSITION=NONE\n"
                    + "".join(f"CANDLE={1718000000+i*300}|1.08|1.081|1.079|1.0805|100\n"

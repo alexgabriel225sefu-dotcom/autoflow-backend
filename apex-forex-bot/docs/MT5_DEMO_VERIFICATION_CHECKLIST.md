@@ -143,6 +143,29 @@ semnalat Codex (dedup doar în memorie, pierdut la restart).
 
 ---
 
+## 5b. Un singur terminal pe secret (install binding, nou în 2.14)
+
+- [ ] În Journal, la pornire, EA-ul scrie `install=<un număr>` pe linia de
+      start (`ApexBridge started → ... install=12345678901`). Notează acest
+      număr — e id-ul acestui terminal, persistent (nu se schimbă la
+      restart EA sau MetaTrader).
+- [ ] (Opțional, dacă ai un al DOILEA terminal/cont demo la îndemână) Lipește
+      ACELAȘI secret de bridge în al doilea terminal și atașează EA-ul.
+      Primul terminal care a sincronizat cu acel secret trebuie să continue
+      normal; al doilea trebuie să vadă în Journal:
+      `ApexBridge: this secret is bound to a DIFFERENT installation. No
+      commands will run here...` și să nu mai primească nicio comandă.
+- [ ] Confirmă că regenerarea secretului din dashboard (`Generate new
+      secret`) eliberează legătura — primul terminal (cu secretul vechi)
+      ar trebui să primească `ERR=upgrade_required`-ul NU, ci de fapt
+      `ERR=bad secret` (secretul vechi e deja revocat), iar al doilea
+      terminal, dacă pui noul secret acolo, devine cel legat.
+- [ ] Nu insista pe acest pas dacă nu ai un al doilea terminal disponibil —
+      e opțional; binding-ul cu UN singur terminal (pasul 0-5) e suficient
+      pentru verificarea de bază.
+
+---
+
 ## 6. Confirmare: nicio comandă nu ajunge pe live
 
 - [ ] Verifică explicit, înainte și după toate testele de mai sus, că contul

@@ -98,7 +98,7 @@ USER_RUNNING = "mt5-secfu-running"
 
 def sync(user_id, mode):
     secret = us.load(user_id)["mt5_bridge_secret"]
-    body = (f"SECRET={secret}\nSYMBOL=EURUSD\nBID=1.10000\nASK=1.10020\n"
+    body = (f"SECRET={secret}\nINSTALL=test-install\nSYMBOL=EURUSD\nBID=1.10000\nASK=1.10020\n"
             f"BALANCE=5000.00\nEQUITY=5000.00\nMODE={mode}\n")
     status, resp = mb.handle_sync(body)
     assert status == 200 and resp.startswith("OK"), (status, resp)

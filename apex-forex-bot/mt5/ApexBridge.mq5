@@ -86,6 +86,19 @@
 //| opening volume, not of each opening deal's own volume, so the     |
 //| single-fill case (2.13's fix) is unchanged and the multi-fill     |
 //| case now sums back to the one real commission too.                |
+//|                                                                  |
+//| ALSO IN 2.14: a persistent per-terminal install id, sent as       |
+//| INSTALL= on every sync. The server binds a bridge secret to the   |
+//| FIRST terminal that syncs with it; pasting the same secret into a |
+//| SECOND terminal used to let both sync and dispatch the same       |
+//| command, each with its own dedup store with no idea the other     |
+//| existed — found as a real duplicate-order path during review.    |
+//| A sync from any OTHER terminal is now refused outright with       |
+//| ERR=install_mismatch, logged here and left refused until the      |
+//| secret is regenerated from the dashboard — never resolved by a    |
+//| later sync "winning". A pre-2.14 EA has no INSTALL= line at all   |
+//| and is refused too, with ERR=upgrade_required, rather than being  |
+//| silently treated as this terminal's own claim.                   |
 //+------------------------------------------------------------------+
 #property copyright "Apex4Traders"
 #property link      "https://apex4traders.com"
@@ -104,6 +117,30 @@ input int    HistoryDays = 30;                                // Closed-trade hi
 CTrade  trade;
 string  g_acks = "";        // ACK lines queued for the next sync
 int     g_failures = 0;
+string  g_installId = "";   // this terminal's own id, set once in OnInit
+int     g_installBlocked = 0;  // count of consecutive ERR=install_mismatch replies
+
+//+------------------------------------------------------------------+
+//| This TERMINAL's own id — set once, ever, and reused on every      |
+//| restart via a global variable (same persistence GlobalVariable*  |
+//| already gives the dedup store). Not derived from the secret: the |
+//| whole point is that it identifies the terminal independently of  |
+//| whatever secret happens to be pasted into it, so a second        |
+//| terminal pasting the SAME secret still has a DIFFERENT id and is |
+//| the one the server's binding check refuses.                      |
+//+------------------------------------------------------------------+
+#define GV_INSTALL_ID "ApexBridgeInstallId"
+string GetInstallId()
+{
+   if(!GlobalVariableCheck(GV_INSTALL_ID))
+   {
+      MathSrand((int)TimeLocal() ^ (int)GetTickCount());
+      double id = (double)AccountInfoInteger(ACCOUNT_LOGIN) * 1000000.0 +
+                  (double)MathRand() * 10.0 + (double)(GetTickCount() % 10);
+      GlobalVariableSet(GV_INSTALL_ID, id);
+   }
+   return DoubleToString(GlobalVariableGet(GV_INSTALL_ID), 0);
+}
 
 //+------------------------------------------------------------------+
 int OnInit()
@@ -113,9 +150,11 @@ int OnInit()
       Alert("ApexBridge: set a Secret (8+ chars, same as MT_BRIDGE_SECRET in the bot).");
       return(INIT_PARAMETERS_INCORRECT);
    }
+   g_installId = GetInstallId();
    trade.SetDeviationInPoints(20);
    EventSetTimer(SyncSeconds);
-   Print("ApexBridge started → ", BotURL, " (", _Symbol, " ", EnumToString(Timeframe), ")");
+   Print("ApexBridge started → ", BotURL, " (", _Symbol, " ", EnumToString(Timeframe), ")",
+         " install=", g_installId);
    return(INIT_SUCCEEDED);
 }
 
@@ -130,6 +169,7 @@ void OnTimer()
    if(!SymbolInfoTick(_Symbol, tick)) return;
 
    string body = "SECRET=" + Secret + "\n";
+   body += "INSTALL=" + g_installId + "\n";
    body += "SYMBOL=" + _Symbol + "\n";
    body += "BID=" + DoubleToString(tick.bid, _Digits) + "\n";
    body += "ASK=" + DoubleToString(tick.ask, _Digits) + "\n";
@@ -185,12 +225,37 @@ void OnTimer()
                            data, result, headers);
    if(status != 200)
    {
+      string errBody = CharArrayToString(result, 0, WHOLE_ARRAY, CP_UTF8);
+      // These two refusals are permanent until a human acts (regenerate the
+      // secret from the dashboard, or update this EA) — resending the same
+      // body on the next timer tick would just be refused again. Logged
+      // loudly once, then throttled the same way an ordinary sync failure
+      // already is, rather than repeating every SyncSeconds forever.
+      if(StringFind(errBody, "ERR=install_mismatch") == 0)
+      {
+         g_installBlocked++;
+         if(g_installBlocked == 1 || g_installBlocked % 30 == 0)
+            Print("ApexBridge: this secret is bound to a DIFFERENT installation. ",
+                  "No commands will run here. Regenerate the bridge secret on the ",
+                  "dashboard and paste the new one into THIS terminal to move it.");
+         return;
+      }
+      if(StringFind(errBody, "ERR=upgrade_required") == 0)
+      {
+         g_installBlocked++;
+         if(g_installBlocked == 1 || g_installBlocked % 30 == 0)
+            Print("ApexBridge: the server refused this sync — update to the latest ",
+                  "ApexBridge.mq5 (2.14 or later) and reattach it.");
+         return;
+      }
+      g_installBlocked = 0;
       g_failures++;
       if(g_failures == 1 || g_failures % 30 == 0)
          Print("ApexBridge: sync failed (HTTP ", status, ", err ", GetLastError(),
                "). Is the URL whitelisted in Tools->Options->Expert Advisors?");
       return;
    }
+   g_installBlocked = 0;
    if(g_failures > 0) { Print("ApexBridge: reconnected."); g_failures = 0; }
    g_acks = "";
 

@@ -97,6 +97,15 @@ PROVIDER = "mt5_bridge"
 # silently drift apart.
 SYNC_PATH = "/api/mt/sync"
 STALE_AFTER = 90          # seconds without a sync -> bridge considered offline
+
+# The two refusals a sync can get over its INSTALL= field — see handle_sync.
+# Plain text, same "ERR=<code>|<message>" shape the EA's own Journal lines
+# already parse out of the bad-secret and rate-limit refusals.
+ERR_INSTALL_REQUIRED = (
+    "ERR=upgrade_required|update ApexBridge to 2.14 or later to sync")
+ERR_INSTALL_MISMATCH = (
+    "ERR=install_mismatch|this secret is bound to another installation — "
+    "regenerate it from the dashboard to move it here")
 UNITS_PER_LOT = 100_000
 # How long a queued command remains valid once built. A command sits in the
 # durable queue until the EA's next sync picks it up — normally SyncSeconds
@@ -401,8 +410,14 @@ def generate_secret(user_id: str) -> str:
     old = user_store.load(user_id).get("mt5_bridge_secret") or ""
     if old:
         user_store.del_blob(_token_index_key(old))
+    # A fresh secret is UNBOUND: no install_id has claimed it yet. The next
+    # sync to use this secret — whichever terminal that is — becomes the
+    # one this secret is bound to, per handle_sync's own check below. This
+    # is the only way a secret's binding changes: explicitly, by generating
+    # a new one, never by a later sync simply overwriting an earlier claim.
     user_store.update(user_id, {"mt5_bridge_secret": token,
-                                 "mt5_linked_at": time.time()})
+                                 "mt5_linked_at": time.time(),
+                                 "mt5_install_id": ""})
     user_store.set_blob(_token_index_key(token), user_id)
     # A fresh secret starts with an empty queue — any command still pending
     # under the old secret belonged to a connection this user just replaced,
@@ -421,7 +436,8 @@ def revoke(user_id: str) -> None:
     token = user_store.load(user_id).get("mt5_bridge_secret") or ""
     if token:
         user_store.del_blob(_token_index_key(token))
-    user_store.update(user_id, {"mt5_bridge_secret": "", "mt5_linked_at": None})
+    user_store.update(user_id, {"mt5_bridge_secret": "", "mt5_linked_at": None,
+                                 "mt5_install_id": ""})
     _ensure_queue_record(user_id)
     with _lock:
         _by_user.pop(user_id, None)
@@ -490,7 +506,28 @@ def handle_sync(body: str) -> tuple:
     if not token or not user_id:
         return 403, "ERR=bad secret"
 
+    # One secret pasted into two EA terminals used to let BOTH sync and
+    # dispatch the same command — each terminal's own ApexBridgeDone_* dedup
+    # store has no idea the other exists, so both could call
+    # trade.Buy/Sell for the same OPEN. install_id binds a secret to the
+    # FIRST terminal that syncs with it; every later sync from a different
+    # installation is refused outright, loudly, rather than silently
+    # racing. The only way to move a secret to a different terminal is to
+    # regenerate it from the dashboard — mt5_link.connect()/generate_secret
+    # above clear the binding, never a sync. Found in Codex's review of
+    # commit a38a1e3/44d712a.
+    install = fields.get("INSTALL") or ""
+    if not install:
+        return 400, ERR_INSTALL_REQUIRED
+
     with _lock:
+        rec = user_store.load(user_id)
+        bound_install = rec.get("mt5_install_id") or ""
+        if not bound_install:
+            user_store.update(user_id, {"mt5_install_id": install})
+        elif bound_install != install:
+            return 409, ERR_INSTALL_MISMATCH
+
         st = _state_for(user_id)
         # Reconcile with the durable queue before deciding what to tell the
         # EA: another instance may have taken a place_order() since this
