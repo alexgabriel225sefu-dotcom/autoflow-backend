@@ -1,0 +1,29 @@
+{
+ "_license": "All tracks from Pixabay under the Pixabay Content License (free, commercial use, no attribution required). All are registered in YouTube Content ID: an automatic claim on YouTube/Facebook is possible and can be disputed with the Pixabay license.",
+ "tracks": [
+  {
+   "id": "pulse",
+   "name": "Pulse",
+   "mood": "Minimal tech, clean",
+   "file": "1-minimal-tech.mp3",
+   "artist": "PaulYudin",
+   "source": "https://pixabay.com/music/corporate-minimal-tech-151890/"
+  },
+  {
+   "id": "momentum",
+   "name": "Momentum",
+   "mood": "Energetic commercial",
+   "file": "4-future-tech-commercial.mp3",
+   "artist": "PaulYudin",
+   "source": "https://pixabay.com/music/upbeat-future-tech-corporate-commercial-322264/"
+  },
+  {
+   "id": "clean-lines",
+   "name": "Clean Lines",
+   "mood": "Calm minimal",
+   "file": "5-instrumental-minimal.mp3",
+   "artist": "The_Mountain",
+   "source": "https://pixabay.com/music/corporate-instrumental-minimal-522469/"
+  }
+ ]
+}

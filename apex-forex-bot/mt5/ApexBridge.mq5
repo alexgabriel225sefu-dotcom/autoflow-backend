@@ -1,39 +1,241 @@
 //+------------------------------------------------------------------+
-//| ApexBridge.mq5 — connects MetaTrader 5 to your Apex Forex Bot    |
+//| ApexBridge.mq5 — connects MetaTrader 5 to Apex4Traders           |
 //|                                                                  |
-//| The bot (running on your Railway server) does all the analysis. |
-//| This EA only feeds it market data and executes its commands —   |
-//| so every trade appears right here in your MetaTrader, with      |
-//| SL/TP visible on the chart.                                     |
+//| The platform does all the analysis. This EA only feeds it       |
+//| market data, your closed-trade history and the current position —|
+//| and executes the commands it sends back — so every trade         |
+//| appears right here in your MetaTrader, with SL/TP visible on     |
+//| the chart.                                                        |
 //|                                                                  |
 //| SETUP                                                            |
 //| 1. Copy this file to MetaTrader: File → Open Data Folder →      |
 //|    MQL5/Experts, then restart MT5 (or refresh the Navigator).   |
 //| 2. Tools → Options → Expert Advisors →                          |
 //|    ✓ "Allow WebRequest for listed URL" → add your bot URL       |
-//|      (e.g. https://your-app.up.railway.app)                     |
+//|      (e.g. https://apex4traders-api.onrender.com)               |
 //| 3. Drag the EA onto the chart of the pair you want to trade.    |
-//| 4. Set BotURL + Secret (same as MT_BRIDGE_SECRET in the bot).   |
+//| 4. Set BotURL + Secret (the bridge secret Apex4Traders gave you).|
 //| 5. Enable Algo Trading (toolbar button). Done.                  |
+//|                                                                  |
+//| VERSION 2 (2026-12): adds position ticket/SL/TP and recent       |
+//| closed-trade history to the sync, for parity with the cTrader   |
+//| integration (Positions, Closed trades, Performance). The wire    |
+//| format is additive — a v1 server still parses a v2 POSITION=     |
+//| line's first three fields, and ignores DEAL= lines it does not   |
+//| expect — but the reverse is not promised, so update the bridge   |
+//| server alongside this file, not after it.                        |
+//|                                                                  |
+//| VERSION 2.10 (2026-12): adds MODE= (your account's real demo/   |
+//| live status), SPEC= (this symbol's real contract size and       |
+//| volume limits) and TIMEFRAME= (minutes per candle this chart    |
+//| actually samples). The platform refuses to make MT5 your active |
+//| trading broker, and refuses to size an order, until it has seen |
+//| these at least once — a 2.00 install still reports market data  |
+//| and your position, but automation stays off until you update.    |
+//| Also closes a duplicate-order gap: a command is now executed at |
+//| most once even if its ack never reached the server and the same |
+//| command comes back on a later sync.                              |
+//|                                                                  |
+//| VERSION 2.11 (2026-12): closed-trade history fixes. A netting     |
+//| reversal (DEAL_ENTRY_INOUT) now reports its realized profit        |
+//| instead of being dropped entirely; the opening deal looked up     |
+//| for a close is the LATEST one at or before it, not the first ever |
+//| found, so a reversal's own entry is no longer mistaken for the    |
+//| position's original one; the entry side's commission is now      |
+//| summed in, not just the exit side's; and prices are formatted     |
+//| with the DEAL's OWN symbol's decimal precision, not the current   |
+//| chart's — a history entry for a different symbol than the one     |
+//| this EA is attached to no longer has its prices corrupted to the  |
+//| chart symbol's decimal count.                                     |
+//|                                                                  |
+//| VERSION 2.12 (2026-12): command binding + persistent dedup, and   |
+//| a LEVERAGE= field so the platform can size positions on MT5 the   |
+//| same way it does on cTrader.                                      |
+//|  - OPEN now carries the symbol it was built for and an expiry;    |
+//|    this EA refuses one for a different symbol (the chart changed  |
+//|    since the command was queued) or one that has outlived its     |
+//|    window, instead of executing it against whatever is current.   |
+//|  - CLOSE now carries the position ticket it means to close; this  |
+//|    EA refuses one that no longer matches the open position         |
+//|    instead of closing whatever happens to be open. A command with |
+//|    no ticket (an older server, or no position known when it was    |
+//|    queued) falls back to the old "close whatever is open" rule.   |
+//|  - Already-handled command ids now persist in the terminal's      |
+//|    global variables, not a 100-slot in-memory ring buffer — an EA |
+//|    restart no longer forgets which commands it already executed,  |
+//|    which is what let the server's own resend-until-ACK behaviour  |
+//|    execute the SAME order twice across a restart.                 |
+//|  - LEVERAGE= reports AccountInfoInteger(ACCOUNT_LEVERAGE) so the   |
+//|    platform's position sizing has a real number instead of no     |
+//|    leverage_for() at all.                                          |
+//|                                                                  |
+//| VERSION 2.13 (2026-12): a position closed in several tranches     |
+//| no longer has the opening deal's FULL commission added to EVERY   |
+//| tranche's history row — each row now gets its allocated share     |
+//| (proportional to the tranche's volume), so the bridge server's    |
+//| own sum across tranches adds back up to the one real commission   |
+//| the broker charged instead of counting it once per tranche.       |
+//|                                                                  |
+//| VERSION 2.14: chronological netting and reversal accounting.   |
+//| Partial closes consume the position's remaining entry commission,|
+//| and a reversal allocates its fee to both sides by their volume.  |
+//|                                                                  |
+//| ALSO IN 2.14: a persistent per-terminal install id, sent as       |
+//| INSTALL= on every sync. The server binds a bridge secret to the   |
+//| FIRST terminal that syncs with it; pasting the same secret into a |
+//| SECOND terminal used to let both sync and dispatch the same       |
+//| command, each with its own dedup store with no idea the other     |
+//| existed — found as a real duplicate-order path during review.    |
+//| A sync from any OTHER terminal is now refused outright with       |
+//| ERR=install_mismatch, logged here and left refused until the      |
+//| secret is regenerated from the dashboard — never resolved by a    |
+//| later sync "winning". A pre-2.14 EA has no INSTALL= line at all   |
+//| and is refused too, with ERR=upgrade_required, rather than being  |
+//| silently treated as this terminal's own claim.                   |
 //+------------------------------------------------------------------+
-#property copyright "Apex Forex Bot"
-#property link      "https://aicashsystem.space"
-#property version   "1.00"
+#property copyright "Apex4Traders"
+#property link      "https://apex4traders.com"
+// v2.16 requires a volatile SESSION nonce for the server lease.
+#property version   "2.16"
 #property strict
 
 #include <Trade/Trade.mqh>
 
-input string BotURL      = "https://your-app.up.railway.app"; // Bot URL (no trailing slash)
-input string Secret      = "";                                // MT_BRIDGE_SECRET from the bot
+input string BotURL      = "https://apex4traders-api.onrender.com"; // Bot URL (no trailing slash)
+input string InstallStorageSlot = "";  // Optional portable slot for one installation
+input string Secret      = "";                                // Bridge secret from Apex4Traders
 input int    SyncSeconds = 10;                                // Sync interval (seconds)
 input int    CandleCount = 210;                               // Candles sent to the bot
 input ENUM_TIMEFRAMES Timeframe = PERIOD_M5;                  // Must match bot TIMEFRAME
+input int    HistoryDays = 30;                                // Closed-trade history window sent each sync
 
 CTrade  trade;
 string  g_acks = "";        // ACK lines queued for the next sync
 int     g_failures = 0;
+string  g_sessionId = "";   // volatile per attachment, never shared by a portable slot
+string  g_installId = "";   // this terminal's own id, set once in OnInit
+int     g_installBlocked = 0;  // count of consecutive ERR=install_mismatch replies
 
 //+------------------------------------------------------------------+
+//| This TERMINAL's own id — set once, ever, and reused on every      |
+//| restart via a global variable (same persistence GlobalVariable*  |
+//| already gives the dedup store). Not derived from the secret: the |
+//| whole point is that it identifies the terminal independently of  |
+//| whatever secret happens to be pasted into it, so a second        |
+//| terminal pasting the SAME secret still has a DIFFERENT id and is |
+//| the one the server's binding check refuses.                      |
+//+------------------------------------------------------------------+
+#define GV_INSTALL_ID "ApexBridgeInstallId"
+#define GV_EXECUTION_LOCK "ApexBridgeExecutionLock"
+#define GV_IN_FLIGHT "ApexBridgeInFlight_"
+string InstallIdFile()
+{
+   string slot = InstallStorageSlot;
+   if(slot == "")
+   {
+      // FILE_COMMON is shared by all desktop terminals. Isolate the default
+      // file to this terminal so two installs never inherit each other's ID.
+      string path = TerminalInfoString(TERMINAL_DATA_PATH);
+      uint hash = 2166136261;
+      for(int i = 0; i < StringLen(path); i++)
+         hash = (hash ^ StringGetCharacter(path, i)) * 16777619;
+      slot = "local_" + IntegerToString((long)hash);
+   }
+   else
+   {
+      if(StringLen(slot) > 40) return "";
+      for(int i = 0; i < StringLen(slot); i++)
+      {
+         ushort c = StringGetCharacter(slot, i);
+         if(!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-'))
+            return "";
+      }
+      slot = "portable_" + slot;
+   }
+   return "ApexBridgeInstallId_" + slot + ".bin";
+}
+
+bool ValidInstallId(double id)
+{
+   return MathIsValidNumber(id) && id > 0 && id < 9007199254740992.0 &&
+          MathFloor(id) == id;
+}
+
+double ReadInstallIdFile(string name)
+{
+   int h = FileOpen(name, FILE_READ | FILE_BIN | FILE_COMMON | FILE_SHARE_READ);
+   if(h == INVALID_HANDLE) return 0;
+   double id = FileSize(h) == 8 ? FileReadDouble(h) : 0;
+   FileClose(h);
+   return ValidInstallId(id) ? id : 0;
+}
+
+bool WriteInstallIdFile(string name, double id)
+{
+   int h = FileOpen(name, FILE_WRITE | FILE_BIN | FILE_COMMON);
+   if(h == INVALID_HANDLE) return false;
+   bool wrote = FileWriteDouble(h, id) == 8;
+   FileFlush(h);
+   FileClose(h);
+   return wrote && ReadInstallIdFile(name) == id;
+}
+
+string GetInstallId()
+{
+   string file = InstallIdFile();
+   if(file == "") return "";
+   double id = 0;
+   bool hasGlobal = GlobalVariableCheck(GV_INSTALL_ID);
+   bool hasFile = FileIsExist(file, FILE_COMMON);
+   bool validGlobal = hasGlobal && GlobalVariableGet(GV_INSTALL_ID, id) &&
+                      ValidInstallId(id);
+   if(!validGlobal)
+   {
+      id = ReadInstallIdFile(file);
+      if(!ValidInstallId(id))
+      {
+         // A damaged or unreadable existing identity must never silently
+         // create a fresh installation and try to replace the binding.
+         if(hasGlobal || hasFile) return "";
+         string path = TerminalInfoString(TERMINAL_DATA_PATH);
+         uint seed = (uint)TimeLocal() ^ GetTickCount() ^ (uint)GetMicrosecondCount();
+         for(int i = 0; i < StringLen(path); i++)
+            seed = (seed ^ StringGetCharacter(path, i)) * 16777619;
+         MathSrand((int)seed);
+         id = (double)MathRand() * 274877906944.0 +
+              (double)MathRand() * 8388608.0 +
+              (double)MathRand() * 256.0 + (double)(MathRand() % 256);
+         if(!ValidInstallId(id)) return "";
+      }
+      if(GlobalVariableSet(GV_INSTALL_ID, id) == 0) return "";
+      GlobalVariablesFlush();
+   }
+   // The terminal global is primary if both copies exist. Some hosted
+   // terminals cannot write Common/Files; a valid primary still works.
+   if(ReadInstallIdFile(file) != id && !WriteInstallIdFile(file, id))
+      Print("ApexBridge: could not mirror the installation ID to Common/Files.");
+   return DoubleToString(id, 0);
+}
+
+//+------------------------------------------------------------------+
+string NewSessionId()
+{
+   string entropy = TerminalInfoString(TERMINAL_DATA_PATH) + "|" +
+                    (string)ChartID() + "|" + (string)TimeLocal() + "|" +
+                    (string)GetTickCount64() + "|" + (string)GetMicrosecondCount();
+   uchar data[], empty[], digest[];
+   StringToCharArray(entropy, data, 0, WHOLE_ARRAY, CP_UTF8);
+   if(CryptEncode(CRYPT_HASH_SHA256, data, empty, digest) != 32) return "";
+   uint seed = 0;
+   for(int i = 0; i < 4; i++) seed = (seed << 8) | digest[i];
+   MathSrand((int)seed);
+   string nonce = "";
+   for(int i = 0; i < 16; i++)
+      nonce += StringFormat("%02x", (int)(digest[i] ^ (MathRand() & 255)));
+   return nonce;
+}
+
 int OnInit()
 {
    if(StringLen(Secret) < 8)
@@ -41,9 +243,25 @@ int OnInit()
       Alert("ApexBridge: set a Secret (8+ chars, same as MT_BRIDGE_SECRET in the bot).");
       return(INIT_PARAMETERS_INCORRECT);
    }
+   g_installId = GetInstallId();
+   if(g_installId == "")
+   {
+      Alert("ApexBridge: this terminal could not persist its installation ID.");
+      return(INIT_FAILED);
+   }
+   if(SyncSeconds < 1 || SyncSeconds > 60)
+   {
+      Alert("ApexBridge: set SyncSeconds between 1 and 60 for the session lease.");
+      return(INIT_PARAMETERS_INCORRECT);
+   }
+   g_sessionId = NewSessionId();
+   if(g_sessionId == "") return(INIT_FAILED);
+   if(!GlobalVariableCheck(GV_EXECUTION_LOCK))
+      GlobalVariableTemp(GV_EXECUTION_LOCK);
    trade.SetDeviationInPoints(20);
-   EventSetTimer(SyncSeconds);
-   Print("ApexBridge started → ", BotURL, " (", _Symbol, " ", EnumToString(Timeframe), ")");
+   if(!EventSetTimer(SyncSeconds)) return(INIT_FAILED);
+   Print("ApexBridge started → ", BotURL, " (", _Symbol, " ", EnumToString(Timeframe), ")",
+         " install=", g_installId);
    return(INIT_SUCCEEDED);
 }
 
@@ -58,21 +276,47 @@ void OnTimer()
    if(!SymbolInfoTick(_Symbol, tick)) return;
 
    string body = "SECRET=" + Secret + "\n";
+   body += "INSTALL=" + g_installId + "\n";
+   body += "SESSION=" + g_sessionId + "\n";
+   body += "LOGIN=" + (string)AccountInfoInteger(ACCOUNT_LOGIN) + "\n";
+   // A login number is only unique PER BROKER SERVER — the same login can
+   // exist on two different demo servers (or the same login after a
+   // server migration within one install). Reported so the server can
+   // bind commands to the actual account, not just its login, and so this
+   // EA can re-verify it immediately before executing one — see
+   // IsCommandAccount below.
+   body += "SERVER=" + AccountInfoString(ACCOUNT_SERVER) + "\n";
    body += "SYMBOL=" + _Symbol + "\n";
    body += "BID=" + DoubleToString(tick.bid, _Digits) + "\n";
    body += "ASK=" + DoubleToString(tick.ask, _Digits) + "\n";
    body += "BALANCE=" + DoubleToString(AccountInfoDouble(ACCOUNT_BALANCE), 2) + "\n";
    body += "EQUITY=" + DoubleToString(AccountInfoDouble(ACCOUNT_EQUITY), 2) + "\n";
+   body += "MODE=" + AccountModeString() + "\n";
+   body += "SPEC=" + DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_TRADE_CONTRACT_SIZE), 2) + "|" +
+           DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN), 2) + "|" +
+           DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP), 2) + "|" +
+           DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX), 2) + "|" +
+           (string)_Digits + "\n";
+   body += "TIMEFRAME=" + (string)(PeriodSeconds(Timeframe) / 60) + "\n";
+   body += "LEVERAGE=" + (string)AccountInfoInteger(ACCOUNT_LEVERAGE) + "\n";
 
    if(PositionSelect(_Symbol))
    {
       string side = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? "BUY" : "SELL";
-      body += "POSITION=" + side + "|" +
+      // ticket|side|lots|entry|sl|tp — v1 servers read only the first three
+      // fields after SECRET/SYMBOL and ignore the rest; sl/tp of 0 means
+      // "none set", same as an absent stop in the platform's own position
+      // rows (a stop that was never set is not reported as a number).
+      body += "POSITION=" + (string)PositionGetInteger(POSITION_TICKET) + "|" +
+              side + "|" +
               DoubleToString(PositionGetDouble(POSITION_VOLUME), 2) + "|" +
-              DoubleToString(PositionGetDouble(POSITION_PRICE_OPEN), _Digits) + "\n";
+              DoubleToString(PositionGetDouble(POSITION_PRICE_OPEN), _Digits) + "|" +
+              DoubleToString(PositionGetDouble(POSITION_SL), _Digits) + "|" +
+              DoubleToString(PositionGetDouble(POSITION_TP), _Digits) + "\n";
    }
    else body += "POSITION=NONE\n";
 
+   body += BuildDealHistory();
    body += g_acks;
 
    MqlRates rates[];
@@ -97,12 +341,58 @@ void OnTimer()
                            data, result, headers);
    if(status != 200)
    {
+      string errBody = CharArrayToString(result, 0, WHOLE_ARRAY, CP_UTF8);
+      // These two refusals are permanent until a human acts (regenerate the
+      // secret from the dashboard, or update this EA) — resending the same
+      // body on the next timer tick would just be refused again. Logged
+      // loudly once, then throttled the same way an ordinary sync failure
+      // already is, rather than repeating every SyncSeconds forever.
+      if(StringFind(errBody, "ERR=install_mismatch") == 0)
+      {
+         g_installBlocked++;
+         if(g_installBlocked == 1 || g_installBlocked % 30 == 0)
+            Print("ApexBridge: this secret is bound to a DIFFERENT installation. ",
+                  "No commands will run here. Regenerate the bridge secret on the ",
+                  "dashboard and paste the new one into THIS terminal to move it.");
+         return;
+      }
+      if(StringFind(errBody, "ERR=upgrade_required") == 0)
+      {
+         g_installBlocked++;
+         if(g_installBlocked == 1 || g_installBlocked % 30 == 0)
+            Print("ApexBridge: the server refused this sync — update to the latest ",
+                  "ApexBridge.mq5 (2.16 recommended) and reattach it.");
+         return;
+      }
+      bool sessionConflict = StringFind(errBody, "ERR=session_conflict") == 0;
+      bool needsReconciliation = StringFind(errBody, "ERR=session_reconciliation_required") == 0;
+      if(sessionConflict || needsReconciliation)
+      {
+         g_installBlocked++;
+         if(g_installBlocked == 1 || g_installBlocked % 30 == 0)
+            Print(sessionConflict ?
+                  "ApexBridge: session_conflict — another EA session holds this installation." :
+                  "ApexBridge: session_reconciliation_required — resolve the previous delivery.");
+         return;
+      }
+      if(StringFind(errBody, "ERR=MT5_ACCOUNT_REFUSED") == 0 ||
+         StringFind(errBody, "ERR=rotate_required") == 0)
+      {
+         g_installBlocked++;
+         if(g_installBlocked == 1 || g_installBlocked % 30 == 0)
+            Print(StringFind(errBody, "ERR=rotate_required") == 0 ?
+                  "ApexBridge: drain the legacy queue, then regenerate the secret." :
+                  "ApexBridge: MT5_ACCOUNT_REFUSED — select the activated DEMO account.");
+         return;
+      }
+      g_installBlocked = 0;
       g_failures++;
       if(g_failures == 1 || g_failures % 30 == 0)
          Print("ApexBridge: sync failed (HTTP ", status, ", err ", GetLastError(),
                "). Is the URL whitelisted in Tools->Options->Expert Advisors?");
       return;
    }
+   g_installBlocked = 0;
    if(g_failures > 0) { Print("ApexBridge: reconnected."); g_failures = 0; }
    g_acks = "";
 
@@ -110,13 +400,395 @@ void OnTimer()
    string lines[];
    int k = StringSplit(resp, '\n', lines);
    for(int i = 0; i < k; i++)
+   {
       if(StringFind(lines[i], "CMD=") == 0)
-         HandleCommand(StringSubstr(lines[i], 4));
+      {
+         // Two charts in the same terminal share the installation. Only
+         // one may check the command journal and submit an order at a time.
+         if(GlobalVariableSetOnCondition(GV_EXECUTION_LOCK, 1, 0))
+         {
+            HandleCommand(StringSubstr(lines[i], 4));
+            GlobalVariableSetOnCondition(GV_EXECUTION_LOCK, 0, 1);
+         }
+      }
+      else if(StringFind(lines[i], "CHECK=") == 0)
+      {
+         string id = StringSubstr(lines[i], 6);
+         // Resolved under the SAME terminal-wide lock HandleCommand() uses
+         // for CMD=, not read freely — Codex round 6: CHECK= used to read
+         // the Handled/in-flight marks without any lock, so it could run
+         // on ANOTHER chart in the exact window between this chart
+         // deciding to execute a command and actually calling
+         // ReserveCommand() for it, and answer NOT_SEEN for an id that was
+         // a few instructions away from being reserved. Serializing both
+         // under GV_EXECUTION_LOCK makes that window impossible: either
+         // HandleCommand() for this id has the lock (CHECK= waits, and by
+         // the time it gets the lock the id is Handled or in-flight), or
+         // CHECK= has it first (and HandleCommand() for a same-moment
+         // CMD= of this id waits behind it instead).
+         if(GlobalVariableSetOnCondition(GV_EXECUTION_LOCK, 1, 0))
+         {
+            if(AlreadyHandled(id))
+               g_acks += "ACK=" + id + "|DUPLICATE|0\n";
+            // GlobalVariable state is TERMINAL-wide, not per-chart, so
+            // this answers for every EA instance sharing this
+            // installation, not just the one replying: if neither the
+            // "done" journal nor the in-flight reservation has this id,
+            // NOTHING in this terminal ever received or started it — an
+            // authoritative, explicit confirmation the server may safely
+            // treat as terminal (see reconcile()'s NOT_SEEN handling). If
+            // it IS in-flight (reserved, outcome unknown — a crash
+            // between submission and ack), stay silent rather than guess;
+            // the server keeps it queued until this resolves one way or
+            // the other.
+            else if(!GlobalVariableCheck(GV_IN_FLIGHT + id))
+            {
+               // Tombstoned BEFORE the ack is queued, still inside the
+               // lock: a CMD= for this SAME id arriving later (a resend,
+               // a reordered/delayed response, or the server simply not
+               // having processed our NOT_SEEN yet) must never execute
+               // once we have told the server we never saw it — see
+               // HandleCommand()'s own tombstone check. Only actually
+               // SAY NOT_SEEN once Tombstone() confirms the write stuck;
+               // otherwise stay silent rather than tell the server
+               // something this terminal cannot currently back up — the
+               // next sync's CHECK= tries again.
+               if(Tombstone(id))
+                  g_acks += "ACK=" + id + "|NOT_SEEN|0\n";
+            }
+            GlobalVariableSetOnCondition(GV_EXECUTION_LOCK, 0, 1);
+         }
+         // else: the lock is held by an execution in progress right now.
+         // Stay silent rather than block or guess — the next sync asks
+         // again, by which point this id will be Handled, in-flight, or
+         // still neither.
+      }
+   }
 }
 
 //+------------------------------------------------------------------+
-//| Execute one bot command: id|OPEN|side|lots|sl|tp  or  id|CLOSE   |
+//| The account's real trade mode, read from the terminal/broker,    |
+//| never from an input or a guess — this is what unlocks letting    |
+//| the platform treat MT5 as your active automation broker.         |
 //+------------------------------------------------------------------+
+string AccountModeString()
+{
+   long mode = AccountInfoInteger(ACCOUNT_TRADE_MODE);
+   if(mode == ACCOUNT_TRADE_MODE_DEMO)    return("DEMO");
+   if(mode == ACCOUNT_TRADE_MODE_CONTEST) return("CONTEST");
+   if(mode == ACCOUNT_TRADE_MODE_REAL)    return("REAL");
+   return("");
+}
+
+//+------------------------------------------------------------------+
+//| A symbol's own price precision, not the current chart's. History  |
+//| can hold deals for a symbol other than the one this EA is         |
+//| attached to (an account traded outside the bridge, or a symbol    |
+//| change) — formatting its prices with _Digits silently corrupts    |
+//| them to the chart symbol's decimal count instead.                 |
+//+------------------------------------------------------------------+
+int DigitsOf(string symbol)
+{
+   long d = SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+   return (d > 0) ? (int)d : _Digits;
+}
+
+//+------------------------------------------------------------------+
+//| Closed-trade history for the last HistoryDays, one DEAL= line per |
+//| closed position. Sent in full on every sync — the bridge server   |
+//| replaces its cached copy each time rather than tracking deltas,   |
+//| so a missed sync or a restarted server loses nothing: the next    |
+//| successful sync repopulates it, same as bid/ask/balance/position. |
+//+------------------------------------------------------------------+
+struct HistoryDealRef
+{
+   ulong ticket;
+   long timeMsc;
+};
+
+struct OpenDealBalance
+{
+   long positionId;
+   double lots;
+   double commission;
+   double price;
+   long openedAt;
+};
+
+double AllocateCloseCommission(bool reversal, double lots, double commission,
+                               double &remainingLots, double &remainingCommission,
+                               double &closedLots)
+{
+   closedLots = reversal ? MathMin(lots, remainingLots) : lots;
+   double consumed = MathMin(closedLots, remainingLots);
+   double opening = remainingLots > 0 ? remainingCommission * consumed / remainingLots : 0;
+   double exitCommission = commission * closedLots / lots;
+   remainingLots -= consumed;
+   remainingCommission -= opening;
+   if(remainingLots < 1e-8)
+   {
+      remainingLots = 0;
+      remainingCommission = 0;
+   }
+   if(reversal && lots > closedLots)
+   {
+      remainingLots = lots - closedLots;
+      remainingCommission = commission - exitCommission;
+   }
+   return opening + exitCommission;
+}
+
+string BuildDealHistory()
+{
+   datetime now = TimeCurrent();
+   datetime from = now - HistoryDays * 86400;
+   // Seed the balances with opening and partial-close deals before the
+   // report window. Only closing rows in the window go over the wire.
+   if(!HistorySelect(0, now)) return("");
+
+   int total = HistoryDealsTotal();
+   HistoryDealRef deals[];
+   if(ArrayResize(deals, total) != total) return("");
+   int count = 0;
+   for(int i = 0; i < total; i++)
+   {
+      ulong ticket = HistoryDealGetTicket(i);
+      if(ticket == 0) continue;
+      long type = HistoryDealGetInteger(ticket, DEAL_TYPE);
+      if(type != DEAL_TYPE_BUY && type != DEAL_TYPE_SELL) continue;
+      long msc = HistoryDealGetInteger(ticket, DEAL_TIME_MSC);
+      // The history list is normally chronological. Resolve timestamp
+      // ties by deal ticket so same-second fills are applied in order.
+      int j = count;
+      while(j > 0 && (deals[j-1].timeMsc > msc ||
+            (deals[j-1].timeMsc == msc && deals[j-1].ticket > ticket)))
+      {
+         deals[j] = deals[j-1];
+         j--;
+      }
+      deals[j].ticket = ticket;
+      deals[j].timeMsc = msc;
+      count++;
+   }
+
+   OpenDealBalance balances[];
+   string out = "";
+   for(int i = 0; i < count; i++)
+   {
+      ulong ticket = deals[i].ticket;
+      long entry = HistoryDealGetInteger(ticket, DEAL_ENTRY);
+      if(entry != DEAL_ENTRY_IN && entry != DEAL_ENTRY_OUT &&
+         entry != DEAL_ENTRY_OUT_BY && entry != DEAL_ENTRY_INOUT) continue;
+      long posId = HistoryDealGetInteger(ticket, DEAL_POSITION_ID);
+      long ts = HistoryDealGetInteger(ticket, DEAL_TIME);
+      double lots = HistoryDealGetDouble(ticket, DEAL_VOLUME);
+      if(posId <= 0 || lots <= 0) continue;
+      double price = HistoryDealGetDouble(ticket, DEAL_PRICE);
+      double commission = HistoryDealGetDouble(ticket, DEAL_COMMISSION);
+
+      int size = ArraySize(balances);
+      int index = 0;
+      while(index < size && balances[index].positionId != posId) index++;
+      if(index == size)
+      {
+         if(ArrayResize(balances, size + 1, 128) != size + 1) return("");
+         balances[index].positionId = posId;
+         balances[index].lots = 0;
+         balances[index].commission = 0;
+         balances[index].price = 0;
+         balances[index].openedAt = 0;
+      }
+      OpenDealBalance balance = balances[index];
+
+      if(entry == DEAL_ENTRY_IN)
+      {
+         if(balance.lots <= 0) balance.openedAt = ts;
+         balance.price = (balance.price * balance.lots + price * lots) /
+                         (balance.lots + lots);
+         balance.lots += lots;
+         balance.commission += commission;
+      }
+      else
+      {
+         bool reversal = (entry == DEAL_ENTRY_INOUT);
+         double closedLots = 0;
+         double reportedCommission = AllocateCloseCommission(
+            reversal, lots, commission, balance.lots, balance.commission, closedLots);
+         if(ts >= from && closedLots > 0)
+         {
+            string symbol = HistoryDealGetString(ticket, DEAL_SYMBOL);
+            int digits = DigitsOf(symbol);
+            long type = HistoryDealGetInteger(ticket, DEAL_TYPE);
+            string side = (type == DEAL_TYPE_SELL) ? "BUY" : "SELL";
+            string openPrice = balance.openedAt > 0 ? DoubleToString(balance.price, digits) : "";
+            string openTime = balance.openedAt > 0 ? (string)balance.openedAt : "";
+            out += "DEAL=" + (string)posId + "|" + symbol + "|" + side + "|" +
+                   DoubleToString(closedLots, 8) + "|" + openPrice + "|" +
+                   DoubleToString(price, digits) + "|" +
+                   DoubleToString(HistoryDealGetDouble(ticket, DEAL_PROFIT), 2) + "|" +
+                   openTime + "|" + (string)ts + "|" +
+                   DoubleToString(HistoryDealGetDouble(ticket, DEAL_SWAP), 2) + "|" +
+                   DoubleToString(reportedCommission, 8) + "\n";
+         }
+         if(reversal && lots > closedLots)
+         {
+            balance.price = price;
+            balance.openedAt = ts;
+         }
+      }
+      if(balance.lots > 0)
+         balances[index] = balance;
+      else
+      {
+         // Only open positions need balances. Compact after a full close.
+         balances[index] = balances[ArraySize(balances) - 1];
+         ArrayResize(balances, ArraySize(balances) - 1, 128);
+      }
+   }
+   return out;
+}
+
+//+------------------------------------------------------------------+
+//| Command ids already executed (or rejected), persisted as the      |
+//| terminal's own global variables rather than an in-memory ring     |
+//| buffer — a ring buffer resets if the EA restarts, and the server  |
+//| re-sends a command on every sync until it sees the matching ACK,  |
+//| in case the ACK never arrived (a dropped response, a lost sync).  |
+//| An in-memory-only record of "already done" means an EA restart    |
+//| between a fill and its ACK getting through forgets the fill ever  |
+//| happened, and the next resend of that same command executes the   |
+//| SAME order a second time — found during review as the exact gap   |
+//| the original 2.10 ring buffer closed only until the next restart. |
+//| GlobalVariable* persists in the TERMINAL (not this EA's own       |
+//| memory) across both an EA restart and a terminal restart, which   |
+//| is what actually closes it. Pruned by age rather than left to      |
+//| grow forever — a command's own expiry (far shorter than GV_TTL_S) |
+//| means nothing legitimate is still "pending" this long after it    |
+//| was marked handled; this is housekeeping, not a safety window.    |
+//+------------------------------------------------------------------+
+#define GV_PREFIX "ApexBridgeDone_"
+#define GV_TTL_S  (7 * 86400)
+// A terminal-wide tombstone for an id this terminal has told the server
+// NOT_SEEN for. Distinct from GV_PREFIX ("executed, outcome known") —
+// NOT_SEEN means the OPPOSITE, that nothing here ever ran it — but it
+// must be just as permanent a block on ever running it LATER: once the
+// server has been told NOT_SEEN, it drops the command from its queue, so
+// a CMD= for this id arriving afterwards (a resend, a delayed/reordered
+// response, or the server simply racing its own drop) is for an id
+// nobody is tracking anymore. See HandleCommand()'s tombstone check.
+#define GV_TOMBSTONE "ApexBridgeNotSeen_"
+
+bool AlreadyHandled(string idStr)
+{
+   return(GlobalVariableCheck(GV_PREFIX + idStr));
+}
+
+void MarkHandled(string idStr)
+{
+   GlobalVariableSet(GV_PREFIX + idStr, (double)TimeCurrent());
+   PruneOldHandled();
+}
+
+bool IsTombstoned(string idStr)
+{
+   return(GlobalVariableCheck(GV_TOMBSTONE + idStr));
+}
+
+// Returns true only if the tombstone is CONFIRMED saved — Codex round 7's
+// note: GlobalVariableSet's own return (0 means failure, per the MQL5
+// docs) was ignored, so a failed write could let NOT_SEEN be sent without
+// the tombstone actually in place, leaving nothing to stop a later
+// resent/reordered CMD= for the same id from executing after all. Checked
+// two ways — the write's own return code, then an independent read-back —
+// because either one failing means the terminal cannot currently prove
+// the tombstone exists.
+bool Tombstone(string idStr)
+{
+   bool wrote = GlobalVariableSet(GV_TOMBSTONE + idStr, (double)TimeCurrent()) != 0;
+   GlobalVariablesFlush();
+   bool confirmed = wrote && GlobalVariableCheck(GV_TOMBSTONE + idStr);
+   if(confirmed)
+      PruneOldHandled();
+   return confirmed;
+}
+
+//+------------------------------------------------------------------+
+//| Housekeeping: drop handled-command AND tombstone markers older     |
+//| than GV_TTL_S so this terminal's global-variable list does not     |
+//| grow without bound over months of live trading. Walked backwards   |
+//| because deleting by index shifts everything after it forward.      |
+//+------------------------------------------------------------------+
+void PruneOldHandled()
+{
+   datetime now = TimeCurrent();
+   int total = GlobalVariablesTotal();
+   for(int i = total - 1; i >= 0; i--)
+   {
+      string name = GlobalVariableName(i);
+      if(StringFind(name, GV_PREFIX) != 0 && StringFind(name, GV_TOMBSTONE) != 0)
+         continue;
+      datetime ts = (datetime)GlobalVariableGet(name);
+      if(now - ts > GV_TTL_S)
+         GlobalVariableDel(name);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Execute a command bound to a DEMO login, expiry and symbol/ticket |
+//+------------------------------------------------------------------+
+bool IsCommandAccount(string login, string server)
+{
+   // Login alone is not enough: the same login number can exist on a
+   // DIFFERENT demo server within this same installation (a broker server
+   // change, or a second demo account that happens to share a login).
+   // Checked here, immediately before execution, not just at the server
+   // when the command was built — the account attached to this chart can
+   // change in the window a command sits queued.
+   return AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_DEMO &&
+          login == (string)AccountInfoInteger(ACCOUNT_LOGIN) &&
+          server == AccountInfoString(ACCOUNT_SERVER);
+}
+
+void AckCommand(string id, string status, double price = 0, ulong deal = 0)
+{
+   MarkHandled(id);
+   GlobalVariablesFlush();
+   if(AlreadyHandled(id))
+      GlobalVariableDel(GV_IN_FLIGHT + id);
+   g_acks += "ACK=" + id + "|" + status + "|" + DoubleToString(price, _Digits);
+   if(deal > 0) g_acks += "|" + (string)deal;
+   g_acks += "\n";
+}
+
+//+------------------------------------------------------------------+
+//| For acks that mean "not this chart — try another one", never a    |
+//| terminal outcome: WRONG_SYMBOL and WRONG_POSITION. Must NOT call  |
+//| MarkHandled(), unlike AckCommand() above — writing to the shared  |
+//| "done" journal here would make AlreadyHandled(id) true for every  |
+//| EA instance in this terminal, so the CORRECT chart's own later    |
+//| delivery of this same id would see it as already-handled and      |
+//| answer DUPLICATE instead of executing it, and the command would   |
+//| be lost for good. Found in Codex's round-5 review. These fire     |
+//| before ReserveCommand() ever runs, so there is no in-flight        |
+//| reservation to clean up either.                                   |
+//+------------------------------------------------------------------+
+void AckRedeliverable(string id, string status)
+{
+   g_acks += "ACK=" + id + "|" + status + "|0\n";
+}
+
+bool ReserveCommand(string id)
+{
+   if(GlobalVariableSet(GV_IN_FLIGHT + id, (double)TimeCurrent()) == 0)
+   {
+      AckCommand(id, "REJECTED");
+      return false;
+   }
+   // Crash between submission and ACK must never cause a replay.
+   GlobalVariablesFlush();
+   return true;
+}
+
 void HandleCommand(string cmd)
 {
    string p[];
@@ -124,40 +796,108 @@ void HandleCommand(string cmd)
    if(n < 2) return;
    string id = p[0], action = p[1];
 
-   if(action == "OPEN" && n >= 6)
+   if(IsTombstoned(id))
    {
+      // This terminal already told the server NOT_SEEN for this id — the
+      // server has dropped it from its queue. Whatever delivered THIS
+      // CMD= (a resend, network reordering, a race with the CHECK= that
+      // tombstoned it), executing it now would place an order nobody is
+      // tracking on either side. Re-ack NOT_SEEN rather than silently
+      // dropping it, so a server that somehow still has it queued learns
+      // the same thing again.
+      g_acks += "ACK=" + id + "|NOT_SEEN|0\n";
+      return;
+   }
+
+   if(AlreadyHandled(id))
+   {
+      g_acks += "ACK=" + id + "|DUPLICATE|0\n";
+      return;
+   }
+
+   if(GlobalVariableCheck(GV_IN_FLIGHT + id))
+   {
+      g_acks += "ACK=" + id + "|UNCERTAIN|0\n";
+      return;
+   }
+
+   // v2.14's SERVER field adds one to each shape's field count:
+   // id|OPEN|side|lots|sl|tp|symbol|login|server|expiresAt (n==10) and
+   // id|CLOSE|ticket|login|server|expiresAt (n==6).
+   bool open = (action == "OPEN" && n == 10);
+   bool close = (action == "CLOSE" && n == 6);
+   if(!open && !close)
+   {
+      AckCommand(id, "MT5_ACCOUNT_REFUSED");
+      return;
+   }
+
+   string login = p[n-3];
+   string server = p[n-2];
+   datetime expiresAt = (datetime)StringToInteger(p[n-1]);
+   if(TimeGMT() > expiresAt)
+   {
+      AckCommand(id, "EXPIRED");
+      return;
+   }
+
+   bool ok;
+   if(open)
+   {
+      if(StringCompare(p[6], _Symbol, false) != 0)
+      {
+         AckRedeliverable(id, "WRONG_SYMBOL");
+         return;
+      }
+      if(p[2] != "BUY" && p[2] != "SELL")
+      {
+         AckCommand(id, "REJECTED");
+         return;
+      }
       double lots = NormalizeLots(StringToDouble(p[3]));
-      double sl   = StringToDouble(p[4]);
-      double tp   = StringToDouble(p[5]);
-      bool ok;
+      double sl = StringToDouble(p[4]);
+      double tp = StringToDouble(p[5]);
+      if(!ReserveCommand(id)) return;
+      if(!IsCommandAccount(login, server))
+      {
+         AckCommand(id, "MT5_ACCOUNT_REFUSED");
+         return;
+      }
       if(p[2] == "BUY")
          ok = trade.Buy(lots, _Symbol, 0.0, sl, tp, "ApexBot");
       else
          ok = trade.Sell(lots, _Symbol, 0.0, sl, tp, "ApexBot");
-      double fill = trade.ResultPrice();
-      g_acks += "ACK=" + id + "|" + (ok ? "FILLED" : "REJECTED") + "|" +
-                DoubleToString(fill, _Digits) + "\n";
-      Print("ApexBridge: OPEN ", p[2], " ", DoubleToString(lots, 2), " → ",
-            ok ? "filled @ " + DoubleToString(fill, _Digits) : "REJECTED " + (string)trade.ResultRetcode());
-   }
-   else if(action == "CLOSE")
-   {
-      bool ok = true;
-      double px = 0;
-      if(PositionSelect(_Symbol))
-      {
-         ok = trade.PositionClose(_Symbol);
-         px = trade.ResultPrice();
-      }
-      g_acks += "ACK=" + id + "|" + (ok ? "CLOSED" : "REJECTED") + "|" +
-                DoubleToString(px, _Digits) + "\n";
-      Print("ApexBridge: CLOSE → ", ok ? "done" : "REJECTED");
    }
    else
    {
-      // Unknown command — ack it so the queue doesn't jam
-      g_acks += "ACK=" + id + "|REJECTED|0\n";
+      ulong ticket = (ulong)StringToInteger(p[2]);
+      if(ticket == 0 || !PositionSelectByTicket(ticket) ||
+         PositionGetString(POSITION_SYMBOL) != _Symbol)
+      {
+         AckRedeliverable(id, "WRONG_POSITION");
+         return;
+      }
+      if(!ReserveCommand(id)) return;
+      if(!IsCommandAccount(login, server))
+      {
+         AckCommand(id, "MT5_ACCOUNT_REFUSED");
+         return;
+      }
+      ok = trade.PositionClose(ticket);
    }
+   uint code = trade.ResultRetcode();
+   bool done = ok && (code == TRADE_RETCODE_DONE || code == TRADE_RETCODE_DONE_PARTIAL);
+   if(code == TRADE_RETCODE_TIMEOUT || code == TRADE_RETCODE_PLACED)
+   {
+      // The broker may still complete the request. Retain the reservation
+      // and report uncertainty rather than acknowledge it as rejected.
+      g_acks += "ACK=" + id + "|UNCERTAIN|0\n";
+      return;
+   }
+   string status = done ? (open ? "FILLED" : "CLOSED") : "REJECTED";
+   if(done && code == TRADE_RETCODE_DONE_PARTIAL) status = "PARTIAL";
+   AckCommand(id, status, trade.ResultPrice(), trade.ResultDeal());
+   Print("ApexBridge: ", action, " ", id, " ", status, " (", code, ")");
 }
 
 //+------------------------------------------------------------------+
