@@ -615,7 +615,10 @@ def _dispatch(method, route, headers, body, query=None):
             # outside encrypted storage. connect() only links the account;
             # see activate() below for why it does not also switch
             # broker_kind by itself.
-            return _ok({"mt5": _mt5link.connect(p.user_id)})
+            try:
+                return _ok({"mt5": _mt5link.connect(p.user_id)})
+            except _mt5link.ConnectRefused as e:
+                return _err(409, e.code, e.message)
         if action == "activate":
             _id.require_verified_email(p)
             try:

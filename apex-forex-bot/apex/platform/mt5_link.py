@@ -29,6 +29,16 @@ PROVIDER = "mt5"
 STALE_AFTER = 90  # mirrors apex.brokers.mt5_bridge.STALE_AFTER
 
 
+class ConnectRefused(Exception):
+    """Raised by connect() with a (code, message) pair, the same shape
+    ActivationRefused already gives api.py to turn into a 4xx."""
+
+    def __init__(self, code: str, message: str):
+        self.code = code
+        self.message = message
+        super().__init__(message)
+
+
 class ActivationRefused(Exception):
     """Raised by activate() with a (code, message) pair, the same shape
     api.py already turns into a 4xx with a branchable code elsewhere."""
@@ -47,9 +57,22 @@ def connect(user_id: str) -> dict:
     Returns the secret ONCE, the same way an API key is shown once — the
     client pastes it into the EA's Secret input and we do not keep a display
     copy; user_store holds it encrypted from here on.
+
+    Refused while automation is RUNNING: mt5_bridge.generate_secret() always
+    resets the durable command queue to empty — correct for a genuinely new
+    connection, but a queued OPEN/CLOSE belonging to a loop that is still
+    live would vanish silently if a client regenerated the secret mid-run.
+    Found in Codex's review of commit a38a1e3. Same shape as activate()'s
+    and disconnect()'s own RUNNING refusal: stop automation first.
     """
     from apex.brokers import mt5_bridge
+    from apex.platform import automation as _auto
     user_id = str(user_id)
+    if _auto._read(user_id).get("state") == _auto.RUNNING:
+        raise ConnectRefused(
+            "AUTOMATION_RUNNING",
+            "stop automation before generating a new MT5 bridge secret — "
+            "regenerating drops any order still queued for the running loop")
     secret = mt5_bridge.generate_secret(user_id)
     return {"secret": secret, "provider": PROVIDER}
 
@@ -66,11 +89,17 @@ def activate(user_id: str) -> dict:
        real bypass path during review: automation stays RUNNING, a
        supervisor restart revives it, and `_make_broker` would have built an
        MT5Broker for a rule that was validated against cTrader.
-    2. The EA has reported a real account mode (demo/live/contest) at least
-       once. A pre-2.10 EA, or one that has never synced, never has — see
-       mt5_bridge.account_mode(). Activating MT5 before that is known would
-       let automation run against an account nobody has verified is demo,
-       which is the one thing this platform refuses to guess.
+    2. The EA has reported a verified DEMO account. Live trading is closed
+       on this deployment (§8 of the Codex/Claude protocol) — a live or
+       contest MT5 account used to pass this check and flip `broker_kind`
+       to "mt5" anyway, because later order gates refuse live orders. That
+       is a product-invariant violation, not just belt-and-suspenders: the
+       UI's own REAL-mode lockout (web/src/app/(app)/connect/mt5/page.tsx)
+       is client-side only, and a direct authenticated POST bypassed it.
+       Found in Codex's review of commit a38a1e3. `live` and `contest` get
+       their own named refusal rather than falling into MODE_UNVERIFIED,
+       since the EA DID report a real mode — it is just not one this
+       deployment activates.
     """
     from apex.brokers import mt5_bridge
     from apex.platform import automation as _auto
@@ -91,6 +120,11 @@ def activate(user_id: str) -> dict:
             "the EA has not reported a verified account mode yet — make "
             "sure it is running and has synced at least once since "
             "updating to version 2.10 or later")
+    if mode != "demo":
+        raise ActivationRefused(
+            "LIVE_CLOSED",
+            "live trading is closed on this deployment — only a verified "
+            "DEMO MT5 account can be activated right now")
     user_store.update(user_id, {"broker_kind": "mt5"})
     return {"activated": True, "mode": mode}
 
@@ -168,9 +202,9 @@ def public_status(user_id: str) -> dict:
         "lastSyncAgoSec": ago,
         "mode": mode,
         "isCurrentBroker": broker_kind(user_id) == "mt5",
-        # Mirrors activate()'s own two checks exactly, so a screen can grey
-        # the button out with the right reason instead of letting the user
-        # click it and discover why it failed.
-        "canActivate": (mode in ("demo", "live", "contest")
-                         and not automation_running),
+        # Mirrors activate()'s own checks exactly, so a screen can grey the
+        # button out with the right reason instead of letting the user
+        # click it and discover why it failed. Only "demo" is activatable —
+        # live/contest are refused server-side now, not just in the UI.
+        "canActivate": (mode == "demo" and not automation_running),
     }

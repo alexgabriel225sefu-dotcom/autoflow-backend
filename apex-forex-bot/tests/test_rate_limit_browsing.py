@@ -103,6 +103,10 @@ LIMITS = {
     "default": (240, 60), "addr": (600, 60), "addr_control": (120, 60),
     "addr_verify": (120, 60), "account_delete": (5, 3600),
     "account_export": (10, 3600),
+    # The MT5 EA sync route (platform_server._mt5_sync), added when Codex's
+    # review of commit a38a1e3 found it unmetered entirely — see
+    # ratelimit.check_mt5_sync.
+    "mt5_sync": (120, 60), "mt5_sync_addr": (240, 60),
 }
 for name, (limit, window) in LIMITS.items():
     lim = RL.LIMITERS[name]

@@ -118,6 +118,21 @@ _BUCKETS = {
     "account_delete": ("RL_A4T_ACCOUNT_DELETE_PER_HOUR", 5, 3600),
     # Exporting an account. Reads everything the account owns in one go.
     "account_export": ("RL_A4T_ACCOUNT_EXPORT_PER_HOUR", 10, 3600),
+    # The MT5 EA's heartbeat sync (platform_server._mt5_sync), keyed by the
+    # bridge secret in the body — the route has no bearer token, and that
+    # secret is its actual credential. Generous: a legitimate EA syncs every
+    # SyncSeconds (10s default), so this is a wide margin for retries, not a
+    # throttle on normal use. Found missing in Codex's review of commit
+    # a38a1e3 — the route was unmetered, so one secret could drive unbounded
+    # 1 MB requests, each parsed and stored, with ACK lines free to remove
+    # queued commands as fast as they could be sent.
+    "mt5_sync": ("RL_A4T_MT5_SYNC_PER_MIN", 120, 60),
+    # PER NETWORK ADDRESS, counted even when the SECRET= line in the body is
+    # missing, unknown or already revoked — so a flood of junk secrets from
+    # one address cannot buy an unlimited budget just by never matching a
+    # real user, the same reasoning as the "addr" floor above for bearer
+    # tokens.
+    "mt5_sync_addr": ("RL_A4T_MT5_SYNC_ADDR_PER_MIN", 240, 60),
 }
 
 # The bucket name a refusal carries when the limiter itself failed on a route
@@ -302,6 +317,46 @@ def check(method, route, *, client_key=None, auth_header=None):
         # A bug in the limiter must not become an outage of the platform.
         return True, bucket, 0
     return bool(ok), bucket, (0 if ok else _seconds_until_reset(limiter.window_s))
+
+
+def check_mt5_sync(secret, client_key=None):
+    """(allowed, bucket, retry_after_seconds) for one MT5 EA sync POST.
+
+    Separate from `check()`: the EA's sync is plain text on its own route
+    (platform_server._mt5_sync), not one of the JSON /api/v1/ routes
+    `classify` knows about, and has no bearer token to key on — the bridge
+    secret in the body is this call's actual credential, hashed the same
+    way `key_for` hashes a bearer token so the raw secret is never a
+    limiter key. The address floor is checked first and counts every call,
+    matched secret or not, so a flood of invented SECRET= lines cannot get
+    an unlimited budget just by never resolving to a real user.
+
+    Fails CLOSED on a limiter error, unlike `check()`'s read buckets: this
+    route only ever writes (it stores a snapshot and can consume ACKs that
+    remove queued commands), so "allowed" on a limiter bug is not a safe
+    default here.
+    """
+    addr_lim = LIMITERS["mt5_sync_addr"]
+    sec_lim = LIMITERS["mt5_sync"]
+    try:
+        if client_key:
+            akey = f"ip:mt5_sync_addr:{client_key}"
+            aok = None
+            if _MODE != "memory":
+                aok = _shared_check(akey, addr_lim.limit, addr_lim.window_s)
+            if aok is None:
+                aok = addr_lim.check(akey)
+            if not aok:
+                return False, "mt5_sync_addr", _seconds_until_reset(addr_lim.window_s)
+        skey = "s:" + hashlib.sha256((secret or "").encode()).hexdigest()[:24]
+        ok = None
+        if _MODE != "memory":
+            ok = _shared_check(f"b:mt5_sync:{skey}", sec_lim.limit, sec_lim.window_s)
+        if ok is None:
+            ok = sec_lim.check(skey)
+    except Exception:
+        return False, UNAVAILABLE, 5
+    return bool(ok), "mt5_sync", (0 if ok else _seconds_until_reset(sec_lim.window_s))
 
 
 def _count(bucket, key):

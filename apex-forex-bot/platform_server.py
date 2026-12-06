@@ -67,6 +67,7 @@ from apex import http_security                                   # noqa: E402
 from apex.brokers import mt5_bridge                                # noqa: E402
 from apex.platform import api as platform_api                     # noqa: E402
 from apex.platform import health as platform_health               # noqa: E402
+from apex.platform import ratelimit                                # noqa: E402
 
 # Render provides PORT. DASHBOARD_PORT is not read here on purpose: that
 # variable belongs to the legacy bot's operator dashboard, and this service does
@@ -411,6 +412,35 @@ class Handler(BaseHTTPRequestHandler):
             body = raw.decode("utf-8", errors="replace")
         except Exception:
             body = ""
+        # Rate-limited before handle_sync does any work: unmetered, this
+        # route was a bearer-secret-authenticated endpoint that bypassed the
+        # platform limiter entirely — a holder of one secret, or a flood of
+        # invented ones, could send unbounded 1 MB requests, each parsed and
+        # stored, with ACK lines free to remove queued commands as fast as
+        # they arrived. Found in Codex's review of commit a38a1e3.
+        secret = ""
+        for ln in body.splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            key, _, val = ln.partition("=")
+            if key.strip().upper() == "SECRET":
+                secret = val
+                break
+        allowed, _bucket, retry_after = ratelimit.check_mt5_sync(
+            secret, client_key=http_security.client_key(self))
+        if not allowed:
+            out = f"ERR=rate_limited|{int(retry_after)}".encode("utf-8")
+            self.send_response(429)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(out)))
+            self.send_header("Retry-After", str(int(retry_after)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(out)
+            return True
         try:
             status, text = mt5_bridge.handle_sync(body)
         except Exception as e:                               # noqa: BLE001
