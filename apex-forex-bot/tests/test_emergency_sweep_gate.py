@@ -76,7 +76,7 @@ check("the sweep asks the gate before closing",
 check("...for EACH swept position, inside the loop",
       SWEEP.index("for pos in remaining:") < SWEEP.index("gates.authorize_close("))
 check("...and the gate call precedes the broker call",
-      SWEEP.index("gates.authorize_close(") < SWEEP.index("broker.close_position(sym)"))
+      SWEEP.index("gates.authorize_close(") < SWEEP.index("broker.close_position(sym"))
 check("a refused claim skips the position rather than closing it anyway",
       re.search(r"if not _d:.*?continue", SWEEP, re.S) is not None)
 check("the sweep is audited", 'gates.audit(user_id, "CLOSE"' in SWEEP)

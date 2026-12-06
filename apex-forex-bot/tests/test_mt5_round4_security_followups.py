@@ -22,14 +22,19 @@ fields only, same as every prior bump in this file's history).
      place_order()/close_position() accept an optional client_order_id so
      a retry of the SAME intent reuses the SAME id via _command_id_for().
 
-  3. The server persisted delivered=True before any ack arrived. If the
-     EA never actually received the command, it answers CHECK= only when
-     it has already marked the id Handled — never, so the command sat
-     "delivered" forever, which also blocked _require_empty_queue (and
-     therefore secret regeneration) permanently. reconcile() now
-     recognises a delivered, never-acknowledged, expired command as a
-     NEW terminal ack, NOT_SEEN — distinct from UNCERTAIN — and drops it
-     from the queue instead of leaving it stuck.
+  3. The server persisted delivered=True before any ack arrived, and a
+     delivered command with no ack at all just sat there forever once
+     expired, blocking _require_empty_queue (and therefore secret
+     regeneration) permanently. The server-side half of the original fix
+     (reconcile() inferring a NOT_SEEN terminal state from bare expiry,
+     with no EA confirmation) was ITSELF wrong per Codex's round-5
+     review — a lost ack can follow a REAL fill, so mere expiry must stay
+     unresolved, not get silently dropped. See
+     test_mt5_round5_security_followups.py for the corrected design: a
+     delivered-but-unacknowledged command now stays queued (and keeps
+     blocking regeneration) until the EA itself explicitly confirms,
+     through its own shared, terminal-wide state, that it never received
+     or started the command.
 
   4. A second EA instance on the SAME install but a different chart/symbol
      could consume an OPEN meant for a different symbol, ack it
@@ -255,8 +260,12 @@ try:
     check("the queue length is unchanged — no duplicate appended",
           len(new_list) == len(cur_list), (len(new_list), len(cur_list)))
 
-    print("\n[3] a delivered command that is NEVER acknowledged becomes "
-          "NOT_SEEN once expired, instead of blocking the queue forever")
+    print("\n[3] a delivered command that is NEVER acknowledged stays "
+          "queued even once expired — mere expiry is not read as "
+          "'the EA never saw it' (corrected in round 5: an ack may simply "
+          "have been lost after a real fill; see "
+          "test_mt5_round5_security_followups.py for the explicit, "
+          "EA-confirmed NOT_SEEN path)")
     U3 = "r4-not-seen"
     secret3 = mb.generate_secret(U3)
     sync(secret3, server="broker-server-A")
@@ -291,20 +300,23 @@ try:
     check("sync after expiry still succeeds", status == 200, (status, resp))
     with mb._lock:
         remaining3 = [c for c in mb._state_for(U3)["commands"] if c["id"] == cmd3_id]
-    check("the never-acknowledged, expired command is gone from the queue",
-          remaining3 == [], remaining3)
-    check("it was recorded as NOT_SEEN, not left silently unresolved",
-          mb._state_for(U3)["acks"].get(cmd3_id) == ("NOT_SEEN", 0),
+    check("a bare expiry with NO ack at all does NOT drop the command — "
+          "it may have been filled and only the ack was lost",
+          len(remaining3) == 1, remaining3)
+    check("it is not reported as NOT_SEEN on a guess — only an EXPLICIT "
+          "ack from the EA may say that (see round 5)",
+          mb._state_for(U3)["acks"].get(cmd3_id) != ("NOT_SEEN", 0),
           mb._state_for(U3)["acks"].get(cmd3_id))
 
-    print("  [3b] with the stuck command gone, the secret can be "
-          "regenerated again")
+    print("  [3b] with the outcome still unknown, the secret CANNOT be "
+          "regenerated — this is the safe direction, not a false positive")
     try:
-        new_secret3 = mb.generate_secret(U3)
-        check("generate_secret() no longer raises PendingCommands",
-              new_secret3 != secret3)
-    except mb.PendingCommands as exc:
-        check("generate_secret() no longer raises PendingCommands", False, str(exc))
+        mb.generate_secret(U3)
+        check("generate_secret() still refuses with an unresolved order",
+              False)
+    except mb.PendingCommands:
+        check("generate_secret() still refuses with an unresolved order",
+              True)
 
     print("\n[4] delivery is filtered by the EA's own synced symbol, and "
           "a WRONG_SYMBOL ack puts the command back for redelivery instead "

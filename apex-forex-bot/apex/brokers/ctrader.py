@@ -1414,7 +1414,13 @@ class CtraderBroker:
             return False
 
     # -- orders ---------------------------------------------------------------
-    def place_order(self, side, units, instrument=None, sl=None, tp=None):
+    def place_order(self, side, units, instrument=None, sl=None, tp=None,
+                     client_order_id=None):
+        # Accepted for interface parity with MT5Broker (whose durable queue
+        # relies on it to make a caller's retry idempotent) but unused here:
+        # a cTrader order is a single synchronous broker call with no
+        # separate durable-queue append to deduplicate, so there is nothing
+        # for this id to key off on this side.
         sym = _to_ct_symbol(instrument or self._c.SYMBOL)
         if getattr(self._c, "PAPER_TRADING", True):
             print(f"[PAPER][cTrader] {side} {units} {sym} sl={sl} tp={tp}")
@@ -1668,7 +1674,8 @@ class CtraderBroker:
         return {"orderId": str(getattr(res.order, "orderId", "")),
                 "status": "FILLED", "fillPrice": fill}
 
-    def close_position(self, instrument=None):
+    def close_position(self, instrument=None, client_order_id=None):
+        # Same interface-parity note as place_order() above.
         sym = _to_ct_symbol(instrument or self._c.SYMBOL)
         if getattr(self._c, "PAPER_TRADING", True):
             return {"status": "FILLED"}

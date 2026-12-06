@@ -310,6 +310,18 @@ void OnTimer()
          string id = StringSubstr(lines[i], 6);
          if(AlreadyHandled(id))
             g_acks += "ACK=" + id + "|DUPLICATE|0\n";
+         // GlobalVariable state is TERMINAL-wide, not per-chart, so this
+         // answers for every EA instance sharing this installation, not
+         // just the one replying: if neither the "done" journal nor the
+         // in-flight reservation has this id, NOTHING in this terminal
+         // ever received or started it — an authoritative, explicit
+         // confirmation the server may safely treat as terminal (see
+         // reconcile()'s NOT_SEEN handling). If it IS in-flight (reserved,
+         // outcome unknown — a crash between submission and ack), stay
+         // silent rather than guess; the server keeps it queued until this
+         // resolves one way or the other.
+         else if(!GlobalVariableCheck(GV_IN_FLIGHT + id))
+            g_acks += "ACK=" + id + "|NOT_SEEN|0\n";
       }
    }
 }
@@ -573,6 +585,23 @@ void AckCommand(string id, string status, double price = 0)
    g_acks += "ACK=" + id + "|" + status + "|" + DoubleToString(price, _Digits) + "\n";
 }
 
+//+------------------------------------------------------------------+
+//| For acks that mean "not this chart — try another one", never a    |
+//| terminal outcome: WRONG_SYMBOL and WRONG_POSITION. Must NOT call  |
+//| MarkHandled(), unlike AckCommand() above — writing to the shared  |
+//| "done" journal here would make AlreadyHandled(id) true for every  |
+//| EA instance in this terminal, so the CORRECT chart's own later    |
+//| delivery of this same id would see it as already-handled and      |
+//| answer DUPLICATE instead of executing it, and the command would   |
+//| be lost for good. Found in Codex's round-5 review. These fire     |
+//| before ReserveCommand() ever runs, so there is no in-flight        |
+//| reservation to clean up either.                                   |
+//+------------------------------------------------------------------+
+void AckRedeliverable(string id, string status)
+{
+   g_acks += "ACK=" + id + "|" + status + "|0\n";
+}
+
 bool ReserveCommand(string id)
 {
    if(GlobalVariableSet(GV_IN_FLIGHT + id, (double)TimeCurrent()) == 0)
@@ -629,7 +658,7 @@ void HandleCommand(string cmd)
    {
       if(StringCompare(p[6], _Symbol, false) != 0)
       {
-         AckCommand(id, "WRONG_SYMBOL");
+         AckRedeliverable(id, "WRONG_SYMBOL");
          return;
       }
       if(p[2] != "BUY" && p[2] != "SELL")
@@ -657,7 +686,7 @@ void HandleCommand(string cmd)
       if(ticket == 0 || !PositionSelectByTicket(ticket) ||
          PositionGetString(POSITION_SYMBOL) != _Symbol)
       {
-         AckCommand(id, "WRONG_POSITION");
+         AckRedeliverable(id, "WRONG_POSITION");
          return;
       }
       if(!ReserveCommand(id)) return;

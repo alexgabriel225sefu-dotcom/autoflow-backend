@@ -764,23 +764,34 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                     refused[command_id] = ("STOP_REQUESTED", 0)
                     result.append({**cmd, "refused": "STOP_REQUESTED"})
                     continue
-                if (cmd.get("delivered") and not cmd.get("refused")
-                        and expires is not None and now > expires):
-                    # Sent (CMD=) and expired, but never acknowledged at
-                    # all — not even UNCERTAIN. The EA that was supposed to
-                    # execute it never did (never received it, or the reply
-                    # never reached us). Unlike the "no ack yet, not expired"
-                    # case below, there is no more time left for an ack to
-                    # arrive, so this is a genuine terminal state: without
-                    # it, the command sits "delivered" forever, which also
-                    # blocks _require_empty_queue from ever letting the
-                    # secret regenerate. NOT_SEEN is distinct from
-                    # UNCERTAIN: UNCERTAIN means the EA tried and doesn't
-                    # know the outcome; NOT_SEEN means the EA never even
-                    # confirmed it saw the command.
-                    refused[command_id] = ("NOT_SEEN", 0)
-                    continue
+                # A delivered command that is simply expired with no ack at
+                # all is NOT treated as resolved here — Codex round 5: the
+                # EA may have executed it and only the ACK was lost, so
+                # mere expiry can never be read as "never seen". It stays
+                # queued and keeps blocking _require_empty_queue (secret
+                # regeneration) until something authoritative resolves it:
+                # either the EA's own explicit NOT_SEEN ack (sent only when
+                # its shared, terminal-wide Handled/in-flight state proves
+                # it never received or started this command — see
+                # ApexBridge.mq5's CHECK= handling), or an operator
+                # reconciling it by hand against the EA-reported
+                # positions/deal history keyed on the command id. NOT_SEEN
+                # arriving as an ack is handled by the generic branch above
+                # (acknowledged.get(...) at the top of this loop) exactly
+                # like any other terminal ack — no special case needed here.
                 if cmd.get("refused") or expires is None or now > expires:
+                    result.append(cmd)
+                    continue
+                if (cmd.get("symbol") and _normalize_symbol(cmd.get("symbol"))
+                        != _normalize_symbol(raw_symbol_now)):
+                    # Eligible for dispatch, but not to the chart syncing
+                    # right now — leave it NOT delivered so it is not
+                    # considered sent (and does not block on a reply that
+                    # was never asked for) until a sync from the matching
+                    # symbol actually transmits it. See the CMD= filter
+                    # below, which this keeps consistent with: a command
+                    # only becomes "delivered" when it is one that filter
+                    # would actually include in the response.
                     result.append(cmd)
                     continue
                 result.append({**cmd, "delivered": True})

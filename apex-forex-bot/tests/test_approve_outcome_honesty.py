@@ -89,7 +89,7 @@ class _Broker:
     def get_open_position(self, sym=None):
         return None
 
-    def place_order(self, side, units, sym, sl=None, tp=None):
+    def place_order(self, side, units, sym, sl=None, tp=None, client_order_id=None):
         self.calls.append((side, units, sym, sl, tp))
         if self.status == "FILLED":
             return {"orderId": "o1", "status": "FILLED", "fillPrice": 1.0930}

@@ -241,7 +241,7 @@ print("\n[7] an order authorised before the stop is not sent after it")
 # broker is touched. Asserted on the source of the loop, because the loop is a
 # thread that needs a live broker to drive; the helper it calls is behavioural.
 ul = open(os.path.join(ROOT, "apex", "user_loop.py")).read()
-site = ul.index("broker.place_order(action, units, symbol, sl=sl_price, tp=tp_price)")
+site = ul.index("broker.place_order(action, units, symbol, sl=sl_price, tp=tp_price, client_order_id=_rid)")
 before = ul[:site]
 guard = before.rindex("if _stop_requested(user_id):")
 anchor = before.rindex("_decision, _rid = gates.authorize_order(")

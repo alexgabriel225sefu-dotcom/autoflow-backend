@@ -126,7 +126,7 @@ class Broker:
     def get_open_position(self, sym=None):
         return None
 
-    def place_order(self, side, units, sym, sl=None, tp=None):
+    def place_order(self, side, units, sym, sl=None, tp=None, client_order_id=None):
         self.orders.append((side, units, sym))
         return {"orderId": "o1", "status": "FILLED", "fillPrice": 1.0930}
 

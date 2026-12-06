@@ -65,11 +65,11 @@ class _MT5LikeBroker:
     def get_open_position(self, sym=None):
         return None
 
-    def place_order(self, side, units, sym, sl=None, tp=None):
+    def place_order(self, side, units, sym, sl=None, tp=None, client_order_id=None):
         self.calls.append(("place", side, units, sym, sl, tp))
         return {"status": "QUEUED"}
 
-    def close_position(self, sym):
+    def close_position(self, sym, client_order_id=None):
         self.calls.append(("close", sym))
         return {"status": "QUEUED"}
 

@@ -1911,7 +1911,7 @@ def _authorized_close(user_id, user, broker, symbol, position, origin):
         print(f"[UserLoop:{user_id}] {origin} close of {symbol} refused by the "
               f"gate: {decision.reason} — position left open and still managed")
         return None, False
-    return broker.close_position(symbol), True
+    return broker.close_position(symbol, client_order_id=rid), True
 
 
 def _loop(user_id, alert_fn, gen=None):
@@ -3311,7 +3311,7 @@ def _loop(user_id, alert_fn, gen=None):
                         exit_price = price
                         _close_res = None
                         try:
-                            _close_res = broker.close_position(symbol)
+                            _close_res = broker.close_position(symbol, client_order_id=_prid)
                             exit_price = (_close_res or {}).get("fillPrice") or price
                             if alert_fn:
                                 alert_fn(user_id, {"action": "CLOSE", "symbol": symbol,
@@ -3952,7 +3952,7 @@ def _loop(user_id, alert_fn, gen=None):
                     _nclose = None
                     if not cfg.PAPER_TRADING:
                         try:
-                            _nclose = broker.close_position(_nsym)
+                            _nclose = broker.close_position(_nsym, client_order_id=_nrid)
                         except Exception as _nce:
                             # Do NOT book a close that did not happen. The
                             # position is still live, still exposed, and the
@@ -5231,7 +5231,7 @@ def _loop(user_id, alert_fn, gen=None):
                                         "openedAt": now_str,
                                         "pending": True}) is False and _is_live_cfg(cfg):
                                     raise _IntentNotRecorded()
-                                _order_res = broker.place_order(action, units, symbol, sl=sl_price, tp=tp_price)
+                                _order_res = broker.place_order(action, units, symbol, sl=sl_price, tp=tp_price, client_order_id=_rid)
                                 ledger.record(_rid, _order_res)
                             except _StopBeforeSend:
                                 order_ok = False
@@ -6304,7 +6304,8 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
         return {"ok": False, "error": "SNAPSHOT_UNAVAILABLE",
                 "side": side, "symbol": sym}
     try:
-        _res = broker.place_order(side, units, sym, sl=sl_price, tp=tp_price)
+        _res = broker.place_order(side, units, sym, sl=sl_price, tp=tp_price,
+                                   client_order_id=_rid)
         ledger.record(_rid, _res)
     except Exception as e:
         # The idempotency claim STANDS. It was taken before the broker was
@@ -6513,7 +6514,7 @@ def force_close(user_id, origin="manual", emergency=False):
         price = 0.0
 
     try:
-        _close_res = broker.close_position(sym)
+        _close_res = broker.close_position(sym, client_order_id=_close_rid)
     except Exception as e:
         # The claim STANDS. A close that raised may still have reached the
         # broker, and retrying it seconds later can close a position that was
@@ -6669,7 +6670,7 @@ def force_close_all(user_id):
                            "gate": _d.reason})
             continue
         try:
-            res = broker.close_position(sym) or {}
+            res = broker.close_position(sym, client_order_id=_rid) or {}
         except Exception as e:
             # The claim STANDS — same rule as force_close(). A close that raised
             # may still have reached the broker, and retrying it can close a

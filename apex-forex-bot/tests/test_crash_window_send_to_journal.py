@@ -145,7 +145,7 @@ class Broker:
     def get_open_position(self, sym=None):
         return dict(self.position) if self.position else None
 
-    def place_order(self, side, units, sym, sl=None, tp=None):
+    def place_order(self, side, units, sym, sl=None, tp=None, client_order_id=None):
         self.orders.append((side, units, sym, sl, tp))
         self.position = {"symbol": sym, "side": side, "units": units,
                          "entryPrice": 1.0930, "stopLoss": sl, "takeProfit": tp,
@@ -298,7 +298,7 @@ try:
     STORE.users[USER] = {"id": USER, "paper": True, "open_position_snapshot": dict(PREV)}
 
     class Rejecting(Broker):
-        def place_order(self, side, units, sym, sl=None, tp=None):
+        def place_order(self, side, units, sym, sl=None, tp=None, client_order_id=None):
             self.orders.append((side, units, sym, sl, tp))
             raise RuntimeError("order rejected: invalid volume")
 
@@ -315,7 +315,7 @@ try:
     STORE.users[USER] = {"id": USER, "paper": True, "open_position_snapshot": dict(PREV)}
 
     class TimedOut(Broker):
-        def place_order(self, side, units, sym, sl=None, tp=None):
+        def place_order(self, side, units, sym, sl=None, tp=None, client_order_id=None):
             self.orders.append((side, units, sym, sl, tp))
             raise RuntimeError("connection timed out")
 
@@ -331,7 +331,7 @@ try:
     STORE.users[USER] = {"id": USER, "paper": True, "open_position_snapshot": dict(PREV)}
 
     class SafetyClosed(Broker):
-        def place_order(self, side, units, sym, sl=None, tp=None):
+        def place_order(self, side, units, sym, sl=None, tp=None, client_order_id=None):
             self.orders.append((side, units, sym, sl, tp))
             return {"orderId": "o9", "status": "SAFETY_CLOSED", "fillPrice": 1.093,
                     "exitFillPrice": 1.0929, "reason": "no stop accepted"}
