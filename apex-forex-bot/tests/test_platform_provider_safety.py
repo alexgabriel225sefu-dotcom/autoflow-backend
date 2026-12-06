@@ -312,7 +312,9 @@ if os.path.isdir(web):
                 text = io.open(path, encoding="utf-8").read().lower()
             except UnicodeDecodeError:
                 continue
-            if "mt4" not in text and "mt5" not in text:
+            has_mt4 = "mt4" in text
+            has_mt5 = "mt5" in text
+            if not has_mt4 and not has_mt5:
                 continue
             rel = os.path.relpath(path, web)
             # Tests are not UI. This check is about what a CLIENT can read,
@@ -337,9 +339,18 @@ if os.path.isdir(web):
                 hits.append(f"{rel} (names MetaTrader without saying what "
                             f"IS supported)")
                 continue
-            hits.append(rel)
-    check("nor does the web UI claim MT4/MT5 anywhere", not hits,
-          ", ".join(sorted(hits)))
+            # "mt5" stopped being a synonym for "unsupported" the same day it
+            # did in api.py, above: the owner (2026-12) asked for a real
+            # client-facing /connect/mt5 page onto the ApexBridge EA bridge,
+            # with its own tests (web/src/app/(app)/connect/mt5/page.test.tsx,
+            # web/src/app/(app)/accounts/page.test.tsx). A page that legitimately
+            # ships MT5 is not a hit; a page that still mentions MT4, which has
+            # no shipped feature anywhere, still is.
+            if has_mt4:
+                hits.append(rel)
+    check("nor does the web UI claim MT4 anywhere (mt5 now has a real, "
+          "separately-tested client feature; mt4 still has none)",
+          not hits, ", ".join(sorted(hits)))
 
 print("\n" + "=" * 62)
 if failures:
