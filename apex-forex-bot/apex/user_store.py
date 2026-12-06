@@ -140,7 +140,9 @@ if _fernet is None:
             f"is refused. Generate one with:\n"
             f"    python3 -c \"from cryptography.fernet import Fernet; "
             f"print(Fernet.generate_key().decode())\"\n"
-            f"and set TOKEN_ENCRYPTION_KEY. For local development only, set "
+            f"and set TOKEN_ENCRYPTION_KEY. A LICENSE_KEY is not an encryption "
+            f"key. For a licensed container upgrade see docs/CTRADER_CONTAINER_MIGRATION.md. "
+            f"For local development only, set "
             f"ALLOW_PLAINTEXT_DEV_STORAGE=true together with APP_ENV=dev."
         )
 
@@ -459,6 +461,8 @@ if not _USE_REDIS and not _local_backend_allowed():
         "development environment, so startup is refused.\n"
         f"  REDIS_URL configured: {bool(_REDIS_URL)}\n"
         f"  Upstash configured:   {bool(_UPD_URL and _UPD_TOKEN)}\n"
+        "A LICENSE_KEY does not provision Redis. For licensed container upgrades "
+        "see docs/CTRADER_CONTAINER_MIGRATION.md.\n"
         "A local JSON store cannot be shared between instances: entitlement, "
         "ownership and order idempotency would each be per-container, which is "
         "worse than having none of them. Fix the backend, or for local "

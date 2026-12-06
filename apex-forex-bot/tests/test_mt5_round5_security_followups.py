@@ -170,9 +170,9 @@ try:
     import apex.user_loop as _ul
     ul_src = Path(_ul.__file__).read_text()
     for marker, label in (
-            ("_mt5_close_args(broker, pos)", "gated close and emergency sweep"),
-            ("_mt5_close_args(broker, open_pos)", "protective-stop close"),
-            ("_mt5_close_args(broker, _np)", "news-exit close"),
+            ("_mt5_close_args(broker, position)", "gated automatic close"),
+            ("broker, symbol, open_pos, _prid", "protective-stop close"),
+            ("broker, _nsym, _np, _nrid", "news-exit close"),
             ("_mt5_decision_args(broker, _signal_intent)", "autonomous open"),
             ("_mt5_decision_args(broker, intent_id)", "manual open"),
             ("_mt5_close_args(broker, open_pos, intent_id)", "manual close"),

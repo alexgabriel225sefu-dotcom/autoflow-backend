@@ -43,7 +43,7 @@ with patch.object(bridge.time, "time", side_effect=lambda: clock[0]):
     assert result[0] == 409 and result[1].startswith("ERR=session_conflict")
     assert sync("session-b")[1].startswith("ERR=session_conflict")
     assert sync(None, f"ACK={cmd}|NOT_SEEN|0\n")[1].startswith("ERR=upgrade_required")
-    assert user_store.load(uid)["active"] and bridge._outcome_for(cmd) is None
+    assert user_store.load(uid)["active"] and bridge._outcome_for(uid, cmd) is None
 
     # Restarting the API does not lose the lease, and exact expiry does not
     # erase even an expired delivery whose outcome is unknown.
@@ -57,7 +57,7 @@ with patch.object(bridge.time, "time", side_effect=lambda: clock[0]):
     assert sync("session-b")[1].startswith("ERR=session_reconciliation_required")
     assert f"CHECK={cmd}" in sync("session-a")[1]
     assert sync("session-a", f"ACK={cmd}|FILLED|1.10|7\n")[0] == 200
-    assert bridge._outcome_for(cmd) == "FILLED"
+    assert bridge._outcome_for(uid, cmd) == "FILLED"
     assert sync("session-b")[1].startswith("ERR=session_conflict")
     clock[0] += bridge.SESSION_LEASE_SECONDS
     assert sync("session-b") == (200, "OK\n")

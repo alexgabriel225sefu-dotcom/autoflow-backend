@@ -261,12 +261,12 @@ class SessionConflict(RuntimeError):
     pass
 
 
-def _check_session(queue, lease, session, now):
+def _check_session(user_id, queue, lease, session, now):
     if lease.get("session") == session:
         return
     if lease and lease["expires"] > now:
         raise SessionConflict("session_conflict|another EA session holds this installation")
-    if any(_ever_delivered(cmd) and not _outcome_for(cmd["id"]) for cmd in queue):
+    if any(_ever_delivered(cmd) and not _outcome_for(user_id, cmd["id"]) for cmd in queue):
         raise SessionConflict("session_reconciliation_required|previous delivery still has no confirmed outcome")
 
 
@@ -280,7 +280,7 @@ def _cas_queue(user_id, mutate, generation=None, *, session=None):
             return [], False
         if session is not None:
             now = time.time()
-            _check_session(current, lease, session, now)
+            _check_session(user_id, current, lease, session, now)
             lease = {"session": session, "expires": now + SESSION_LEASE_SECONDS}
         new_list = mutate(current)
         state = {"commands": new_list, "lease": lease} if lease else new_list
@@ -306,7 +306,7 @@ def _require_empty_queue(user_id, rec):
     queue, _ = _load_durable_queue(user_id, rec.get("mt5_generation", ""))
     if queue is None:
         raise user_store.StoreUnavailable("could not confirm MT5 queue is empty")
-    if any(not _outcome_for(c["id"]) and (not c.get("refused") or _ever_delivered(c))
+    if any(not _outcome_for(user_id, c["id"]) and (not c.get("refused") or _ever_delivered(c))
            for c in queue):
         raise PendingCommands("reconcile pending MT5 commands before changing the secret")
 
@@ -315,13 +315,31 @@ class PendingCommands(RuntimeError):
     pass
 
 
+# Stay within the exact integer range of JSON/JavaScript and MetaTrader
+# globals, above the entire deployed millisecond-ID range.
+_NEW_ID_BASE = 1 << 52
+
+
 def _new_command_id() -> int:
-    """A command id unique enough across processes without a shared atomic
-    counter: user_store.incr() is TTL/rate-limit shaped (it resets), not a
-    permanent sequence, so it is the wrong primitive here. Millisecond
-    epoch, times 1000, plus a random 0-999 suffix: two instances would need
-    the exact same millisecond AND the same suffix to collide."""
-    return int(time.time() * 1000) * 1000 + secrets.randbelow(1000)
+    for _ in range(5):
+        candidate = _NEW_ID_BASE + secrets.randbelow(_NEW_ID_BASE)
+        key = f"mt5cmdid:{candidate}"
+        if user_store._USE_REDIS:
+            written = user_store.set_blob_nx(key, "reserved")
+            if written:
+                return candidate
+            if written is None and _store.read_raw(key) is None:
+                raise user_store.StoreUnavailable("MT5 command ID store unreachable")
+        else:
+            # The dev store is single-process, but exclusive creation also
+            # guards against a concurrent process using the same data dir.
+            try:
+                with open(_store._local_path(key), "x") as reservation:
+                    reservation.write("reserved")
+                return candidate
+            except FileExistsError:
+                continue
+    raise user_store.StoreUnavailable("MT5 command ID collision: reservation attempts exhausted")
 
 
 def _open_intent_key(user_id, side, units, instrument, sl, tp) -> str:
@@ -355,11 +373,37 @@ def _intent_store_key(user_id, intent_key) -> str:
     return f"mt5intent:{user_id}:{intent_key}"
 
 
-def _outcome_key(cmd_id) -> str:
-    return f"mt5cmdoutcome:{cmd_id}"
+def _command_scope_key(user_id, cmd_id):
+    return f"mt5cmdscope:{user_id}:{cmd_id}"
 
 
-def record_outcome(cmd_id, outcome: str, *, price=None, ticket=None):
+def _scope_digest(generation, command):
+    return hashlib.sha256(json.dumps([
+        generation, command.get("login"), command.get("server"),
+        command.get("decision_id"), command.get("intent_key"),
+    ]).encode()).hexdigest()
+
+
+def _register_scope(user_id, generation, command):
+    key = _command_scope_key(user_id, command["id"])
+    scope = _scope_digest(generation, command)
+    existing = _store.read_raw(key)
+    if existing is None:
+        if user_store._USE_REDIS:
+            user_store.set_blob_nx(key, scope)
+        else:
+            _store.write_raw(key, scope)
+        existing = _store.read_raw(key)
+    if existing != scope:
+        raise user_store.StoreUnavailable("MT5 command ID collision or unconfirmed account scope")
+
+
+def _outcome_key(user_id, cmd_id):
+    scope = _store.read_raw(_command_scope_key(user_id, cmd_id))
+    return f"mt5cmdoutcome:{user_id}:{scope}:{cmd_id}" if scope else None
+
+
+def record_outcome(user_id, cmd_id, outcome: str, *, price=None, ticket=None):
     """Durably record that `cmd_id` has reached a CONFIRMED terminal
     outcome — the EA executed it (any ack other than UNCERTAIN or a
     WRONG_SYMBOL/WRONG_POSITION redelivery reset), the EA explicitly
@@ -394,10 +438,13 @@ def record_outcome(cmd_id, outcome: str, *, price=None, ticket=None):
     7's second finding): the outcome record does not depend on that
     queue write succeeding at all.
     """
-    key = _outcome_key(cmd_id)
+    key = _outcome_key(user_id, cmd_id)
+    if key is None:
+        raise user_store.StoreUnavailable("MT5 command scope is missing")
+    result = {"status": outcome, "confirmedAt": time.time()}
     if price or ticket:
-        outcome = json.dumps({"status": outcome, "fillPrice": price,
-                              "ticket": ticket})
+        result.update({"fillPrice": price, "ticket": ticket})
+    outcome = json.dumps(result)
     if user_store._USE_REDIS:
         if not user_store.set_blob(key, outcome):
             raise user_store.StoreUnavailable(
@@ -406,18 +453,21 @@ def record_outcome(cmd_id, outcome: str, *, price=None, ticket=None):
     _store.write_raw(key, outcome)
 
 
-def _outcome_for(cmd_id):
-    raw = _store.read_raw(_outcome_key(cmd_id))
+def _outcome_for(user_id, cmd_id):
+    key = _outcome_key(user_id, cmd_id)
+    raw = _store.read_raw(key) if key else None
     if raw and raw.startswith("{"):
         return json.loads(raw)["status"]
     return raw
 
 
-def _intent_result(cmd_id):
-    raw = _store.read_raw(_outcome_key(cmd_id))
+def _intent_result(user_id, cmd_id):
+    key = _outcome_key(user_id, cmd_id)
+    raw = _store.read_raw(key) if key else None
     if not raw:
         return None
     outcome = json.loads(raw) if raw.startswith("{") else {"status": raw}
+    outcome.pop("confirmedAt", None)
     return {**outcome, "orderId": int(cmd_id), "replayed": True}
 
 
@@ -442,8 +492,27 @@ def _decision_key(user_id, intent_id):
 
 def read_decision(user_id, intent_id):
     """Return the assigned ID and terminal result, even after a broker switch."""
-    cmd_id = _store.read_raw(_decision_key(user_id, intent_id))
-    return (cmd_id, _intent_result(cmd_id)) if cmd_id else (None, None)
+    key = _decision_key(user_id, intent_id)
+    cmd_id = _store.read_raw(key)
+    if not cmd_id:
+        return None, None
+    scope = _store.read_raw(_command_scope_key(user_id, cmd_id))
+    if scope is not None:
+        raw = _store.read_raw(key + ":command")
+        if not raw:
+            raise user_store.StoreUnavailable("MT5 decision account scope could not be verified")
+        saved = json.loads(raw)
+        if scope != _scope_digest(saved["generation"], saved["command"]):
+            raise user_store.StoreUnavailable("MT5 command ID collision in decision scope")
+    outcome = _intent_result(user_id, cmd_id)
+    if outcome is None and int(cmd_id) < _NEW_ID_BASE:
+        # Legacy outcomes were global and cannot be attributed safely.
+        # A queued ID can still be reconciled by an ACK in its own scope.
+        queue, _ = _load_durable_queue(user_id)
+        if not any(row["id"] == int(cmd_id) for row in queue or ()):
+            outcome = {"status": "LEGACY_OUTCOME_UNVERIFIED", "orderId": int(cmd_id),
+                       "replayed": True}
+    return cmd_id, outcome
 
 
 def _remember_decision(user_id, intent_id, generation, command):
@@ -477,13 +546,13 @@ def _remember_decision(user_id, intent_id, generation, command):
 _STABLE_ID_ATTEMPTS = 5
 
 
-def _live_mapping(key):
+def _live_mapping(user_id, key):
     """Read the intent->id mapping at `key` and say whether it is still
     LIVE (exists, and its id has no recorded outcome yet) — the only
     condition under which it is safe to hand back without writing
     anything. Returns (raw_value_or_None, is_live)."""
     existing = _store.read_raw(key)
-    if existing and not _outcome_for(existing):
+    if existing and not _outcome_for(user_id, existing):
         return existing, True
     return existing, False
 
@@ -509,7 +578,7 @@ def _stable_command_id(user_id, intent_key, *, durable_decision=False) -> int:
     key = (_decision_key(user_id, intent_key) if durable_decision
            else _intent_store_key(user_id, intent_key))
     for _ in range(_STABLE_ID_ATTEMPTS):
-        existing, live = _live_mapping(key)
+        existing, live = _live_mapping(user_id, key)
         if live or (durable_decision and existing is not None):
             try:
                 return int(existing)
@@ -858,7 +927,7 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
             queue, lease, _ = _load_queue_state(user_id, generation)
             if queue is None:
                 return 503, "ERR=queue_unavailable"
-            _check_session(queue, lease, session, time.time())
+            _check_session(user_id, queue, lease, session, time.time())
         except SessionConflict as exc:
             return 409, f"ERR={exc}"
         except user_store.StoreUnavailable:
@@ -956,8 +1025,6 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
             except ValueError:
                 pass
 
-        st["last_sync"] = time.time()
-
         acknowledged = _parse_acks(acks)
         now = int(time.time())
         active_login = rec.get("mt5_active_login")
@@ -970,9 +1037,11 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
 
         def reconcile(queue):
             nonlocal account_refused
+            for cmd in queue:
+                _register_scope(user_id, generation, cmd)
             # A confirmed outcome is authoritative even when the process
             # stopped before removing this row or its queue CAS failed.
-            queue = [cmd for cmd in queue if not _outcome_for(cmd["id"])]
+            queue = [cmd for cmd in queue if not _outcome_for(user_id, cmd["id"])]
             account_refused = any(
                 (_ever_delivered(cmd) and acknowledged.get(cmd["id"], (None,))[0]
                  in ("MT5_ACCOUNT_REFUSED", "UNCERTAIN"))
@@ -1005,11 +1074,11 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                     # docstring for why that is what makes this survive a
                     # lost CAS confirmation (Codex round 7's 2nd finding).
                     if len(ack) > 2:
-                        record_outcome(command_id, ack[0], price=ack[1], ticket=ack[2])
+                        record_outcome(user_id, command_id, ack[0], price=ack[1], ticket=ack[2])
                     elif ack[1]:
-                        record_outcome(command_id, ack[0], price=ack[1])
+                        record_outcome(user_id, command_id, ack[0], price=ack[1])
                     else:
-                        record_outcome(command_id, ack[0])
+                        record_outcome(user_id, command_id, ack[0])
                     continue
                 expires = _cmd_expires_at(cmd["line"])
                 if (not _ever_delivered(cmd) and not cmd.get("refused")
@@ -1017,7 +1086,7 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                     refused[command_id] = ("EXPIRED", 0)
                     # Never delivered at all — provably never reached the
                     # EA, so this id's fate is fully known. Safe to record.
-                    record_outcome(command_id, "EXPIRED")
+                    record_outcome(user_id, command_id, "EXPIRED")
                     continue
                 if not allow_dispatch or account_refused:
                     refused[command_id] = ("MT5_ACCOUNT_REFUSED", 0)
@@ -1047,7 +1116,7 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                         # the id already "in queue" and reports QUEUED for
                         # an order that will never be sent. Safe to record
                         # and drop, same as EXPIRED.
-                        record_outcome(command_id, "MT5_ACCOUNT_REFUSED")
+                        record_outcome(user_id, command_id, "MT5_ACCOUNT_REFUSED")
                     continue
                 if cmd.get("engine_order") and rec.get("active") is False:
                     refused[command_id] = ("STOP_REQUESTED", 0)
@@ -1058,7 +1127,7 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                     else:
                         # Same reasoning as the undelivered MT5_ACCOUNT_
                         # REFUSED case just above.
-                        record_outcome(command_id, "STOP_REQUESTED")
+                        record_outcome(user_id, command_id, "STOP_REQUESTED")
                     continue
                 # A delivered command that is simply expired with no ack at
                 # all is NOT treated as resolved here — Codex round 5: the
@@ -1075,7 +1144,7 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                 # arriving as an ack is handled by the generic branch above
                 # (acknowledged.get(...) at the top of this loop) exactly
                 # like any other terminal ack — no special case needed here.
-                if cmd.get("refused") or expires is None or now > expires:
+                if cmd["id"] < _NEW_ID_BASE or cmd.get("refused") or expires is None or now > expires:
                     result.append(cmd)
                     continue
                 if (cmd.get("symbol") and _normalize_symbol(cmd.get("symbol"))
@@ -1101,6 +1170,7 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
             return 503, "ERR=queue_unavailable"
         if not saved:
             return 503, "ERR=queue_unavailable"
+        st["last_sync"] = time.time()
         st["commands"] = queue
         st["acks"] = {**st["acks"], **refused}
         _by_user[user_id] = st
@@ -1126,8 +1196,9 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                 return 409, "ERR=session_conflict|session lease is no longer current"
             now = int(response_time)
             out += "".join(f"CMD={cmd['line']}\n" for cmd in queue
-                           if cmd.get("delivered") and not cmd.get("refused")
-                           and not _outcome_for(cmd["id"])
+                           if cmd["id"] >= _NEW_ID_BASE
+                           and cmd.get("delivered") and not cmd.get("refused")
+                           and not _outcome_for(user_id, cmd["id"])
                            and cmd.get("login") == login
                            and cmd.get("server") == server
                            and (not cmd.get("symbol")
@@ -1145,7 +1216,7 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
             # eligible for the CMD= filter above either way (the `>= now`
             # check), so asking about it here can never race a delivery.
             out += "".join(f"CHECK={cmd['id']}\n" for cmd in queue
-                           if _ever_delivered(cmd) and not _outcome_for(cmd["id"])
+                           if _ever_delivered(cmd) and not _outcome_for(user_id, cmd["id"])
                            and cmd.get("login") == login and cmd.get("server") == server
                            and (_cmd_expires_at(cmd["line"]) or 0) < now)
         unsafe = not allow_dispatch or account_refused
@@ -1425,15 +1496,42 @@ class MT5Broker:
     def decision_result(self, intent_id):
         return read_decision(self.user_id, intent_id)[1]
 
+    def close_pending(self, ticket):
+        queue, _ = _load_durable_queue(self.user_id, self.generation)
+        if queue is None:
+            raise user_store.StoreUnavailable("MT5 command queue unavailable")
+        target = ["CLOSE", str(ticket), self.login, self.server]
+        return any(_decision_terms(cmd) == target
+                   and not _outcome_for(self.user_id, cmd["id"]) for cmd in queue)
+
+    def _auto_close_intent(self, st, ticket):
+        account = [st["generation"], st["login"], st["server"], ticket]
+        target = hashlib.sha256(json.dumps(account).encode()).hexdigest()
+        intent = f"auto-close:{target}"
+        while True:
+            key = _decision_key(self.user_id, intent)
+            cmd_id = _store.read_raw(key)
+            outcome_key = _outcome_key(self.user_id, cmd_id) if cmd_id else None
+            raw = _store.read_raw(outcome_key) if outcome_key else None
+            if raw is None:
+                return intent, None
+            outcome = json.loads(raw)
+            status = outcome["status"]
+            if status == "CLOSED" or st["last_sync"] < outcome["confirmedAt"]:
+                return intent, {"status": status, "orderId": int(cmd_id), "replayed": True}
+            # The post-outcome account snapshot still shows this exact
+            # ticket. Its remaining volume is now a new close decision.
+            intent = f"auto-close:{target}:{cmd_id}"
+
     def close_position(self, instrument=None, client_order_id=None, *, intent_id=None,
-                       expected_ticket=None, expected_account=None):
+                       expected_ticket=None, expected_account=None, automated=False):
         return self.place_order("CLOSE", 0, instrument, client_order_id=client_order_id,
                                 intent_id=intent_id, expected_ticket=expected_ticket,
-                                expected_account=expected_account)
+                                expected_account=expected_account, automated=automated)
 
     def place_order(self, side, units, instrument=None, sl=None, tp=None,
                      client_order_id=None, *, intent_id=None, expected_ticket=None,
-                     expected_account=None):
+                     expected_account=None, automated=False):
         # client_order_id is accepted for backward-compatible call-site
         # shape (user_loop.py's real callers still pass one) but no
         # longer determines the MT5 command id on its own — Codex round 6:
@@ -1455,10 +1553,10 @@ class MT5Broker:
                 if previous is not None:
                     return previous
             return self._enqueue_order(side, units, instrument, sl, tp, intent_id,
-                                       expected_ticket, expected_account)
+                                       expected_ticket, expected_account, automated)
 
     def _enqueue_order(self, side, units, instrument, sl, tp, intent_id=None,
-                       expected_ticket=None, expected_account=None):
+                       expected_ticket=None, expected_account=None, automated=False):
         self._check_symbol(instrument)
         expires_at = int(time.time()) + COMMAND_TTL_S
         with _lock:
@@ -1500,6 +1598,10 @@ class MT5Broker:
                     raise RuntimeError("MT5 close requires a known position ticket")
                 if expected_ticket is not None and str(ticket) != str(expected_ticket):
                     raise RuntimeError("MT5 close decision no longer matches the position ticket")
+                if automated:
+                    intent_id, previous = self._auto_close_intent(st, ticket)
+                    if previous is not None:
+                        return previous
                 intent_key = _close_intent_key(self.user_id, ticket)
                 cmd_id = _stable_command_id(
                     self.user_id, intent_id if intent_id is not None else intent_key,
@@ -1551,6 +1653,8 @@ class MT5Broker:
             if intent_id is not None:
                 new_cmd = _remember_decision(self.user_id, intent_id, generation, new_cmd)
 
+            _register_scope(self.user_id, generation, new_cmd)
+
             def _append_if_absent(cur, _id=cmd_id, _cmd=new_cmd):
                 # Guards against _cas_queue's OWN retry loop duplicating
                 # this append: if the first CAS attempt actually wrote the
@@ -1563,10 +1667,21 @@ class MT5Broker:
                 # attempt, for the same reason: _stable_command_id() makes
                 # cmd_id identical across every retry of one intent, not
                 # just within one process's CAS loop.
-                if _outcome_for(_id):
+                if _outcome_for(self.user_id, _id):
                     raise user_store.StoreUnavailable("MT5 command resolved during enqueue")
-                if any(c.get("id") == _id for c in cur):
+                for existing in cur:
+                    if existing.get("id") != _id:
+                        continue
+                    if (existing.get("decision_id") != _cmd.get("decision_id")
+                            or existing.get("intent_key") != _cmd.get("intent_key")
+                            or _decision_terms(existing) != _decision_terms(_cmd)):
+                        raise user_store.StoreUnavailable("MT5 command ID collision in queue")
                     return cur
+                if side == "CLOSE":
+                    for existing in cur:
+                        if (_decision_terms(existing) == ["CLOSE", str(ticket), login, server]
+                                and not _outcome_for(self.user_id, existing["id"])):
+                            raise RuntimeError("MT5_CLOSE_PENDING: this ticket already has an unresolved close")
                 return cur + [_cmd]
 
             # Always the durable path, never a branch on whether one is

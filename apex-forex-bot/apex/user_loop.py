@@ -1894,7 +1894,26 @@ def _mt5_close_args(broker, position, intent_id=None):
     ticket = (position or {}).get("positionId") or (position or {}).get("ticket")
     if not ticket:
         raise ValueError("MT5 close requires the decision's position ticket")
-    return {"intent_id": intent_id or f"close:{ticket}", "expected_ticket": str(ticket)}
+    return {"intent_id": intent_id, "expected_ticket": str(ticket),
+            **({"automated": True} if intent_id is None else {})}
+
+
+def _read_tracked_position(broker, symbol, tracked):
+    current = broker.get_open_position(symbol)
+    if tracked and hasattr(broker, "close_pending"):
+        ticket = tracked.get("positionId")
+        if ticket and str((current or {}).get("positionId")) != str(ticket):
+            if broker.close_pending(ticket):
+                raise RuntimeError("waiting for MT5 to confirm the tracked close")
+    return current
+
+
+def _automatic_close_result(broker, symbol, position, rid):
+    result = broker.close_position(
+        symbol, client_order_id=rid, **_mt5_close_args(broker, position))
+    # MT5 closes are accounted for by the normal broker snapshot/deal
+    # reconciliation, never by assuming this submission flattened a position.
+    return result, None if hasattr(broker, "decision_result") else True
 
 
 def _authorized_close(user_id, user, broker, symbol, position, origin):
@@ -1925,8 +1944,7 @@ def _authorized_close(user_id, user, broker, symbol, position, origin):
         print(f"[UserLoop:{user_id}] {origin} close of {symbol} refused by the "
               f"gate: {decision.reason} — position left open and still managed")
         return None, False
-    return broker.close_position(
-        symbol, client_order_id=rid, **_mt5_close_args(broker, pos)), True
+    return _automatic_close_result(broker, symbol, pos, rid)
 
 
 def _loop(user_id, alert_fn, gen=None):
@@ -2230,7 +2248,7 @@ def _loop(user_id, alert_fn, gen=None):
             # on the very next tick.
             for _attempt in range(3):
                 try:
-                    _live = broker.get_open_position(_snap["symbol"])
+                    _live = _read_tracked_position(broker, _snap["symbol"], _snap)
                     _got_answer = True
                     break
                 except Exception as e:
@@ -2654,6 +2672,13 @@ def _loop(user_id, alert_fn, gen=None):
                 try:
                     all_positions = broker.get_all_positions()
                     open_syms = {_nrm(p["symbol"]) for p in all_positions}
+                    if hasattr(broker, "close_pending"):
+                        # Keep an absent non-focused ticket in the tracked set
+                        # until its pending close is resolved, too.
+                        for missing in prev_open_syms - open_syms:
+                            ticket = pos_details.get(missing, {}).get("positionId")
+                            if ticket and broker.close_pending(ticket):
+                                open_syms.add(missing)
                     open_exposure = [forex.usd_exposure(p["symbol"], p["side"]) for p in all_positions]
                     # Remember each position's details so we can compute realized
                     # P&L when it later closes at the broker (multi-position).
@@ -3016,7 +3041,7 @@ def _loop(user_id, alert_fn, gen=None):
                     # is managed here. Other open positions ride their broker
                     # SL/TP. In single-position mode (maxpos 1) fall back to
                     # whatever symbol currently holds the one position.
-                    open_pos = broker.get_open_position(symbol)
+                    open_pos = _read_tracked_position(broker, symbol, prev_pos)
                     # The broker's dict has no idea why we took this trade.
                     # Put the decision snapshot back before anything reads it,
                     # or it is lost for good the moment the position closes.
@@ -3326,15 +3351,18 @@ def _loop(user_id, alert_fn, gen=None):
                         exit_price = price
                         _close_res = None
                         try:
-                            _close_res = broker.close_position(symbol, client_order_id=_prid,
-                                                               **_mt5_close_args(broker, open_pos))
+                            _close_res, _protective_closed = _automatic_close_result(
+                                broker, symbol, open_pos, _prid)
+                            breached = _protective_closed is True
                             exit_price = (_close_res or {}).get("fillPrice") or price
-                            if alert_fn:
+                            if breached and alert_fn:
                                 alert_fn(user_id, {"action": "CLOSE", "symbol": symbol,
                                                    "price": exit_price,
                                                    "reasoning": "🛡 Protective stop — price crossed the stop level; closed at market"})
                         except Exception as e:
                             print(f"[UserLoop:{user_id}] protective close failed: {e}")
+                            breached = False
+                    if breached:
                         units_ = open_pos.get("units") or open_pos.get("quantity", 1000)
                         gross = forex.pnl_usd(side_, open_pos["entryPrice"], exit_price, units_, symbol)
                         pv = forex.pip_value_per_unit(symbol, exit_price)
@@ -3785,6 +3813,8 @@ def _loop(user_id, alert_fn, gen=None):
                             _close_res, _wk_ok = _authorized_close(
                                 user_id, user, broker, _wsym, _wp,
                                 "weekend_flatten")
+                            if _wk_ok is None:
+                                continue
                             if not _wk_ok:
                                 _wk_failed.add(_wsym)
                                 continue
@@ -3968,8 +3998,10 @@ def _loop(user_id, alert_fn, gen=None):
                     _nclose = None
                     if not cfg.PAPER_TRADING:
                         try:
-                            _nclose = broker.close_position(_nsym, client_order_id=_nrid,
-                                                           **_mt5_close_args(broker, _np))
+                            _nclose, _news_confirmed = _automatic_close_result(
+                                broker, _nsym, _np, _nrid)
+                            if _news_confirmed is None:
+                                continue
                         except Exception as _nce:
                             # Do NOT book a close that did not happen. The
                             # position is still live, still exposed, and the
@@ -5523,12 +5555,12 @@ def _loop(user_id, alert_fn, gen=None):
                     _close_ok = False
                     print(f"[UserLoop:{user_id}] strategy exit on {symbol} "
                           f"FAILED: {_ce} — position stays open, retrying next tick")
-                if not _close_ok:
+                if _close_ok is not True:
                     # Keep managing it. The next tick tries again, and the
                     # broker-side stop is still in force meanwhile.
                     dash["openPosition"] = open_pos
                     _persist_open_snapshot(_with_initial_stop(open_pos, symbol))
-                    if alert_fn:
+                    if alert_fn and _close_ok is False:
                         alert_fn(user_id, {"action": "EXIT_FAILED", "symbol": symbol})
                 else:
                     # Use the broker's actual execution price when it gives us one —

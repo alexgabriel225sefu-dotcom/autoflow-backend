@@ -1,6 +1,7 @@
 # APEX FOREX BOT — production image
 # Build:  docker build -t apex-forex-bot .
-# Run:    docker run -e LICENSE_KEY=FORX-XXXX-XXXX-XXXX -p 3000:3000 apex-forex-bot
+# Run with a licence, a persistent Fernet key and a shared Redis backend.
+# See docs/CTRADER_CONTAINER_MIGRATION.md before upgrading an existing deployment.
 FROM python:3.12-slim
 
 # Faster, cleaner Python in containers

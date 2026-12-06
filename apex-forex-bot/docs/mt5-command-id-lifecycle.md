@@ -38,7 +38,9 @@ retain parameter-keyed deduplication for unresolved work only.
 | `mt5intent:{user}:decision:{hash}` | Immutable command ID for an explicit caller decision |
 | Same key with `:command` suffix | Immutable authorized wire command and generation |
 | `mt5cmdq:{user}:{generation}` | Queue envelope containing command rows, delivery history and the current session lease |
-| `mt5cmdoutcome:{command_id}` | Terminal status and any fill price or deal ticket reported by the EA |
+| `mt5cmdid:{command_id}` | Permanent global ID reservation, written with SET NX before assignment |
+| `mt5cmdscope:{user}:{command_id}` | Immutable digest of generation, login, broker server and intent |
+| `mt5cmdoutcome:{user}:{scope}:{command_id}` | Terminal status, confirmation time and any fill price or deal ticket |
 
 ## States and writes
 
@@ -51,7 +53,8 @@ retain parameter-keyed deduplication for unresolved work only.
    account, generation, symbol, side, size, stops or position, the request
    fails closed.
 3. **Queued.** Queue CAS appends the command if its ID is absent. A
-   duplicate append preserves the original row. **Sent** sets
+   retry of the same decision preserves the original row. A mismatched row
+   with the same ID fails explicitly. **Sent** sets
    `delivered` and `ever_delivered` in the same queue CAS before emitting
    `CMD`. This CAS also acquires or renews the installation's session
    lease. A symbol that does not match makes no delivery transition.
@@ -78,6 +81,33 @@ For rows written before `ever_delivered` existed, a persisted
 `delivered=True` is treated as evidence of delivery. The earlier
 implementation did not preserve evidence that had already been cleared
 by `WRONG_SYMBOL`.
+
+## Automated exits
+
+Strategy, protective-stop, weekend and news exits use the same per-ticket
+close path. A queued or refused close does not journal a fill or clear the
+tracked snapshot. Normal position/deal reconciliation owns the flat
+transition. It leaves the tracked position in place while a close remains
+unresolved, even if the latest snapshot has no matching position.
+
+The queue CAS rejects a second unresolved close for the same login, server
+and ticket. Retries reuse their decision ID. After a confirmed non-flat
+outcome, automation uses a new decision ID only if a fresh account snapshot
+still shows the same ticket. For a partial fill, that snapshot establishes
+that volume remains. While a different worker's snapshot predates the
+outcome, it cannot send another close.
+
+## Outcome storage cutover
+
+Drain and reconcile pending MT5 commands before upgrading API workers.
+The new worker never emits a legacy numeric ID in CMD. An old delivered
+row can still be resolved by a scoped terminal ACK or through CHECK after
+expiry. Old global outcome records are not used to authorize retries or
+infer that a queue row has finished. A retry of an old decision with no
+queue row and no proven scoped outcome receives `LEGACY_OUTCOME_UNVERIFIED`.
+Check broker history before explicitly submitting a new decision.
+Keep command ID reservations and account scopes with the queue and decision
+records in store backups. Never run old and new dispatch workers together.
 
 ## Session fencing and upgrade
 

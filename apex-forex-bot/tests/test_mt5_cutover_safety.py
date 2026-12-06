@@ -53,8 +53,8 @@ pending, _ = bridge._load_durable_queue(uid)
 assert {c["id"] for c in pending} == {opened}
 assert {c["id"] for c in pending if c["refused"]} == {opened}
 assert {c["id"] for c in pending if c.get("delivered")} == {opened}
-assert bridge._outcome_for(opened) is None
-assert bridge._outcome_for(closed) == "MT5_ACCOUNT_REFUSED"
+assert bridge._outcome_for(uid, opened) is None
+assert bridge._outcome_for(uid, closed) == "MT5_ACCOUNT_REFUSED"
 
 for change in (mt5_link.connect, mt5_link.disconnect):
     try:

@@ -42,7 +42,7 @@ user_store.update(uid, {"active": False})
 real_cas = bridge._store.replace_if_unchanged
 with patch.object(bridge._store, "replace_if_unchanged", return_value="unavailable"):
     assert sync(secret)[0] == 503
-assert bridge._outcome_for(old) == "STOP_REQUESTED"
+assert bridge._outcome_for(uid, old) == "STOP_REQUESTED"
 assert bridge._load_durable_queue(uid)[0][0]["id"] == old
 bridge._by_user.clear()
 user_store.update(uid, {"active": True})
@@ -141,12 +141,13 @@ for refusal in ("WRONG_SYMBOL", "WRONG_POSITION"):
     with patch.object(bridge.time, "time", return_value=deadline + 1):
         status, response = sync(secret)
     assert status == 200 and f"CHECK={old}\n" in response
-    assert bridge._outcome_for(old) is None
+    assert bridge._outcome_for(uid, old) is None
     assert sync(secret, f"ACK={old}|FILLED|1.10\n")[0] == 200
     assert broker.decision_result("redelivery")["status"] == "FILLED"
 
 with (patch.object(user_store, "_USE_REDIS", True),
       patch.object(bridge, "_live_mapping", return_value=(None, False)) as read,
+      patch.object(bridge, "_new_command_id", return_value=bridge._NEW_ID_BASE),
       patch.object(user_store, "set_blob_nx", return_value=None)):
     try:
         bridge._stable_command_id("outage", "intent", durable_decision=True)
@@ -156,6 +157,7 @@ with (patch.object(user_store, "_USE_REDIS", True),
         raise AssertionError("assignment did not fail closed")
 with (patch.object(user_store, "_USE_REDIS", True),
       patch.object(bridge, "_live_mapping", return_value=("42", False)) as read,
+      patch.object(bridge, "_new_command_id", return_value=bridge._NEW_ID_BASE),
       patch.object(bridge._store, "replace_if_unchanged", return_value="unavailable")):
     try:
         bridge._stable_command_id("outage", "stale")

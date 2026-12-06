@@ -180,7 +180,7 @@ try:
     with mb._lock:
         st1 = mb._state_for(U1)
     check("no outcome recorded yet for a merely-delivered command",
-          mb._outcome_for(cmd1_id) is None)
+          mb._outcome_for(U1, cmd1_id) is None)
 
     # Simulate the engine stopping while this command sits delivered
     # but unacknowledged — STOP_REQUESTED fires on the NEXT sync purely
@@ -195,7 +195,7 @@ try:
           cmd1_after)
     check("STOP_REQUESTED does NOT record a confirmed outcome — the EA "
           "may have already executed this with the ack lost",
-          mb._outcome_for(cmd1_id) is None)
+          mb._outcome_for(U1, cmd1_id) is None)
 
     # If the engine resumes and the SAME intent is asked for again
     # (e.g. after a process restart that re-derives the same signal),
@@ -225,7 +225,7 @@ try:
     check("the sync is refused at the account level",
           status == 409 and "MT5_ACCOUNT_REFUSED" in resp, (status, resp))
     check("MT5_ACCOUNT_REFUSED does NOT record a confirmed outcome either",
-          mb._outcome_for(cmd1b_id) is None)
+          mb._outcome_for(U1b, cmd1b_id) is None)
     with mb._lock:
         cmd1b_after = next(c for c in mb._state_for(U1b)["commands"]
                             if c["id"] == cmd1b_id)
@@ -279,7 +279,7 @@ try:
           "durably recorded — written unconditionally inside "
           "reconcile(), not deferred to a list that this exact race "
           "would have emptied",
-          mb._outcome_for(cmd2_id) == "FILLED", mb._outcome_for(cmd2_id))
+          mb._outcome_for(U2, cmd2_id) == "FILLED", mb._outcome_for(U2, cmd2_id))
 
     res2b = broker2.place_order("BUY", 100_000, "EURUSD", sl=1.09, tp=1.11)
     check("a genuinely new order with the SAME parameters gets a "

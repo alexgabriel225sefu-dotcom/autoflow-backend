@@ -115,13 +115,23 @@ _LOOP_LINES = LOOP_SRC.splitlines()
 _closes = [n for n in ast.walk(loop_tree)
            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
            and n.func.attr == "close_position"]
-check(f"the close sites are still found ({len(_closes)})", len(_closes) >= 4,
+check(f"the close sites are still found ({len(_closes)})", len(_closes) == 3,
       "if this drops to zero the check below passes by finding nothing")
 for call in _closes:
     fn = enclosing(loop_tree, call.lineno)
     where = fn.name if fn else "<module>"
-    if where == "_authorized_close":
-        check(f"close_position at line {call.lineno} IS the gated helper", True)
+    if where == "_automatic_close_result":
+        # Follow the helper to each actual gate, including callers inside
+        # the loop, rather than counting a broker call in two places.
+        helper_calls = sorted(
+            n.lineno for n in ast.walk(loop_tree)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+            and n.func.id == where)
+        check("all three automatic submission paths are found", len(helper_calls) == 3)
+        for line in helper_calls:
+            before = "\n".join(_LOOP_LINES[max(0, line - 36):line])
+            check(f"automatic close at line {line} clears its own gate",
+                  "authorize_close(" in before and "gates.audit(" in before)
         continue
     window = "\n".join(_LOOP_LINES[max(0, call.lineno - 46):call.lineno])
     gated = ("authorize_close" in window) or ("_authorized_close" in window)

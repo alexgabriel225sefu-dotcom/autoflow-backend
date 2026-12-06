@@ -1,5 +1,19 @@
 # Apex4Traders — handoff
 
+## MT5 pre-merge review fixes (2026-12-06)
+
+- Branch: `claude/apex4traders-platform-v1`, based on `e7c870f3`.
+- The four automatic MT5 exits defer bookkeeping to broker reconciliation.
+  A resolved non-flat attempt can be renewed on a fresh matching snapshot.
+  The queue CAS excludes parallel closes for the same ticket.
+- Command IDs are globally reserved before assignment. Outcomes are bound
+  to user, generation, account and decision. Drain before upgrading MT5 API
+  workers and consult the [lifecycle](../apex-forex-bot/docs/mt5-command-id-lifecycle.md).
+- Licensed cTrader containers still refuse unsafe startup. Follow the
+  [migration guide](../apex-forex-bot/docs/CTRADER_CONTAINER_MIGRATION.md).
+  The merge remains gated on protecting the old `latest` consumers.
+  Publish an opt-in versioned tag or pin and migrate those consumers first.
+
 ## MT5 round 11 (2026-12-06)
 
 - Branch: `claude/apex4traders-platform-v1`, based on `a7ba5b03`.

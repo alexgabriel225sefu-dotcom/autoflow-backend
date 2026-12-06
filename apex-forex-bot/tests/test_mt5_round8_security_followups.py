@@ -143,23 +143,24 @@ def sync(secret, install="inst-1", login="123456", server="broker-server-A",
 try:
     print("\n[1] record_outcome() fails closed when the durable write "
           "cannot be confirmed")
+    U1 = "r8-outcome-write-fails"
+    mb._register_scope(U1, "test-generation", {"id": 999999, "login": "1", "server": "test"})
     real_set_blob = us.set_blob
     us.set_blob = lambda k, v, ttl_s=None: False  # simulate a dropped write
     try:
         try:
-            mb.record_outcome(999999, "FILLED")
+            mb.record_outcome(U1, 999999, "FILLED")
             check("record_outcome() raises on an unconfirmed write", False)
         except us.StoreUnavailable:
             check("record_outcome() raises on an unconfirmed write", True)
     finally:
         us.set_blob = real_set_blob
     check("no outcome was actually recorded for that id",
-          mb._outcome_for(999999) is None)
+          mb._outcome_for(U1, 999999) is None)
 
     print("\n[1b] when the outcome write fails during a real sync, the "
           "WHOLE sync fails closed — the command is NOT dropped from the "
           "queue, so the EA's ack gets reprocessed on a later retry")
-    U1 = "r8-outcome-write-fails"
     secret1 = mb.generate_secret(U1)
     sync(secret1, server="broker-server-A")
     _mt5link.activate(U1)
@@ -184,7 +185,7 @@ try:
           "silently consumed without a durable record of its outcome",
           len(remaining1) == 1, remaining1)
     check("no outcome was recorded for it either",
-          mb._outcome_for(cmd1_id) is None)
+          mb._outcome_for(U1, cmd1_id) is None)
 
     # Now let the write actually succeed — the EA's retry (same ack)
     # must still resolve it correctly.
@@ -197,7 +198,7 @@ try:
                        if c["id"] == cmd1_id]
     check("now the command is gone", remaining1b == [], remaining1b)
     check("and its outcome is durably recorded",
-          mb._outcome_for(cmd1_id) == "FILLED")
+          mb._outcome_for(U1, cmd1_id) == "FILLED")
 
     print("\n[2] _stable_command_id() never returns an id it has not "
           "confirmed is durably stored — a spurious CAS 'conflict' on a "
@@ -212,7 +213,7 @@ try:
     # Resolve it so the mapping becomes STALE (has a recorded outcome) —
     # the next call for the SAME intent must replace it, which is the
     # code path this test exercises.
-    mb.record_outcome(cmd2a_id, "FILLED")
+    mb.record_outcome(U2, cmd2a_id, "FILLED")
 
     real_replace = mb._store.replace_if_unchanged
     calls = {"n": 0}
@@ -281,8 +282,8 @@ try:
           remaining3 == [], remaining3)
     check("its outcome IS recorded — provably safe, since it never "
           "reached the EA and so cannot have executed",
-          mb._outcome_for(cmd3_id) == "MT5_ACCOUNT_REFUSED",
-          mb._outcome_for(cmd3_id))
+          mb._outcome_for(U3, cmd3_id) == "MT5_ACCOUNT_REFUSED",
+          mb._outcome_for(U3, cmd3_id))
 
     print("\n[3b] a LATER, genuinely new identical order is not silently "
           "swallowed as 'already queued' — it gets a fresh id and "
@@ -316,7 +317,7 @@ try:
     check("the never-delivered, STOP_REQUESTED command is gone",
           remaining3c == [], remaining3c)
     check("its outcome is recorded as STOP_REQUESTED",
-          mb._outcome_for(cmd3c_id) == "STOP_REQUESTED")
+          mb._outcome_for(U3c, cmd3c_id) == "STOP_REQUESTED")
 
 finally:
     store.restore()
