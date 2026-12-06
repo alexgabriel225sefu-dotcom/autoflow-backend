@@ -436,6 +436,29 @@ export type CtraderStatus = {
 };
 
 /**
+ * What `mt5/status` reports — flat, matching `mt5_link.public_status`'s own
+ * shape exactly (the route spreads it into the response body directly, not
+ * nested under a key, unlike `mt5/connect`/`mt5/activate` below).
+ *
+ * `mode` is the EA's own reported account type, never guessed: `null` until
+ * a 2.10+ EA has synced at least once. `"contest"` exists on the wire
+ * (see apex/brokers/mt5_bridge.py's _MODE_MAP) but this platform has no
+ * contest-specific UI for it — it is treated exactly like an unverified
+ * mode here (not demo, not safe to activate), the same fail-closed reading
+ * `gates._platform_mode` already gives it server-side.
+ */
+export type Mt5Status = {
+  status: string;
+  provider: "mt5";
+  linked: boolean;
+  connected: boolean;
+  lastSyncAgoSec: number | null;
+  mode: "demo" | "live" | "contest" | null;
+  isCurrentBroker: boolean;
+  canActivate: boolean;
+};
+
+/**
  * The offer, as the SERVER states it. Never assembled in the browser.
  *
  * `priceMinor` is in the currency's minor unit, which is what the payment

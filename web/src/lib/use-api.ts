@@ -160,7 +160,7 @@ export function invalidate(...paths: string[]) {
 // Reloading one leaves the status strip on the account the client just left.
 // positions/orders have no account id in the path, so they keep the previous
 // account until polled.
-export const BROKER_VIEW_PATHS = ["ctrader/status", "accounts", "me", "positions", "orders", "automation"] as const;
+export const BROKER_VIEW_PATHS = ["ctrader/status", "mt5/status", "accounts", "me", "positions", "orders", "automation"] as const;
 
 export function invalidateBrokerViews() {
   invalidate(...BROKER_VIEW_PATHS);

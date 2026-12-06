@@ -71,6 +71,7 @@ export function titleFor(pathname: string): string {
   const hit = [...NAV].sort((a, b) => b.href.length - a.href.length)
     .find((n) => isActive(pathname, n.href));
   if (hit) return hit.label;
+  if (pathname.startsWith("/connect/mt5")) return "Connect MetaTrader 5";
   if (pathname.startsWith("/connect")) return "Connect cTrader";
   if (pathname.startsWith("/license")) return "Licence";
   // Not in NAV. Operator status is a server answer, so the shell adds this

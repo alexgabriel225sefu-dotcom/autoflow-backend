@@ -71,6 +71,7 @@ const EXPECTED: Record<string, "public" | "protected"> = {
   "/trade": "protected",
   "/accounts": "protected",
   "/connect": "protected",
+  "/connect/mt5": "protected",
   "/journal": "protected",
   "/license": "protected",
   "/live": "protected",

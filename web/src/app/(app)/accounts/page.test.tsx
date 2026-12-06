@@ -37,6 +37,10 @@ beforeEach(() => {
     // The type panel reads its own endpoint; an empty, connected answer keeps
     // these tests about the account list and the select action.
     "account-kinds": { ok: true, data: { status: "ok", connected: true, accounts: [], summary: { demo: 0, live: 0, unverified: 0 } } },
+    "mt5/status": { ok: true, data: {
+      status: "not_connected", provider: "mt5", linked: false, connected: false,
+      lastSyncAgoSec: null, mode: null, isCurrentBroker: false, canActivate: false,
+    } },
   };
   calls.length = 0;
 });
@@ -62,6 +66,12 @@ describe("accounts", () => {
     expect(link.getAttribute("href")).toBe("/connect");
     // The counts come from what cTrader returned, never from a guess.
     expect(screen.getByText(/2 demo\s*·\s*1 live/i)).toBeTruthy();
+  });
+
+  it("offers a MetaTrader 5 card linking to /connect/mt5", async () => {
+    await mount();
+    const link = await screen.findByRole("link", { name: /connect metatrader 5/i });
+    expect(link.getAttribute("href")).toBe("/connect/mt5");
   });
 
   it("a failed read shows the error, not an empty list", async () => {

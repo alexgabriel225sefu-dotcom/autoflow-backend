@@ -1,0 +1,116 @@
+/**
+ * The MT5 connect page is the only client-facing path to a bridge secret —
+ * get these states wrong and an owner either can't onboard the EA at all, or
+ * is invited to press "Activate" on a live account this deployment refuses
+ * to trade on.
+ */
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+let routes: Record<string, unknown> = {};
+const calls: { path: string; method?: string }[] = [];
+
+vi.mock("@/lib/api", async (orig) => ({
+  ...(await orig<typeof import("@/lib/api")>()),
+  api: vi.fn(async (path: string, init?: { method?: string }) => {
+    calls.push({ path, method: init?.method });
+    const v = routes[path];
+    return (typeof v === "function" ? v() : v)
+      ?? { ok: false, status: 404, code: "NOT_FOUND", message: "no stub" };
+  }) as never,
+}));
+
+import ConnectMt5Page from "./page";
+
+const NOT_LINKED = { ok: true, data: {
+  status: "not_connected", provider: "mt5", linked: false, connected: false,
+  lastSyncAgoSec: null, mode: null, isCurrentBroker: false, canActivate: false,
+} };
+
+const DEMO_READY = { ok: true, data: {
+  status: "ok", provider: "mt5", linked: true, connected: true,
+  lastSyncAgoSec: 4, mode: "demo", isCurrentBroker: false, canActivate: true,
+} };
+
+const LIVE_SYNCED = { ok: true, data: {
+  status: "ok", provider: "mt5", linked: true, connected: true,
+  lastSyncAgoSec: 4, mode: "live", isCurrentBroker: false, canActivate: true,
+} };
+
+const ACTIVE_DEMO = { ok: true, data: {
+  status: "ok", provider: "mt5", linked: true, connected: true,
+  lastSyncAgoSec: 4, mode: "demo", isCurrentBroker: true, canActivate: true,
+} };
+
+async function mount() {
+  await act(async () => { render(<ConnectMt5Page />); });
+  await act(async () => { await Promise.resolve(); });
+}
+
+beforeEach(() => {
+  routes = { "mt5/status": NOT_LINKED };
+  calls.length = 0;
+});
+
+describe("not linked yet", () => {
+  it("offers Step 1 to get a bridge secret", async () => {
+    await mount();
+    expect(await screen.findByText(/no mt5 bridge has been connected/i)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /generate bridge secret/i })).toBeTruthy();
+  });
+
+  it("generating a secret shows the once-only reveal and a Regenerate link", async () => {
+    routes["mt5/connect"] = { ok: true, data: { mt5: { secret: "s3cr3t-abc", provider: "mt5" } } };
+    await mount();
+    fireEvent.click(await screen.findByRole("button", { name: /generate bridge secret/i }));
+    expect(await screen.findByText("s3cr3t-abc")).toBeTruthy();
+    expect(screen.getByText(/shown only once/i)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /regenerate/i })).toBeTruthy();
+  });
+});
+
+describe("live account detected", () => {
+  it("shows the live-closed notice and keeps Activate disabled even though the server allows it", async () => {
+    routes["mt5/status"] = LIVE_SYNCED; // server canActivate: true
+    await mount();
+    expect(await screen.findByText(/live trading is closed on apex4traders/i)).toBeTruthy();
+    const activate = screen.getByRole("button", { name: /activate mt5 as my broker/i });
+    expect((activate as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe("verified demo account ready to activate", () => {
+  it("enables Activate and calls mt5/activate on click", async () => {
+    routes["mt5/status"] = DEMO_READY;
+    routes["mt5/activate"] = { ok: true, data: { mt5: { activated: true, mode: "demo" } } };
+    await mount();
+    const activate = await screen.findByRole("button", { name: /activate mt5 as my broker/i });
+    expect((activate as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(activate);
+    await screen.findByRole("button", { name: /activate mt5 as my broker/i });
+    expect(calls.some((c) => c.path === "mt5/activate" && c.method === "POST")).toBe(true);
+  });
+});
+
+describe("already the active broker", () => {
+  it("shows Regenerate/Disconnect instead of the onboarding steps", async () => {
+    routes["mt5/status"] = ACTIVE_DEMO;
+    await mount();
+    expect(await screen.findByText(/mt5 is your active broker/i)).toBeTruthy();
+    expect(screen.queryByText(/step 1/i)).toBeNull();
+    expect(screen.queryByText(/step 2/i)).toBeNull();
+    expect(screen.getByRole("button", { name: /disconnect mt5/i })).toBeTruthy();
+  });
+
+  it("surfaces an AUTOMATION_RUNNING disconnect refusal", async () => {
+    routes["mt5/status"] = ACTIVE_DEMO;
+    routes["mt5/disconnect"] = {
+      ok: false, status: 409, code: "AUTOMATION_RUNNING",
+      message: "Stop automation before disconnecting MT5.",
+    };
+    await mount();
+    fireEvent.click(await screen.findByRole("button", { name: /disconnect mt5/i }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Stop automation before disconnecting MT5.");
+  });
+});

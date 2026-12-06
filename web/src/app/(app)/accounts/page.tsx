@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Check, Plug, RefreshCw } from "lucide-react";
 import { plainError } from "@/components/app/plain";
 import { AccountKinds } from "@/components/app/account-kinds";
-import { api, type ApiError, type CtraderStatus } from "@/lib/api";
+import { api, type ApiError, type CtraderStatus, type Mt5Status } from "@/lib/api";
 import { invalidateBrokerViews, useRead, whenSynced } from "@/lib/use-api";
 import {
   AccountLimitNotice, ErrorNotice, MoreAccountsSection, Spinner, StatusPill,
@@ -11,6 +11,7 @@ import {
 
 export default function AccountsPage() {
   const status = useRead<CtraderStatus>("ctrader/status", 60_000);
+  const mt5status = useRead<Mt5Status>("mt5/status", 60_000);
   const [err, setErr] = useState<string | null>(null);
   // Kept separately from `err`: the account-limit refusal is the one case with
   // something to DO about it, and it needs a link and a disclosure rather than
@@ -39,6 +40,7 @@ export default function AccountsPage() {
   }
 
   const data = status.result?.ok ? status.result.data : null;
+  const mt5 = mt5status.result?.ok ? mt5status.result.data : null;
 
   return (
     <main>
@@ -66,6 +68,22 @@ export default function AccountsPage() {
           <a className="btn btn-sm" href="/connect">Reconnect cTrader</a>
         </div>
       ) : null}
+
+      <section className="card">
+        <div className="card-head">
+          <h2>MetaTrader 5</h2>
+          <span className={mt5?.isCurrentBroker ? "pill pill-ok" : "pill pill-muted"}>
+            {mt5?.isCurrentBroker ? "Active broker" : mt5?.linked ? "Linked" : "Not linked"}
+          </span>
+        </div>
+        <p className="muted" style={{ fontSize: ".85rem" }}>
+          Trade through your own MT5 broker with the ApexBridge EA — your
+          broker login never leaves MetaTrader.
+        </p>
+        <a className="btn btn-sm" style={{ marginTop: ".6rem" }} href="/connect/mt5">
+          <Plug className="ico" aria-hidden /> Connect MetaTrader 5
+        </a>
+      </section>
 
       {data ? (
         data.connected ? (
