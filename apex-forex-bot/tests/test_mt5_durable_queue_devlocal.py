@@ -84,7 +84,7 @@ print("\n1. place_order()'s own queue agrees with the real local-file "
       "reproduced: QUEUED, then gone after the next sync")
 secret = mb.generate_secret(USER)
 broker = mb.MT5Broker(types.SimpleNamespace(USER_ID=USER))
-sync_body = (f"SECRET={secret}\nINSTALL=test-install\nLOGIN=123456\nSERVER=demo-server-1\nSYMBOL=EURUSD\nBID=1.08\nASK=1.0801\n"
+sync_body = (f"SECRET={secret}\nSESSION=test-session\nINSTALL=test-install\nLOGIN=123456\nSERVER=demo-server-1\nSYMBOL=EURUSD\nBID=1.08\nASK=1.0801\n"
              f"BALANCE=1000\nEQUITY=1000\nMODE=DEMO\nPOSITION=NONE\n")
 mb.handle_sync(sync_body)
 
@@ -93,7 +93,7 @@ check("place_order reports QUEUED", res.get("status") == "QUEUED", res)
 
 raw = _store.read_raw(mb._cmdq_key(USER))
 check("the local-file record already has it, not just in-process memory",
-      isinstance(raw, str) and json.loads(raw) and json.loads(raw)[0]["id"] == res["orderId"],
+      isinstance(raw, str) and json.loads(raw)["commands"] and json.loads(raw)["commands"][0]["id"] == res["orderId"],
       raw)
 
 status, resp = mb.handle_sync(sync_body)

@@ -112,7 +112,7 @@ try:
     print("\n1. a command placed on one instance reaches the EA via another")
     tok = mb.generate_secret("durable-user")
     broker_a = mb.MT5Broker(types.SimpleNamespace(USER_ID="durable-user"))
-    sync = (f"SECRET={tok}\nINSTALL=test-install\nLOGIN=123456\nSERVER=demo-server-1\nSYMBOL=EURUSD\nBID=1.08\nASK=1.0801\n"
+    sync = (f"SECRET={tok}\nSESSION=test-session\nINSTALL=test-install\nLOGIN=123456\nSERVER=demo-server-1\nSYMBOL=EURUSD\nBID=1.08\nASK=1.0801\n"
             f"BALANCE=1000\nEQUITY=1000\nMODE=DEMO\nPOSITION=NONE\n")
     mb.handle_sync(sync)
     broker_a.place_order("BUY", 100_000, "EURUSD")
@@ -175,8 +175,9 @@ try:
         # now-current value instead of overwriting it.
         calls["n"] += 1
         if calls["n"] == 1:
-            backend.kv[k] = json.dumps(
-                json.loads(backend.kv[k]) + [{"id": 999999, "line": "999999|CLOSE"}])
+            state = json.loads(backend.kv[k])
+            state["commands"].append({"id": 999999, "line": "999999|CLOSE"})
+            backend.kv[k] = json.dumps(state)
         return real_replace(k, expected, new)
 
     _store.replace_if_unchanged = flaky_replace
@@ -223,7 +224,7 @@ try:
     with mb._lock:
         mb._by_user.pop("durable-user", None)
     broker_c = mb.MT5Broker(types.SimpleNamespace(USER_ID="durable-user"))
-    sync_c = (f"SECRET={tok2}\nINSTALL=test-install\nLOGIN=123456\nSERVER=demo-server-1\nSYMBOL=EURUSD\nBID=1.08\nASK=1.0801\n"
+    sync_c = (f"SECRET={tok2}\nSESSION=test-session\nINSTALL=test-install\nLOGIN=123456\nSERVER=demo-server-1\nSYMBOL=EURUSD\nBID=1.08\nASK=1.0801\n"
               f"BALANCE=1000\nEQUITY=1000\nMODE=DEMO\nPOSITION=NONE\n")
     mb.handle_sync(sync_c)
 
@@ -249,7 +250,7 @@ try:
         _store.replace_if_unchanged = real_replace
     raw = user_store.get_blob(mb._cmdq_key("durable-user"))
     check("the unconfirmed order never made it into the durable queue either",
-          json.loads(raw) == [], raw)
+          mb._load_durable_queue("durable-user")[0] == [], raw)
 
 finally:
     backend.restore()

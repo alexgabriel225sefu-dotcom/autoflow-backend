@@ -6565,7 +6565,7 @@ def read_candles(user_id, symbol=None, count=50, timeframe=None):
         return []
 
 
-def force_close(user_id, origin="manual", emergency=False, *, intent_id=None):
+def force_close(user_id, origin="manual", emergency=False, *, intent_id=None, mt5_target=None):
     """Close the open position immediately (AI assistant, /close, control plane).
 
     Routed through gates.authorize_close so every close origin gets the same
@@ -6587,11 +6587,17 @@ def force_close(user_id, origin="manual", emergency=False, *, intent_id=None):
     if previous is not None:
         return previous
 
+    if mt5_target is not None and user.get("broker_kind") != "mt5":
+        return {"ok": False, "error": "MT5_CLOSE_TARGET_CHANGED"}
+
     with _lock:
         dash = _loops.get(user_id, {}).get("dash", {})
     open_pos = dash.get("openPosition")
     if not open_pos:
         return {"ok": False, "error": "No open position to close"}
+
+    if mt5_target is not None and str(open_pos.get("positionId")) != mt5_target[0]:
+        return {"ok": False, "error": "MT5_CLOSE_TARGET_CHANGED"}
 
     _decision, _close_rid = gates.authorize_close(
         user_id, position_id=open_pos.get("positionId"),
@@ -6613,6 +6619,10 @@ def force_close(user_id, origin="manual", emergency=False, *, intent_id=None):
 
     try:
         close_args = _mt5_close_args(broker, open_pos, intent_id)
+        if mt5_target is not None:
+            if not close_args:
+                return {"ok": False, "error": "MT5_CLOSE_TARGET_CHANGED"}
+            close_args["expected_account"] = mt5_target[1:]
         intent_id = close_args.get("intent_id", intent_id)
         _close_res = broker.close_position(sym, client_order_id=_close_rid,
                                            **close_args)

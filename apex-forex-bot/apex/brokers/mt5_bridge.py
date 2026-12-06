@@ -106,13 +106,14 @@ PROVIDER = "mt5_bridge"
 # imports this rather than declaring its own copy, so the two can never
 # silently drift apart.
 SYNC_PATH = "/api/mt/sync"
+SESSION_LEASE_SECONDS = 90  # EA sync interval is capped at 60 seconds
 STALE_AFTER = 90          # seconds without a sync -> bridge considered offline
 
-# The two refusals a sync can get over its INSTALL= field — see handle_sync.
+# Wire refusals for an outdated EA and a mismatched installation.
 # Plain text, same "ERR=<code>|<message>" shape the EA's own Journal lines
 # already parse out of the bad-secret and rate-limit refusals.
 ERR_INSTALL_REQUIRED = (
-    "ERR=upgrade_required|install ApexBridge v2.15 (minimum v2.14 with LOGIN support) before trading")
+    "ERR=upgrade_required|install ApexBridge v2.16 with SESSION support before trading")
 ERR_INSTALL_MISMATCH = (
     "ERR=install_mismatch|this secret is bound to another installation — "
     "regenerate it from the dashboard to move it here")
@@ -233,24 +234,57 @@ def _binding_key(user_id, generation):
     return f"mt5install:{user_id}:{generation}"
 
 
-def _load_durable_queue(user_id, generation=None):
+def _load_queue_state(user_id, generation=None):
     raw = _store.read_raw(_cmdq_key(user_id, generation))
     if raw is None:
-        return None, None
-    data = json.loads(raw)
-    if not isinstance(data, list):
-        raise user_store.StoreUnavailable("invalid MT5 queue")
-    return data, raw
+        return None, None, None
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise user_store.StoreUnavailable("invalid MT5 queue") from exc
+    if isinstance(data, list):
+        return data, {}, raw
+    if isinstance(data, dict) and isinstance(data.get("commands"), list):
+        lease = data.get("lease")
+        if (isinstance(lease, dict) and isinstance(lease.get("session"), str)
+                and isinstance(lease.get("expires"), (int, float))):
+            return data["commands"], lease, raw
+    raise user_store.StoreUnavailable("invalid MT5 queue")
 
 
-def _cas_queue(user_id, mutate, generation=None):
+def _load_durable_queue(user_id, generation=None):
+    commands, _, raw = _load_queue_state(user_id, generation)
+    return commands, raw
+
+
+class SessionConflict(RuntimeError):
+    pass
+
+
+def _check_session(queue, lease, session, now):
+    if lease.get("session") == session:
+        return
+    if lease and lease["expires"] > now:
+        raise SessionConflict("session_conflict|another EA session holds this installation")
+    if any(_ever_delivered(cmd) and not _outcome_for(cmd["id"]) for cmd in queue):
+        raise SessionConflict("session_reconciliation_required|previous delivery still has no confirmed outcome")
+
+
+def _cas_queue(user_id, mutate, generation=None, *, session=None):
+    # The lease and delivery marks share one CAS. A stale contender cannot
+    # win admission based on a snapshot from before another worker dispatched.
     key = _cmdq_key(user_id, generation)
     for _ in range(5):
-        current, raw = _load_durable_queue(user_id, generation)
+        current, lease, raw = _load_queue_state(user_id, generation)
         if raw is None:
             return [], False
+        if session is not None:
+            now = time.time()
+            _check_session(current, lease, session, now)
+            lease = {"session": session, "expires": now + SESSION_LEASE_SECONDS}
         new_list = mutate(current)
-        result = _store.replace_if_unchanged(key, raw, json.dumps(new_list))
+        state = {"commands": new_list, "lease": lease} if lease else new_list
+        result = _store.replace_if_unchanged(key, raw, json.dumps(state))
         if result == "written":
             return new_list, True
         if result == "missing":
@@ -797,17 +831,9 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
         login = ""
     mode = _MODE_MAP.get((fields.get("MODE") or "").upper())
     server = fields.get("SERVER") or ""
-    current = user_store.load(user_id)
-    active_login = current.get("mt5_active_login")
-    active_server = current.get("mt5_active_server")
-    if (install and current.get("mt5_bridge_secret") == token
-            and current.get("broker_kind") == "mt5"
-            and (mode != "demo" or not login or not server
-                 or active_login != login or active_server != server)
-            and current.get("mt5_generation")
-            and _store.read_raw(_binding_key(user_id, current["mt5_generation"])) == install):
-        from apex.platform import automation
-        automation.stop_for_mt5_account(user_id, current["mt5_generation"])
+    session = fields.get("SESSION") or ""
+    if session and not valid_intent_id(session):
+        return 400, "ERR=invalid_session"
 
     with _lock:
         rec = user_store.load(user_id)
@@ -824,14 +850,29 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
             if acks:
                 _ack_legacy_sync(user_id, generation, acks)
             return 409, "ERR=rotate_required|regenerate the bridge secret after draining the old queue"
+        if not session:
+            return 400, ERR_INSTALL_REQUIRED
         if not _claim_install(user_id, generation, install):
             return 409, ERR_INSTALL_MISMATCH
+        try:
+            queue, lease, _ = _load_queue_state(user_id, generation)
+            if queue is None:
+                return 503, "ERR=queue_unavailable"
+            _check_session(queue, lease, session, time.time())
+        except SessionConflict as exc:
+            return 409, f"ERR={exc}"
+        except user_store.StoreUnavailable:
+            return 503, "ERR=queue_unavailable"
+        # Publish this snapshot only once the queue CAS has accepted the session.
         st = _state_for(user_id)
-        if st.get("generation") != generation:
-            st = _by_user[user_id] = _fresh_user_state()
+        if st.get("generation") != generation or st.get("session") != session:
+            st = _fresh_user_state()
+        else:
+            st = st.copy()
         st["generation"] = generation
+        st["session"] = session
         st["login"] = login
-        st["server"] = fields.get("SERVER") or st.get("server")
+        st["server"] = server
         st["mode"] = mode
         st["symbol"] = _to_bot_symbol(fields.get("SYMBOL", ""))
         st["raw_symbol"] = fields.get("SYMBOL") or st.get("raw_symbol")
@@ -920,10 +961,10 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
         acknowledged = _parse_acks(acks)
         now = int(time.time())
         active_login = rec.get("mt5_active_login")
-        server = st.get("server")
         raw_symbol_now = fields.get("SYMBOL") or ""
+        active_account_matches = active_login == login and rec.get("mt5_active_server") == server
         allow_dispatch = (mode == "demo" and bool(login)
-                          and (rec.get("broker_kind") != "mt5" or active_login == login))
+                          and (rec.get("broker_kind") != "mt5" or active_account_matches))
         account_refused = False
         refused = {}
 
@@ -950,12 +991,9 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                         continue
                     if ack[0] in ("WRONG_SYMBOL", "WRONG_POSITION"):
                         # Only told us THIS chart's _Symbol doesn't match —
-                        # not that the command itself is wrong. A different
-                        # EA instance on the same INSTALL may be attached to
-                        # the right chart. Reset to "not yet delivered"
-                        # instead of dropping it, so the matching chart can
-                        # still receive it on a later sync — see the
-                        # symbol-scoped CMD= filter below.
+                        # not that the command itself is wrong. Keep its
+                        # delivery history and allow the same lease holder
+                        # to receive it again if the chart matches.
                         result.append({**cmd, "delivered": False, "ever_delivered": True})
                         continue
                     # Any other ack (FILLED/CLOSED/PARTIAL/REJECTED/
@@ -1056,13 +1094,16 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
             return result
 
         try:
-            queue, saved = _cas_queue(user_id, reconcile, generation)
+            queue, saved = _cas_queue(user_id, reconcile, generation, session=session)
+        except SessionConflict as exc:
+            return 409, f"ERR={exc}"
         except user_store.StoreUnavailable:
             return 503, "ERR=queue_unavailable"
         if not saved:
             return 503, "ERR=queue_unavailable"
         st["commands"] = queue
-        st["acks"].update(refused)
+        st["acks"] = {**st["acks"], **refused}
+        _by_user[user_id] = st
         # No deferred release here: record_outcome() inside reconcile()
         # already wrote every resolved command's outcome unconditionally,
         # independent of whether THIS _cas_queue attempt is the one that
@@ -1075,6 +1116,15 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
             return 403, "ERR=bad secret"
         out = "OK\n"
         if allow_dispatch and not account_refused:
+            try:
+                _, confirmed_lease, _ = _load_queue_state(user_id, generation)
+            except user_store.StoreUnavailable:
+                return 503, "ERR=queue_unavailable"
+            response_time = time.time()
+            if (not confirmed_lease or confirmed_lease["session"] != session
+                    or confirmed_lease["expires"] <= response_time):
+                return 409, "ERR=session_conflict|session lease is no longer current"
+            now = int(response_time)
             out += "".join(f"CMD={cmd['line']}\n" for cmd in queue
                            if cmd.get("delivered") and not cmd.get("refused")
                            and not _outcome_for(cmd["id"])
@@ -1376,12 +1426,14 @@ class MT5Broker:
         return read_decision(self.user_id, intent_id)[1]
 
     def close_position(self, instrument=None, client_order_id=None, *, intent_id=None,
-                       expected_ticket=None):
+                       expected_ticket=None, expected_account=None):
         return self.place_order("CLOSE", 0, instrument, client_order_id=client_order_id,
-                                intent_id=intent_id, expected_ticket=expected_ticket)
+                                intent_id=intent_id, expected_ticket=expected_ticket,
+                                expected_account=expected_account)
 
     def place_order(self, side, units, instrument=None, sl=None, tp=None,
-                     client_order_id=None, *, intent_id=None, expected_ticket=None):
+                     client_order_id=None, *, intent_id=None, expected_ticket=None,
+                     expected_account=None):
         # client_order_id is accepted for backward-compatible call-site
         # shape (user_loop.py's real callers still pass one) but no
         # longer determines the MT5 command id on its own — Codex round 6:
@@ -1402,9 +1454,11 @@ class MT5Broker:
                 previous = self.decision_result(intent_id)
                 if previous is not None:
                     return previous
-            return self._enqueue_order(side, units, instrument, sl, tp, intent_id, expected_ticket)
+            return self._enqueue_order(side, units, instrument, sl, tp, intent_id,
+                                       expected_ticket, expected_account)
 
-    def _enqueue_order(self, side, units, instrument, sl, tp, intent_id=None, expected_ticket=None):
+    def _enqueue_order(self, side, units, instrument, sl, tp, intent_id=None,
+                       expected_ticket=None, expected_account=None):
         self._check_symbol(instrument)
         expires_at = int(time.time()) + COMMAND_TTL_S
         with _lock:
@@ -1420,6 +1474,12 @@ class MT5Broker:
                     or st.get("mode") != "demo" or not login or not server
                     or time.time() - st["last_sync"] > STALE_AFTER):
                 raise RuntimeError("MT5_ACCOUNT_REFUSED: a fresh DEMO account is required")
+            if expected_account is not None and (
+                    rec.get("broker_kind") != "mt5"
+                    or expected_account != (generation, login, server)
+                    or login != rec.get("mt5_active_login")
+                    or server != rec.get("mt5_active_server")):
+                raise RuntimeError("MT5_CLOSE_TARGET_CHANGED")
             if self.engine_account and (not rec.get("active")
                     or rec.get("broker_kind") != "mt5"
                     or generation != self.generation or login != self.login

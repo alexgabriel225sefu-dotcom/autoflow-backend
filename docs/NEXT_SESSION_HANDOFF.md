@@ -1,5 +1,20 @@
 # Apex4Traders — handoff
 
+## MT5 round 11 (2026-12-06)
+
+- Branch: `claude/apex4traders-platform-v1`, based on `a7ba5b03`.
+- ApexBridge v2.16 sends an attachment-specific session nonce. Queue CAS
+  serializes lease admission with delivery. An expired lease cannot move
+  while any previous delivery lacks a confirmed outcome.
+- The trading assistant stores a ticket- and account-bound close proposal.
+  Exact chat confirmation reuses its durable intent on retry.
+- Verification: 297 Python test files, 1,335 web tests across 123 files, and
+  TypeScript checking passed. MetaEditor compilation and a real VPS
+  migration remain unverified.
+- For cutover and recovery, use the [MT5 lifecycle](../apex-forex-bot/docs/mt5-command-id-lifecycle.md)
+  and [VPS runbook](../apex-forex-bot/docs/MT5_VPS_MIGRATION.md).
+  The release and live gate remain operator-owned.
+
 ## Claude research handoff to Codex (2026-11-30)
 
 Owner's instruction: Codex takes over the remaining research and review work.

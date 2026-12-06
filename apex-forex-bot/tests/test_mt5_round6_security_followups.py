@@ -154,7 +154,7 @@ EA_SRC = (Path(ROOT) / "mt5" / "ApexBridge.mq5").read_text()
 
 def sync(secret, install="inst-1", login="123456", server="broker-server-A",
          symbol="EURUSD", mode="DEMO", acks=(), position="NONE"):
-    body = (f"SECRET={secret}\nINSTALL={install}\nLOGIN={login}\n"
+    body = (f"SECRET={secret}\nSESSION=test-session\nINSTALL={install}\nLOGIN={login}\n"
             f"SERVER={server}\nSYMBOL={symbol}\nBID=1.1000\nASK=1.1002\n"
             f"BALANCE=10000\nEQUITY=10000\nMODE={mode}\nPOSITION={position}\n")
     for a in acks:
@@ -279,13 +279,14 @@ try:
         gen2 = st2["generation"]
     import json as _json
     raw2 = mb._store.read_raw(mb._cmdq_key(U2, gen2))
-    queue2 = _json.loads(raw2)
+    state2 = _json.loads(raw2)
+    queue2 = state2["commands"]
     for c in queue2:
         if c["id"] == cmd2_id:
             parts = c["line"].split("|")
             parts[-1] = "1"
             c["line"] = "|".join(parts)
-    mb._store.write_raw(mb._cmdq_key(U2, gen2), _json.dumps(queue2))
+    mb._store.write_raw(mb._cmdq_key(U2, gen2), _json.dumps(state2))
     status, resp = sync(secret2, server="broker-server-A")
     check("CHECK= IS sent once the command has actually expired",
           f"CHECK={cmd2_id}" in resp, resp)
@@ -344,8 +345,8 @@ try:
           "GlobalVariable list forever",
           "StringFind(name, GV_PREFIX) != 0 && StringFind(name, GV_TOMBSTONE) != 0"
           in EA_SRC)
-    check("EA reports v2.15 — round 6 is logic-only",
-          '#property version   "2.15"' in EA_SRC)
+    check("EA reports v2.16 — round 6 is logic-only",
+          '#property version   "2.16"' in EA_SRC)
 
 finally:
     store.restore()

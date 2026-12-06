@@ -154,7 +154,7 @@ EA_SRC = (Path(ROOT) / "mt5" / "ApexBridge.mq5").read_text()
 
 def sync(secret, install="inst-1", login="123456", server="broker-server-A",
          symbol="EURUSD", mode="DEMO", acks=(), position="NONE"):
-    body = (f"SECRET={secret}\nINSTALL={install}\nLOGIN={login}\n"
+    body = (f"SECRET={secret}\nSESSION=test-session\nINSTALL={install}\nLOGIN={login}\n"
             f"SERVER={server}\nSYMBOL={symbol}\nBID=1.1000\nASK=1.1002\n"
             f"BALANCE=10000\nEQUITY=10000\nMODE={mode}\nPOSITION={position}\n")
     for a in acks:
@@ -294,8 +294,8 @@ try:
     cur_raw = mb._store.read_raw(mb._cmdq_key(U2, mb._state_for(U2)["generation"]))
     check("the queue is already correctly empty of the filled command "
           "(sanity check on the setup above)",
-          json.loads(cur_raw) == [] or all(
-              c["id"] != cmd2_id for c in json.loads(cur_raw)))
+          json.loads(cur_raw)["commands"] == [] or all(
+              c["id"] != cmd2_id for c in json.loads(cur_raw)["commands"]))
 
     print("\n[3] Tombstone() in the EA only confirms NOT_SEEN once the "
           "write itself is confirmed (checked statically — no "
@@ -311,7 +311,7 @@ try:
           "actually returns true — otherwise it stays silent for the "
           "next sync to ask again",
           "if(Tombstone(id))" in EA_SRC)
-    check("EA reports v2.15", '#property version   "2.15"' in EA_SRC)
+    check("EA reports v2.16", '#property version   "2.16"' in EA_SRC)
 
 finally:
     store.restore()

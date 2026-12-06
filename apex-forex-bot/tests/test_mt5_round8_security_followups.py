@@ -132,7 +132,7 @@ from apex.brokers import mt5_bridge as mb                # noqa: E402
 
 def sync(secret, install="inst-1", login="123456", server="broker-server-A",
          symbol="EURUSD", mode="DEMO", acks=(), position="NONE"):
-    body = (f"SECRET={secret}\nINSTALL={install}\nLOGIN={login}\n"
+    body = (f"SECRET={secret}\nSESSION=test-session\nINSTALL={install}\nLOGIN={login}\n"
             f"SERVER={server}\nSYMBOL={symbol}\nBID=1.1000\nASK=1.1002\n"
             f"BALANCE=10000\nEQUITY=10000\nMODE={mode}\nPOSITION={position}\n")
     for a in acks:

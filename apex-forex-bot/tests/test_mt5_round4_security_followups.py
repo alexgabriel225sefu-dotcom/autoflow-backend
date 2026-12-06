@@ -150,7 +150,7 @@ from apex.brokers import mt5_bridge as mb                # noqa: E402
 
 def sync(secret, install="inst-1", login="123456", server="broker-server-A",
          symbol="EURUSD", mode="DEMO", acks=(), position="NONE"):
-    body = (f"SECRET={secret}\nINSTALL={install}\nLOGIN={login}\n"
+    body = (f"SECRET={secret}\nSESSION=test-session\nINSTALL={install}\nLOGIN={login}\n"
             f"SERVER={server}\nSYMBOL={symbol}\nBID=1.1000\nASK=1.1002\n"
             f"BALANCE=10000\nEQUITY=10000\nMODE={mode}\nPOSITION={position}\n")
     for a in acks:
@@ -194,7 +194,7 @@ try:
           "cleanly instead of binding on login alone")
     U1b = "r4-no-server-yet"
     secret1b = mb.generate_secret(U1b)
-    body_no_server = (f"SECRET={secret1b}\nINSTALL=inst-x\nLOGIN=999999\n"
+    body_no_server = (f"SECRET={secret1b}\nSESSION=test-session\nINSTALL=inst-x\nLOGIN=999999\n"
                        f"SYMBOL=EURUSD\nBID=1.1\nASK=1.1\nBALANCE=100\nEQUITY=100\n"
                        f"MODE=DEMO\nPOSITION=NONE\n")
     status, resp = mb.handle_sync(body_no_server)
@@ -220,8 +220,8 @@ try:
           ea_src.count("IsCommandAccount(login, server)") == 2)
     check("the EA reports its own server on every sync",
           'body += "SERVER=" + AccountInfoString(ACCOUNT_SERVER)' in ea_src)
-    check("EA reports v2.15 — this round is wire-additive only",
-          '#property version   "2.15"' in ea_src)
+    check("EA reports v2.16 — this round is wire-additive only",
+          '#property version   "2.16"' in ea_src)
 
     print("\n[2] the durable-queue append is idempotent on the command id")
     U2 = "r4-idempotent-append"
@@ -254,7 +254,7 @@ try:
           "ALREADY has this id (a write that landed but whose confirmation "
           "was lost), does not append a second copy")
     cur_raw = mb._store.read_raw(mb._cmdq_key(U2, mb._state_for(U2)["generation"]))
-    cur_list = json.loads(cur_raw)
+    cur_list = json.loads(cur_raw)["commands"]
     dup_cmd = dict(cur_list[0])
 
     def _mutate_append_same(cur):
@@ -296,13 +296,14 @@ try:
     # directly in the durable queue, the same shape _enqueue_order writes.
     generation3 = st3["generation"]
     raw3 = mb._store.read_raw(mb._cmdq_key(U3, generation3))
-    queue3 = json.loads(raw3)
+    state3 = json.loads(raw3)
+    queue3 = state3["commands"]
     for c in queue3:
         if c["id"] == cmd3_id:
             parts = c["line"].split("|")
             parts[-1] = "1"  # expiry: 1970-01-01, long past
             c["line"] = "|".join(parts)
-    mb._store.write_raw(mb._cmdq_key(U3, generation3), json.dumps(queue3))
+    mb._store.write_raw(mb._cmdq_key(U3, generation3), json.dumps(state3))
 
     status, resp = sync(secret3, server="broker-server-A")
     check("sync after expiry still succeeds", status == 200, (status, resp))

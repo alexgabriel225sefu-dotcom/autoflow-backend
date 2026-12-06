@@ -26,7 +26,7 @@ def setup(uid):
 
 def sync(secret, extra=""):
     return bridge.handle_sync(
-        f"SECRET={secret}\nINSTALL=first\nMODE=DEMO\nLOGIN=42\nSERVER=Demo-A\n"
+        f"SECRET={secret}\nSESSION=test-session\nINSTALL=first\nMODE=DEMO\nLOGIN=42\nSERVER=Demo-A\n"
         "SYMBOL=EURUSD\nPOSITION=7|BUY|1.00|1.08|0|0\n" + extra)
 
 
@@ -131,7 +131,7 @@ for refusal in ("WRONG_SYMBOL", "WRONG_POSITION"):
     # The normalizing symbol filter rejects this chart; inject the refusal
     # simulating an earlier delivery whose chart changed before processing.
     wrong_chart = (
-        f"SECRET={secret}\nINSTALL=first\nMODE=DEMO\nLOGIN=42\nSERVER=Demo-A\n"
+        f"SECRET={secret}\nSESSION=test-session\nINSTALL=first\nMODE=DEMO\nLOGIN=42\nSERVER=Demo-A\n"
         f"SYMBOL=GBPUSD\nACK={old}|{refusal}|0\n")
     status, response = bridge.handle_sync(wrong_chart)
     assert status == 200 and f"CMD={old}|" not in response
@@ -165,7 +165,7 @@ with (patch.object(user_store, "_USE_REDIS", True),
         raise AssertionError("stale replacement did not fail closed")
 
 ea = (Path(__file__).resolve().parents[1] / "mt5" / "ApexBridge.mq5").read_text()
-assert '#property version   "2.15"' in ea
+assert '#property version   "2.16"' in ea
 assert "FILE_READ | FILE_BIN | FILE_COMMON" in ea
 assert "FILE_WRITE | FILE_BIN | FILE_COMMON" in ea
 assert "if(GlobalVariableSet(GV_INSTALL_ID, id) == 0)" in ea

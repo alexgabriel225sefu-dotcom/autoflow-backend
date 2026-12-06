@@ -286,9 +286,9 @@ _fc = LSRC[LSRC.index("def force_close"):LSRC.index("def force_close_all")]
 # — a change that strengthened ownership while failing the check for it. The
 # signature assertion is the part that cannot drift: there is no parameter to
 # pass somebody else's account through.
-check("force_close takes a user and nothing that names an account",
+check("force_close takes a user and an optional expected MT5 target, never a broker selector",
       LSRC[LSRC.index("def force_close("):].split(")")[0]
-      == "def force_close(user_id, origin=\"manual\", emergency=False, *, intent_id=None",
+      == "def force_close(user_id, origin=\"manual\", emergency=False, *, intent_id=None, mt5_target=None",
       LSRC[LSRC.index("def force_close("):].split(")")[0])
 check("force_close acts on the caller's OWN account",
       "user_store.load(user_id)" in _fc

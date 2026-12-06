@@ -61,7 +61,7 @@ USER = "install-binding-user"
 def sync(secret, install, mode="DEMO"):
     body = f"SECRET={secret}\n"
     if install is not None:
-        body += f"INSTALL={install}\nLOGIN=123456\n"
+        body += f"SESSION=test-session\nINSTALL={install}\nLOGIN=123456\n"
     body += (f"SYMBOL=EURUSD\nBID=1.1\nASK=1.1\nBALANCE=100\nEQUITY=100\n"
              f"MODE={mode}\n")
     return mb.handle_sync(body)

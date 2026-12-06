@@ -95,7 +95,8 @@
 //+------------------------------------------------------------------+
 #property copyright "Apex4Traders"
 #property link      "https://apex4traders.com"
-#property version   "2.15"
+// v2.16 requires a volatile SESSION nonce for the server lease.
+#property version   "2.16"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -111,6 +112,7 @@ input int    HistoryDays = 30;                                // Closed-trade hi
 CTrade  trade;
 string  g_acks = "";        // ACK lines queued for the next sync
 int     g_failures = 0;
+string  g_sessionId = "";   // volatile per attachment, never shared by a portable slot
 string  g_installId = "";   // this terminal's own id, set once in OnInit
 int     g_installBlocked = 0;  // count of consecutive ERR=install_mismatch replies
 
@@ -217,6 +219,23 @@ string GetInstallId()
 }
 
 //+------------------------------------------------------------------+
+string NewSessionId()
+{
+   string entropy = TerminalInfoString(TERMINAL_DATA_PATH) + "|" +
+                    (string)ChartID() + "|" + (string)TimeLocal() + "|" +
+                    (string)GetTickCount64() + "|" + (string)GetMicrosecondCount();
+   uchar data[], empty[], digest[];
+   StringToCharArray(entropy, data, 0, WHOLE_ARRAY, CP_UTF8);
+   if(CryptEncode(CRYPT_HASH_SHA256, data, empty, digest) != 32) return "";
+   uint seed = 0;
+   for(int i = 0; i < 4; i++) seed = (seed << 8) | digest[i];
+   MathSrand((int)seed);
+   string nonce = "";
+   for(int i = 0; i < 16; i++)
+      nonce += StringFormat("%02x", (int)(digest[i] ^ (MathRand() & 255)));
+   return nonce;
+}
+
 int OnInit()
 {
    if(StringLen(Secret) < 8)
@@ -230,10 +249,17 @@ int OnInit()
       Alert("ApexBridge: this terminal could not persist its installation ID.");
       return(INIT_FAILED);
    }
+   if(SyncSeconds < 1 || SyncSeconds > 60)
+   {
+      Alert("ApexBridge: set SyncSeconds between 1 and 60 for the session lease.");
+      return(INIT_PARAMETERS_INCORRECT);
+   }
+   g_sessionId = NewSessionId();
+   if(g_sessionId == "") return(INIT_FAILED);
    if(!GlobalVariableCheck(GV_EXECUTION_LOCK))
       GlobalVariableTemp(GV_EXECUTION_LOCK);
    trade.SetDeviationInPoints(20);
-   EventSetTimer(SyncSeconds);
+   if(!EventSetTimer(SyncSeconds)) return(INIT_FAILED);
    Print("ApexBridge started → ", BotURL, " (", _Symbol, " ", EnumToString(Timeframe), ")",
          " install=", g_installId);
    return(INIT_SUCCEEDED);
@@ -251,6 +277,7 @@ void OnTimer()
 
    string body = "SECRET=" + Secret + "\n";
    body += "INSTALL=" + g_installId + "\n";
+   body += "SESSION=" + g_sessionId + "\n";
    body += "LOGIN=" + (string)AccountInfoInteger(ACCOUNT_LOGIN) + "\n";
    // A login number is only unique PER BROKER SERVER — the same login can
    // exist on two different demo servers (or the same login after a
@@ -334,7 +361,18 @@ void OnTimer()
          g_installBlocked++;
          if(g_installBlocked == 1 || g_installBlocked % 30 == 0)
             Print("ApexBridge: the server refused this sync — update to the latest ",
-                  "ApexBridge.mq5 (2.15 recommended) and reattach it.");
+                  "ApexBridge.mq5 (2.16 recommended) and reattach it.");
+         return;
+      }
+      bool sessionConflict = StringFind(errBody, "ERR=session_conflict") == 0;
+      bool needsReconciliation = StringFind(errBody, "ERR=session_reconciliation_required") == 0;
+      if(sessionConflict || needsReconciliation)
+      {
+         g_installBlocked++;
+         if(g_installBlocked == 1 || g_installBlocked % 30 == 0)
+            Print(sessionConflict ?
+                  "ApexBridge: session_conflict — another EA session holds this installation." :
+                  "ApexBridge: session_reconciliation_required — resolve the previous delivery.");
          return;
       }
       if(StringFind(errBody, "ERR=MT5_ACCOUNT_REFUSED") == 0 ||

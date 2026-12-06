@@ -156,7 +156,7 @@ EA_SRC = (Path(ROOT) / "mt5" / "ApexBridge.mq5").read_text()
 
 def sync(secret, install="inst-1", login="123456", server="broker-server-A",
          symbol="EURUSD", mode="DEMO", acks=(), position="NONE"):
-    body = (f"SECRET={secret}\nINSTALL={install}\nLOGIN={login}\n"
+    body = (f"SECRET={secret}\nSESSION=test-session\nINSTALL={install}\nLOGIN={login}\n"
             f"SERVER={server}\nSYMBOL={symbol}\nBID=1.1000\nASK=1.1002\n"
             f"BALANCE=10000\nEQUITY=10000\nMODE={mode}\nPOSITION={position}\n")
     for a in acks:
@@ -266,9 +266,9 @@ try:
           'AckRedeliverable(id, "WRONG_SYMBOL")' in EA_SRC)
     check("WRONG_POSITION now acks through AckRedeliverable, not AckCommand",
           'AckRedeliverable(id, "WRONG_POSITION")' in EA_SRC)
-    check("the EA reports v2.15 — this round is logic-only, no new "
+    check("the EA reports v2.16 — this round is logic-only, no new "
           "wire fields",
-          '#property version   "2.15"' in EA_SRC)
+          '#property version   "2.16"' in EA_SRC)
 
     print("\n[3b] the server only marks a command delivered=True when it "
           "actually passes the symbol filter that decides the CMD= "

@@ -24,7 +24,7 @@ secret = mt5_link.connect(uid)["secret"]
 
 def sync(token=secret, install="first", mode="DEMO", login="42", extra=""):
     return bridge.handle_sync(
-        f"SECRET={token}\nINSTALL={install}\nMODE={mode}\nLOGIN={login}\nSERVER=demo-server-1\n"
+        f"SECRET={token}\nSESSION=test-session\nINSTALL={install}\nMODE={mode}\nLOGIN={login}\nSERVER=demo-server-1\n"
         "SYMBOL=EURUSD\nPOSITION=7|BUY|1.00|1.08|0|0\n" + extra)
 
 
@@ -133,11 +133,11 @@ user_store.update(uid, {"mt5_bridge_secret": legacy})
 bridge._store.write_raw(bridge._token_index_key(legacy), uid)
 bridge._store.write_raw(bridge._cmdq_key(uid, ""), '[{"id":91,"line":"91|CLOSE"}]')
 status, body = bridge.handle_sync(f"SECRET={legacy}\nACK=91|CLOSED|1.08\n")
-assert status == 400 and body.startswith("ERR=upgrade_required") and "v2.14" in body
+assert status == 400 and body.startswith("ERR=upgrade_required") and "v2.16" in body
 assert "CMD=" not in body and bridge._load_durable_queue(uid, "")[0] == []
 
 ea = (Path(__file__).resolve().parents[1] / "mt5" / "ApexBridge.mq5").read_text()
-assert '#property version   "2.15"' in ea
+assert '#property version   "2.16"' in ea
 assert ea.count("if(!IsCommandAccount(login, server))") == 2
 assert "ACCOUNT_TRADE_MODE_DEMO &&" in ea
 assert "trade.PositionClose(ticket)" in ea

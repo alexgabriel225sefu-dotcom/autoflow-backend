@@ -11,7 +11,10 @@ Provider priority (shared owner key covers ALL clients):
 """
 import json
 import os
+import re
+import secrets
 import threading
+import time
 from apex import chat_memory
 from apex import config as cfg
 
@@ -494,6 +497,60 @@ def _local_status(user_id: str, voice: bool = False) -> str:
 TOOL_CAPABLE = ("Gemini",)
 
 
+_CHAT_CLOSE_TTL = 180
+_CHAT_CLOSE_CONFIRM = re.compile(r"confirm close ([0-9a-f]{32})", re.IGNORECASE | re.ASCII)
+
+
+def _chat_close_key(user_id, proposal_id):
+    return f"mt5chatclose:{user_id}:{proposal_id}"
+
+
+def _propose_mt5_chat_close(user_id, user):
+    from apex import user_loop, user_store
+    from apex.platform import store
+
+    position = user_loop.get_dash(user_id).get("openPosition") or {}
+    ticket = position.get("positionId")
+    account = [user.get(k) for k in ("mt5_generation", "mt5_active_login", "mt5_active_server")]
+    if not ticket or not all(account):
+        return "There is no verified MT5 position to close."
+
+    proposal_id = secrets.token_hex(16)
+    key = _chat_close_key(user_id, proposal_id)
+    raw = json.dumps({"target": [str(ticket), *account], "expires": time.time() + _CHAT_CLOSE_TTL})
+    if user_store._USE_REDIS:
+        if not user_store.set_blob(key, raw, ttl_s=_CHAT_CLOSE_TTL):
+            return "Could not save the close proposal. Nothing was sent."
+    else:
+        store.write_raw(key, raw)
+    return (f"To close MT5 position {ticket}, reply with "
+            f"CONFIRM CLOSE {proposal_id} within 3 minutes.")
+
+
+def _confirm_mt5_chat_close(user_id, proposal_id):
+    from apex import user_loop
+    from apex.platform import store
+
+    intent_id = f"chat-close:{proposal_id}"
+    try:
+        raw = store.read_raw(_chat_close_key(user_id, proposal_id))
+        proposal = json.loads(raw) if raw else None
+        if not proposal or proposal["expires"] <= time.time():
+            return "That close proposal has expired or was not found."
+        result = user_loop.force_close(user_id, intent_id=intent_id,
+                                       mt5_target=tuple(proposal["target"]))
+    except Exception:
+        return "Could not confirm the close. Check the platform before trying again."
+
+    if not result.get("ok"):
+        return "The MT5 close was not confirmed. Check the platform for the position status."
+    if result.get("pending"):
+        return "The close was queued. The MT5 terminal still needs to confirm it."
+    if result.get("status") == "PARTIAL":
+        return "MT5 confirmed a partial close. Check the platform for the remaining position."
+    return "MT5 confirmed the close."
+
+
 def chat(user_id: str, message: str, send_fn, send_status=None, guard=None,
          prefer_tools=False, voice=False) -> None:
     """Route to the best available AI, execute tools, send reply.
@@ -532,6 +589,28 @@ def chat(user_id: str, message: str, send_fn, send_status=None, guard=None,
                 u = user_store.load(user_id)
             except Exception:
                 u = {}
+            tool_guard = guard
+            mt5_chat = not voice and guard is None and u.get("broker_kind") == "mt5"
+            if not voice and guard is None:
+                confirmed = _CHAT_CLOSE_CONFIRM.fullmatch(message.strip())
+                if confirmed:
+                    send_fn(_confirm_mt5_chat_close(user_id, confirmed[1].lower()))
+                    return
+            if mt5_chat and message.strip().rstrip(".!?").casefold() == "close my position":
+                send_fn(_propose_mt5_chat_close(user_id, u))
+                return
+            held_close = None
+
+            def hold_mt5_close(name, inp):
+                nonlocal held_close
+                if name != "close_position":
+                    return None
+                if held_close is None:
+                    held_close = _propose_mt5_chat_close(user_id, u)
+                return json.dumps({"executed": False, "message": held_close})
+
+            if mt5_chat:
+                tool_guard = hold_mt5_close
             gemini_key = u.get("gemini_key") or cfg.GEMINI_API_KEY
             groq_key = u.get("groq_key") or cfg.GROQ_API_KEY
 
@@ -543,18 +622,18 @@ def chat(user_id: str, message: str, send_fn, send_status=None, guard=None,
             if cfg.AI_GATEWAY_URL:
                 chain.append(("Gateway", lambda: _chat_gateway(user_id, message)))
             if gemini_key:
-                chain.append(("Gemini", lambda: _chat_gemini(user_id, message, gemini_key, send_status, guard)))
+                chain.append(("Gemini", lambda: _chat_gemini(user_id, message, gemini_key, send_status, tool_guard)))
             if groq_key:
                 chain.append(("Groq", lambda: _chat_groq(user_id, message, groq_key)))
 
-            if prefer_tools:
+            if prefer_tools or mt5_chat:
                 chain.sort(key=lambda c: c[0] not in TOOL_CAPABLE)
 
             reply = None
             for name, prov in chain:
                 try:
                     reply = prov()
-                    if reply:
+                    if reply or held_close:
                         break
                 except _ProviderDown as e:
                     print(f"[ForexAssistant:{user_id}] {name} down ({e}) → next")
@@ -563,6 +642,7 @@ def chat(user_id: str, message: str, send_fn, send_status=None, guard=None,
                     print(f"[ForexAssistant:{user_id}] {name} error ({e}) → next")
                     continue
 
+            reply = held_close or reply
             if not reply:
                 if voice:
                     # Spoken aloud, the sign-up pitch below is a paragraph of

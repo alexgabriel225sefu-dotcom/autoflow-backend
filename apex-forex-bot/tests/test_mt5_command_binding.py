@@ -101,7 +101,7 @@ try:
     broker = mb.MT5Broker(types.SimpleNamespace(USER_ID="bind-user"))
 
     def sync(symbol="EURUSD", spec=None, position="NONE"):
-        body = (f"SECRET={tok}\nINSTALL=test-install\nLOGIN=123456\nSERVER=demo-server-1\nSYMBOL={symbol}\nBID=1.0850\nASK=1.0852\n"
+        body = (f"SECRET={tok}\nSESSION=test-session\nINSTALL=test-install\nLOGIN=123456\nSERVER=demo-server-1\nSYMBOL={symbol}\nBID=1.0850\nASK=1.0852\n"
                 f"BALANCE=10000\nEQUITY=10000\nMODE=DEMO\n")
         if spec:
             body += "SPEC=" + "|".join(str(x) for x in spec) + "\n"
@@ -141,7 +141,7 @@ try:
     print("\n3. a CLOSE with no known position is refused")
     tok3 = mb.generate_secret("bind-user-2")
     broker3 = mb.MT5Broker(types.SimpleNamespace(USER_ID="bind-user-2"))
-    mb.handle_sync(f"SECRET={tok3}\nINSTALL=test-install\nLOGIN=123456\nSERVER=demo-server-1\n"
+    mb.handle_sync(f"SECRET={tok3}\nSESSION=test-session\nINSTALL=test-install\nLOGIN=123456\nSERVER=demo-server-1\n"
                    "MODE=DEMO\nSYMBOL=GBPUSD\nPOSITION=NONE\n")
     try:
         broker3.close_position("GBPUSD")
@@ -156,7 +156,7 @@ try:
     broker4 = mb.MT5Broker(types.SimpleNamespace(USER_ID="bind-user-3"))
     # contractSize=100_000, volMin=0.10, volStep=0.01, volMax=50, digits=5 —
     # a broker whose real minimum (0.10) is well above the 0.01 floor.
-    sync_body = (f"SECRET={tok4}\nINSTALL=test-install\nLOGIN=123456\nSERVER=demo-server-1\nSYMBOL=EURUSD\nBID=1.0850\nASK=1.0852\n"
+    sync_body = (f"SECRET={tok4}\nSESSION=test-session\nINSTALL=test-install\nLOGIN=123456\nSERVER=demo-server-1\nSYMBOL=EURUSD\nBID=1.0850\nASK=1.0852\n"
                 f"BALANCE=10000\nEQUITY=10000\nMODE=DEMO\n"
                 f"SPEC=100000|0.10|0.01|50|5\nPOSITION=NONE\n")
     mb.handle_sync(sync_body)
@@ -179,7 +179,7 @@ try:
           "never served in CMD=, without needing an ACK at all")
     tok6 = mb.generate_secret("bind-user-4")
     broker6 = mb.MT5Broker(types.SimpleNamespace(USER_ID="bind-user-4"))
-    body6 = (f"SECRET={tok6}\nINSTALL=test-install\nLOGIN=123456\nSERVER=demo-server-1\nSYMBOL=EURUSD\nBID=1.0850\nASK=1.0852\n"
+    body6 = (f"SECRET={tok6}\nSESSION=test-session\nINSTALL=test-install\nLOGIN=123456\nSERVER=demo-server-1\nSYMBOL=EURUSD\nBID=1.0850\nASK=1.0852\n"
              f"BALANCE=10000\nEQUITY=10000\nMODE=DEMO\nPOSITION=NONE\n")
     mb.handle_sync(body6)
     broker6.place_order("BUY", 100_000, "EURUSD", sl=1.07, tp=1.10)
@@ -206,7 +206,7 @@ try:
     tok7 = mb.generate_secret("bind-user-5")
     broker7 = mb.MT5Broker(types.SimpleNamespace(USER_ID="bind-user-5"))
     check("no leverage before any sync", broker7.leverage_for("EURUSD") is None)
-    body7 = (f"SECRET={tok7}\nINSTALL=test-install\nLOGIN=123456\nSERVER=demo-server-1\nSYMBOL=EURUSD\nBID=1.0850\nASK=1.0852\n"
+    body7 = (f"SECRET={tok7}\nSESSION=test-session\nINSTALL=test-install\nLOGIN=123456\nSERVER=demo-server-1\nSYMBOL=EURUSD\nBID=1.0850\nASK=1.0852\n"
              f"BALANCE=10000\nEQUITY=10000\nMODE=DEMO\nLEVERAGE=100\n"
              f"POSITION=NONE\n")
     mb.handle_sync(body7)
@@ -217,7 +217,7 @@ try:
           "answers None for a symbol this bridge is not attached to")
     tok8 = mb.generate_secret("bind-user-6")
     broker8 = mb.MT5Broker(types.SimpleNamespace(USER_ID="bind-user-6"))
-    body8 = (f"SECRET={tok8}\nINSTALL=test-install\nLOGIN=123456\nSERVER=demo-server-1\nSYMBOL=EURUSD\nBID=1.0850\nASK=1.0852\n"
+    body8 = (f"SECRET={tok8}\nSESSION=test-session\nINSTALL=test-install\nLOGIN=123456\nSERVER=demo-server-1\nSYMBOL=EURUSD\nBID=1.0850\nASK=1.0852\n"
              f"BALANCE=10000\nEQUITY=10000\nMODE=DEMO\n"
              f"POSITION=555|SELL|0.20|1.09000|1.09500|1.08000\n")
     mb.handle_sync(body8)

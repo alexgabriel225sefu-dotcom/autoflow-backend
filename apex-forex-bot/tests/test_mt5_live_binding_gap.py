@@ -113,7 +113,7 @@ try:
     secret = _mt5link.connect(USER)["secret"]
 
     def sync(mode):
-        body = (f"SECRET={secret}\nINSTALL=test-install\nLOGIN=123456\nSERVER=demo-server-1\nSYMBOL=EURUSD\nBID=1.10000\nASK=1.10020\n"
+        body = (f"SECRET={secret}\nSESSION=test-session\nINSTALL=test-install\nLOGIN=123456\nSERVER=demo-server-1\nSYMBOL=EURUSD\nBID=1.10000\nASK=1.10020\n"
                 f"BALANCE=5000.00\nEQUITY=5000.00\nMODE={mode}\n")
         status, resp = mb.handle_sync(body)
         assert status in (200, 409) and "CMD=" not in resp, (status, resp)
