@@ -266,9 +266,9 @@ try:
           'AckRedeliverable(id, "WRONG_SYMBOL")' in EA_SRC)
     check("WRONG_POSITION now acks through AckRedeliverable, not AckCommand",
           'AckRedeliverable(id, "WRONG_POSITION")' in EA_SRC)
-    check("the EA stays on v2.14 — this round is logic-only, no new "
+    check("the EA reports v2.15 — this round is logic-only, no new "
           "wire fields",
-          '#property version   "2.14"' in EA_SRC)
+          '#property version   "2.15"' in EA_SRC)
 
     print("\n[3b] the server only marks a command delivered=True when it "
           "actually passes the symbol filter that decides the CMD= "

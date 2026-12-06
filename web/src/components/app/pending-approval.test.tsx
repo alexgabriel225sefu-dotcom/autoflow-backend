@@ -26,14 +26,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup } from "@testing-library/react";
 import type { ApiResult } from "@/lib/api";
 
-const calls: { path: string; init?: { method?: string } }[] = [];
+const calls: { path: string; init?: { method?: string; body?: unknown } }[] = [];
 let routes: Record<string, unknown> = {};
 
 vi.mock("@/lib/api", async (orig) => {
   const actual = await orig<typeof import("@/lib/api")>();
   return {
     ...actual,
-    api: vi.fn(async (path: string, init?: { method?: string }) => {
+    api: vi.fn(async (path: string, init?: { method?: string; body?: unknown }) => {
       calls.push({ path, init });
       const key = Object.keys(routes)
         .sort((a, b) => b.length - a.length)
@@ -51,6 +51,7 @@ function approval(over: Record<string, unknown> = {}) {
     symbol: "EURUSD", side: "BUY", price: 1.0987, confidence: 60,
     reasoning: "RSI(14) 24.3 below 30", keyFactors: ["rsi"],
     detailKnown: true, proposedAt: 1_000, ageSec: 30,
+    intentId: "approval:EURUSD:BUY:1000",
     expiresAt: 1_300, expiresInSec: 270, expired: false,
     actionable: true, refusal: null,
     ...over,
@@ -204,7 +205,8 @@ describe("answering it", () => {
       fireEvent.click(screen.getByRole("button", { name: /^Yes$/ }));
     });
     await waitFor(() => expect(calls.some((c) => c.path === "approvals/approve"
-      && c.init?.method === "POST")).toBe(true));
+      && c.init?.method === "POST"
+      && JSON.stringify(c.init.body) === JSON.stringify({ intent_id: "approval:EURUSD:BUY:1000" }))).toBe(true));
     // The server's sentence, not one written here. It is the only thing that
     // knows what the broker did.
     await waitFor(() => expect(screen.getByText(/opened at 1\.0988/)).toBeTruthy());

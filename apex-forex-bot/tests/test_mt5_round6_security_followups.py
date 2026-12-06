@@ -344,8 +344,8 @@ try:
           "GlobalVariable list forever",
           "StringFind(name, GV_PREFIX) != 0 && StringFind(name, GV_TOMBSTONE) != 0"
           in EA_SRC)
-    check("EA stays on v2.14 — round 6 is logic-only",
-          '#property version   "2.14"' in EA_SRC)
+    check("EA reports v2.15 — round 6 is logic-only",
+          '#property version   "2.15"' in EA_SRC)
 
 finally:
     store.restore()

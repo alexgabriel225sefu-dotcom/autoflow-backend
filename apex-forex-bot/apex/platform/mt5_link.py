@@ -121,7 +121,7 @@ def activate(user_id: str) -> dict:
             "MODE_UNVERIFIED",
             "the EA has not reported a verified account mode yet — make "
             "sure it is running and has synced at least once since "
-            "installing ApexBridge v2.14 with LOGIN support")
+            "installing ApexBridge v2.15 with LOGIN support")
     if mode != "demo":
         raise ActivationRefused(
             "LIVE_CLOSED",
@@ -133,7 +133,7 @@ def activate(user_id: str) -> dict:
         raise ActivationRefused(
             "MODE_UNVERIFIED",
             "a fresh DEMO login and broker server are required — update to "
-            "ApexBridge v2.14 with SERVER support and resync")
+            "ApexBridge v2.15 with SERVER support and resync")
     user_store.update(user_id, {
         "broker_kind": "mt5", "mt5_active_login": login,
         # Persisted alongside the login, not just the login alone: a login

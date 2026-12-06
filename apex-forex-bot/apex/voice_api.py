@@ -163,7 +163,8 @@ def _rate_ok(user_id) -> bool:
 # ─── Pending financial intents ────────────────────────────
 
 def confirm_required(user) -> bool:
-    return bool((user or {}).get("voice_confirm", True))
+    user = user or {}
+    return user.get("broker_kind") == "mt5" or bool(user.get("voice_confirm", True))
 
 
 # Words that mean "go ahead" and "don't", in both languages this bot is used
@@ -440,8 +441,11 @@ def confirm(token, confirm_id, agreed=True):
     try:
         # Straight to the same tool runner the assistant uses, with no guard, so
         # there is exactly one execution path and no second interpretation.
+        mt5_close = (intent["tool"] == "close_position"
+                     and user_store.load(user_id).get("broker_kind") == "mt5")
         raw = assistant._run_tool(intent["tool"], intent.get("input") or {},
-                                  user_id, None)
+                                  user_id, None,
+                                  **({"intent_id": f"voice:{confirm_id}"} if mt5_close else {}))
         res = json.loads(raw)
     except Exception as e:
         print(f"[Voice] confirm failed for {user_id}: {e}")
@@ -456,4 +460,7 @@ def confirm(token, confirm_id, agreed=True):
         side = str((intent.get("input") or {}).get("side", "")).upper()
         sym = str((intent.get("input") or {}).get("symbol", "")).replace("_", "")
         return {"ok": True, "status": 200, "reply": f"Done. {side} {sym} is open."}
+    if res.get("pending"):
+        return {"ok": True, "status": 200,
+                "reply": "The close was queued. Check the platform for confirmation."}
     return {"ok": True, "status": 200, "reply": "Done. Your position is closed."}

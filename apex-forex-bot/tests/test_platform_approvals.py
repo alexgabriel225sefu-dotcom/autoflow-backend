@@ -630,6 +630,19 @@ _st, _b = call("POST", "/api/v1/approvals/reject")
 check("dismissing it answers 200", _st == 200 and _b["rejected"] is True,
       json.dumps(_b))
 
+# An MT5 approval is bound to the exact proposal already displayed.
+set_pending(ts=_time.time())
+AP.user_store.update(USER, {"broker_kind": "mt5"})
+_current_intent = AP.pending(USER)["approval"]["intentId"]
+for invalid_body, expected in ((None, "INVALID_MT5_INTENT_ID"),
+                               ({"intent_id": 1}, "INVALID_MT5_INTENT_ID"),
+                               ({"intent_id": "approval:EURUSD:BUY:0"}, "APPROVAL_CHANGED")):
+    _st, _b = call("POST", "/api/v1/approvals/approve", body=invalid_body)
+    check(f"MT5 approval rejects {expected} before consuming the proposal",
+          _st == 409 and _b["error"]["code"] == expected
+          and AP.pending(USER)["approval"]["intentId"] == _current_intent)
+AP.user_store.update(USER, {"broker_kind": "ctrader"})
+
 # The email gate, which runs BEFORE anything is placed. An unconfirmed address
 # is an authentication refusal (401), not a state one, and the thing that
 # matters is that the suggestion is still there afterwards: the gate refused

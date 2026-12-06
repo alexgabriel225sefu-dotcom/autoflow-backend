@@ -99,7 +99,7 @@ def run_open(symbol="EURUSD"):
         GATES.live_entitlement = lambda uid, u=None: ("allowed", "stubbed")
         out = UL.force_trade(USER, "BUY", symbol=symbol, lots=0.01,
                              sl_override=1.0900, tp_override=1.0960,
-                             origin="manual")
+                             origin="manual", intent_id="manual-test-open")
     finally:
         for name, fn in saved.items():
             setattr(UL, name, fn)
@@ -139,7 +139,7 @@ def run_close(symbol="GBPUSD"):
         UL._make_broker = lambda user, user_id=None: (br, _REAL_CFG)
         UL._persist_open_position = lambda uid, cfg, pos: writes.append(pos)
         GATES.live_entitlement = lambda uid, u=None: ("allowed", "stubbed")
-        out = UL.force_close(USER, origin="manual")
+        out = UL.force_close(USER, origin="manual", intent_id="manual-test-close")
         with UL._lock:
             still_there = (UL._loops.get(USER, {}).get("dash", {})
                           .get("openPosition"))

@@ -132,7 +132,10 @@ export function PendingApproval() {
   const why = refusalWords(a.refusal, gone);
 
   async function approve() {
-    const res = await api<ApprovalResult>("approvals/approve", { method: "POST" });
+    const res = await api<ApprovalResult>("approvals/approve", {
+      method: "POST",
+      body: a?.intentId ? { intent_id: a.intentId } : undefined,
+    });
     // Named paths, every one of them: this card sits on the dashboard beside
     // a positions panel and a journal panel that have just become wrong, and
     // the shell's unread badge has just changed too.

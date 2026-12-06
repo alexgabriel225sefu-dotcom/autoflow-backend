@@ -1077,7 +1077,10 @@ def _dispatch(method, route, headers, body, query=None):
                 # a client must always be able to say no, and refusing that
                 # would leave them with a proposal they cannot answer.
                 _id.require_verified_email(p)
-                return _ok(_appr.approve(p.user_id))
+                approval_body = _body(body) or {}
+                options = ({"intent_id": approval_body["intent_id"]}
+                           if "intent_id" in approval_body else {})
+                return _ok(_appr.approve(p.user_id, **options))
             return _ok(_appr.reject(p.user_id))
         except _appr.ApprovalRefused as e:
             # 409, and translated here rather than in `_handle`'s clause list:

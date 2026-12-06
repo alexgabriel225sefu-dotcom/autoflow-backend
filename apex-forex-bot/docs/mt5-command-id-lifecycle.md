@@ -10,8 +10,11 @@ server immediately before trading.
 An intent ID identifies a decision, independently of order size, stop,
 target and the ledger's time window. The controller supplies an identity
 from the rule decision, approval, bar signal, or position-ticket close.
-A manual caller can supply `intent_id` on its first request and reuse it
-on every retry. A manual OPEN with no explicit ID is a new decision.
+Every manual MT5 OPEN or CLOSE requires a valid `intent_id` on the first
+submission and every retry. The browser sends the displayed proposal ID,
+the confirmed voice flow reuses its confirmation ID, and MCP callers
+choose an ID once per action. IDs are 1–128 ASCII letters, digits or
+`_.:+-` and must begin with a letter or digit.
 Callers that need to retry after losing an entire response must choose
 and retain their ID before submitting. Position-based closes default to
 the position ticket. A caller authorizing a new close attempt on that
@@ -41,7 +44,8 @@ retain parameter-keyed deduplication for unresolved work only.
 2. **Recorded.** SET NX stores the authorized command, account and
    generation before queue append. A strict read confirms the
    first-writer value. If a retry reaches this step with a different
-   account, generation, symbol or action, the request fails closed.
+   account, generation, symbol, side, size, stops or position, the request
+   fails closed.
 3. **Queued.** Queue CAS appends the command if its ID is absent. A
    duplicate append preserves the original row. **Sent** sets
    `delivered` and `ever_delivered` in the same queue CAS before emitting
@@ -84,3 +88,13 @@ by `WRONG_SYMBOL`.
 | Removal CAS response lost | The outcome is already durable whether or not the old row remains. Reads and later CAS attempts converge without re-execution. |
 | STOP_REQUESTED / MT5_ACCOUNT_REFUSED before any send | Persist a terminal result before removing the row. Another decision can use the same parameters. |
 | STOP_REQUESTED / MT5_ACCOUNT_REFUSED after any send | Keep the row and its ID until an authoritative result. The refusal prevents further CMD delivery but cannot cancel an execution already in flight. |
+
+
+A replayed fill is reconciled from the EA position snapshot. The engine's
+position-read block at `broker.get_open_position(symbol)` adopts confirmed
+positions on subsequent ticks. A replay neither books a second trade nor
+restores the pre-order snapshot. When no position is visible yet, the
+pending snapshot remains available for reconciliation.
+
+ApexBridge v2.15 mirrors its installation ID in `FILE_COMMON`. See the
+[VPS migration runbook](MT5_VPS_MIGRATION.md) for what carries across hosts.

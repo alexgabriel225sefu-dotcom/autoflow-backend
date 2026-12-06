@@ -90,6 +90,7 @@ so mt5_link.activate() and place_order() both refuse (MODE_UNVERIFIED /
 MT5_ACCOUNT_REFUSED) until it upgrades, rather than binding a command to
 the login alone.
 """
+import re
 import hashlib
 import json
 import secrets
@@ -111,7 +112,7 @@ STALE_AFTER = 90          # seconds without a sync -> bridge considered offline
 # Plain text, same "ERR=<code>|<message>" shape the EA's own Journal lines
 # already parse out of the bad-secret and rate-limit refusals.
 ERR_INSTALL_REQUIRED = (
-    "ERR=upgrade_required|install ApexBridge v2.14 with LOGIN support before trading")
+    "ERR=upgrade_required|install ApexBridge v2.15 (minimum v2.14 with LOGIN support) before trading")
 ERR_INSTALL_MISMATCH = (
     "ERR=install_mismatch|this secret is bound to another installation — "
     "regenerate it from the dashboard to move it here")
@@ -390,6 +391,16 @@ def _ever_delivered(command):
     return bool(command.get("ever_delivered") or command.get("delivered"))
 
 
+def valid_intent_id(intent_id):
+    return isinstance(intent_id, str) and re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_.:+-]{0,127}", intent_id) is not None
+
+
+def _decision_terms(command):
+    fields = command["line"].split("|")
+    return fields[1:-1]  # Authorized wire terms, excluding the retry's new clock.
+
+
 def _decision_key(user_id, intent_id):
     digest = hashlib.sha256(str(intent_id).encode()).hexdigest()
     return _intent_store_key(user_id, "decision:" + digest)
@@ -419,8 +430,11 @@ def _remember_decision(user_id, intent_id, generation, command):
     if (saved["generation"] != generation or original["id"] != command["id"]
             or original["login"] != command["login"] or original["server"] != command["server"]
             or original["symbol"] != command["symbol"]
-            or original["line"].split("|")[1] != command["line"].split("|")[1]):
-        raise RuntimeError("MT5 decision belongs to another account, symbol or action")
+            or _decision_terms(original) != _decision_terms(command)
+            or any(field in original and original[field] != command.get(field)
+                   for field in ("requested_units", "requested_sl", "requested_tp"))):
+        raise RuntimeError(
+            "MT5 intent mismatch: account, symbol, side, size, stops, or position changed")
     return original
 
 
@@ -474,7 +488,9 @@ def _stable_command_id(user_id, intent_key, *, durable_decision=False) -> int:
             # NX may win, lose, or commit without returning a reply.
             # Only the strict read on the next pass can establish the ID.
             if user_store._USE_REDIS:
-                user_store.set_blob_nx(key, candidate)
+                written = user_store.set_blob_nx(key, candidate)
+                if written is None:
+                    raise user_store.StoreUnavailable("MT5 command ID store unreachable")
                 continue
             # Dev-local: no shared store, single process, not truly
             # atomic — same accepted caveat _cas_queue's own dev-local
@@ -487,7 +503,9 @@ def _stable_command_id(user_id, intent_key, *, durable_decision=False) -> int:
         # outcome) -> replace it, but only via a write whose own result
         # says it won.
         if user_store._USE_REDIS:
-            _store.replace_if_unchanged(key, existing, candidate)
+            result = _store.replace_if_unchanged(key, existing, candidate)
+            if result == "unavailable":
+                raise user_store.StoreUnavailable("MT5 command ID store unreachable")
             # "conflict" (someone else replaced it first) or "missing"
             # (it vanished between our read and this write) — either
             # way, re-read and try again rather than trust `candidate`.
@@ -1468,6 +1486,7 @@ class MT5Broker:
             new_cmd = {"id": cmd_id, "line": line, "login": login,
                        "server": server, "symbol": sym_for_ea,
                        "intent_key": intent_key, "decision_id": intent_id,
+                       "requested_units": units, "requested_sl": sl, "requested_tp": tp,
                        "engine_order": self.engine_account}
             if intent_id is not None:
                 new_cmd = _remember_decision(self.user_id, intent_id, generation, new_cmd)

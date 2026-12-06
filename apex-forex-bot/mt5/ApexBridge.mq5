@@ -95,12 +95,13 @@
 //+------------------------------------------------------------------+
 #property copyright "Apex4Traders"
 #property link      "https://apex4traders.com"
-#property version   "2.14"
+#property version   "2.15"
 #property strict
 
 #include <Trade/Trade.mqh>
 
 input string BotURL      = "https://apex4traders-api.onrender.com"; // Bot URL (no trailing slash)
+input string InstallStorageSlot = "";  // Optional portable slot for one installation
 input string Secret      = "";                                // Bridge secret from Apex4Traders
 input int    SyncSeconds = 10;                                // Sync interval (seconds)
 input int    CandleCount = 210;                               // Candles sent to the bot
@@ -125,27 +126,94 @@ int     g_installBlocked = 0;  // count of consecutive ERR=install_mismatch repl
 #define GV_INSTALL_ID "ApexBridgeInstallId"
 #define GV_EXECUTION_LOCK "ApexBridgeExecutionLock"
 #define GV_IN_FLIGHT "ApexBridgeInFlight_"
+string InstallIdFile()
+{
+   string slot = InstallStorageSlot;
+   if(slot == "")
+   {
+      // FILE_COMMON is shared by all desktop terminals. Isolate the default
+      // file to this terminal so two installs never inherit each other's ID.
+      string path = TerminalInfoString(TERMINAL_DATA_PATH);
+      uint hash = 2166136261;
+      for(int i = 0; i < StringLen(path); i++)
+         hash = (hash ^ StringGetCharacter(path, i)) * 16777619;
+      slot = "local_" + IntegerToString((long)hash);
+   }
+   else
+   {
+      if(StringLen(slot) > 40) return "";
+      for(int i = 0; i < StringLen(slot); i++)
+      {
+         ushort c = StringGetCharacter(slot, i);
+         if(!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-'))
+            return "";
+      }
+      slot = "portable_" + slot;
+   }
+   return "ApexBridgeInstallId_" + slot + ".bin";
+}
+
+bool ValidInstallId(double id)
+{
+   return MathIsValidNumber(id) && id > 0 && id < 9007199254740992.0 &&
+          MathFloor(id) == id;
+}
+
+double ReadInstallIdFile(string name)
+{
+   int h = FileOpen(name, FILE_READ | FILE_BIN | FILE_COMMON | FILE_SHARE_READ);
+   if(h == INVALID_HANDLE) return 0;
+   double id = FileSize(h) == 8 ? FileReadDouble(h) : 0;
+   FileClose(h);
+   return ValidInstallId(id) ? id : 0;
+}
+
+bool WriteInstallIdFile(string name, double id)
+{
+   int h = FileOpen(name, FILE_WRITE | FILE_BIN | FILE_COMMON);
+   if(h == INVALID_HANDLE) return false;
+   bool wrote = FileWriteDouble(h, id) == 8;
+   FileFlush(h);
+   FileClose(h);
+   return wrote && ReadInstallIdFile(name) == id;
+}
+
 string GetInstallId()
 {
-   if(!GlobalVariableCheck(GV_INSTALL_ID))
+   string file = InstallIdFile();
+   if(file == "") return "";
+   double id = 0;
+   bool hasGlobal = GlobalVariableCheck(GV_INSTALL_ID);
+   bool hasFile = FileIsExist(file, FILE_COMMON);
+   bool validGlobal = hasGlobal && GlobalVariableGet(GV_INSTALL_ID, id) &&
+                      ValidInstallId(id);
+   if(!validGlobal)
    {
-      string path = TerminalInfoString(TERMINAL_DATA_PATH);
-      uint seed = (uint)TimeLocal() ^ GetTickCount() ^ (uint)GetMicrosecondCount();
-      for(int i = 0; i < StringLen(path); i++)
-         seed = (seed ^ StringGetCharacter(path, i)) * 16777619;
-      MathSrand((int)seed);
-      // Four draws form an exactly representable integer independent of the
-      // broker login. Keep using any ID already persisted by this terminal.
-      double id = (double)MathRand() * 274877906944.0 +
-                  (double)MathRand() * 8388608.0 +
-                  (double)MathRand() * 256.0 + (double)(MathRand() % 256);
-      if(id == 0 || GlobalVariableSet(GV_INSTALL_ID, id) == 0)
-         return "";
+      id = ReadInstallIdFile(file);
+      if(!ValidInstallId(id))
+      {
+         // A damaged or unreadable existing identity must never silently
+         // create a fresh installation and try to replace the binding.
+         if(hasGlobal || hasFile) return "";
+         string path = TerminalInfoString(TERMINAL_DATA_PATH);
+         uint seed = (uint)TimeLocal() ^ GetTickCount() ^ (uint)GetMicrosecondCount();
+         for(int i = 0; i < StringLen(path); i++)
+            seed = (seed ^ StringGetCharacter(path, i)) * 16777619;
+         MathSrand((int)seed);
+         id = (double)MathRand() * 274877906944.0 +
+              (double)MathRand() * 8388608.0 +
+              (double)MathRand() * 256.0 + (double)(MathRand() % 256);
+         if(!ValidInstallId(id)) return "";
+      }
+      if(GlobalVariableSet(GV_INSTALL_ID, id) == 0) return "";
       GlobalVariablesFlush();
    }
-   double stored = 0;
-   if(!GlobalVariableGet(GV_INSTALL_ID, stored) || stored <= 0) return "";
-   return DoubleToString(stored, 0);
+   // The terminal global is primary if both copies exist. Some hosted
+   // terminals cannot write Common/Files; a valid primary still works.
+   if(ReadInstallIdFile(file) != id && !WriteInstallIdFile(file, id))
+      Print("ApexBridge: could not mirror the installation ID to Common/Files.");
+   return DoubleToString(id, 0);
 }
 
 //+------------------------------------------------------------------+
@@ -266,7 +334,7 @@ void OnTimer()
          g_installBlocked++;
          if(g_installBlocked == 1 || g_installBlocked % 30 == 0)
             Print("ApexBridge: the server refused this sync — update to the latest ",
-                  "ApexBridge.mq5 (2.14 or later) and reattach it.");
+                  "ApexBridge.mq5 (2.15 recommended) and reattach it.");
          return;
       }
       if(StringFind(errBody, "ERR=MT5_ACCOUNT_REFUSED") == 0 ||

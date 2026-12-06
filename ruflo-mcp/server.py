@@ -282,17 +282,21 @@ def send_telegram(product: str, user_id: str, text: str, confirm: bool = False) 
 
 
 @mcp.tool()
-def force_close(product: str, user_id: str) -> dict:
-    """Immediately close a user's open position at the broker."""
-    return _call(product, "force_close", {"user_id": user_id})
+def force_close(product: str, user_id: str, intent_id: str, confirm: bool = False) -> dict:
+    """Close a position. Choose an intent_id once per action and reuse it on retries."""
+    return _call(product, "force_close", {
+        "user_id": user_id, "intent_id": intent_id, "confirm": confirm,
+    })
 
 
 @mcp.tool()
-def open_trade(product: str, user_id: str, side: str, symbol: str = None) -> dict:
+def open_trade(product: str, user_id: str, side: str, intent_id: str,
+               symbol: str = None, confirm: bool = False) -> dict:
     """Open a trade on command: side = BUY or SELL, optional symbol (defaults to
     the user's current symbol). SAFETY: demo accounts only — the bot refuses on a
-    real-money account, so this can never place a live order remotely."""
-    args = {"user_id": user_id, "side": side}
+    real-money account. Choose an intent_id once per action and reuse it on retries."""
+    args = {"user_id": user_id, "side": side, "intent_id": intent_id,
+            "confirm": confirm}
     if symbol:
         args["symbol"] = symbol
     return _call(product, "force_trade", args)

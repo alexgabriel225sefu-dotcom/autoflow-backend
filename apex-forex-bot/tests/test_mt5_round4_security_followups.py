@@ -220,8 +220,8 @@ try:
           ea_src.count("IsCommandAccount(login, server)") == 2)
     check("the EA reports its own server on every sync",
           'body += "SERVER=" + AccountInfoString(ACCOUNT_SERVER)' in ea_src)
-    check("EA stays on v2.14 — this round is wire-additive only",
-          '#property version   "2.14"' in ea_src)
+    check("EA reports v2.15 — this round is wire-additive only",
+          '#property version   "2.15"' in ea_src)
 
     print("\n[2] the durable-queue append is idempotent on the command id")
     U2 = "r4-idempotent-append"

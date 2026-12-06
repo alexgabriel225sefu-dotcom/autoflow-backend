@@ -382,6 +382,7 @@ def pending(user_id, *, now=None):
         # implying the rest is empty because there was nothing to say.
         "detailKnown": bool(detail),
         "proposedAt": ts,
+        "intentId": f"approval:{symbol}:{side}:{ts}",
         "ageSec": round(age, 1),
         "expiresAt": ts + EXPIRY_S,
         # The browser counts down from THIS rather than from `expiresAt`
@@ -408,7 +409,7 @@ def pending(user_id, *, now=None):
     }}
 
 
-def approve(user_id, *, now=None, executor=None):
+def approve(user_id, *, now=None, executor=None, intent_id=None):
     """Place the suggested trade through the engine's order controller.
 
     Idempotent in the only sense that matters: a second call cannot open a
@@ -428,6 +429,20 @@ def approve(user_id, *, now=None, executor=None):
     corr = uuid.uuid4().hex
 
     rec = _record(user_id)
+    if rec.get("broker_kind") == "mt5" or intent_id is not None:
+        from apex.brokers import mt5_bridge
+
+        if not mt5_bridge.valid_intent_id(intent_id):
+            raise ApprovalRefused("INVALID_MT5_INTENT_ID",
+                                  "Send the intent_id shown for this approval.")
+        if intent_id.startswith("approval:"):
+            _, previous = mt5_bridge.read_decision(user_id, intent_id)
+            if previous is not None:
+                filled = previous["status"] in ("FILLED", "PARTIAL")
+                return {"status": "ok", "outcome": "placed" if filled else "refused",
+                        "order": previous, "approval": None,
+                        "detail": f"MT5 order outcome: {previous['status']}."}
+
     parsed = _parse(rec.get("pending_suggestion"))
     if not parsed:
         raise ApprovalRefused(
@@ -436,6 +451,10 @@ def approve(user_id, *, now=None, executor=None):
             "have just approved one, check your open positions rather than "
             "approving again")
     symbol, side, ts = parsed
+    proposal_intent = f"approval:{symbol}:{side}:{ts}"
+    if intent_id is not None and intent_id != proposal_intent:
+        raise ApprovalRefused("APPROVAL_CHANGED",
+                              "This approval no longer matches the pending setup.")
     if now - ts >= EXPIRY_S:
         # Refused, and deliberately NOT cleared. Clearing on a read that may
         # have raced the loop writing a fresh suggestion would delete the new
@@ -492,7 +511,7 @@ def approve(user_id, *, now=None, executor=None):
     # would eventually disagree about one trade.
     try:
         result = executor(user_id, side, symbol=symbol, origin=ORIGIN,
-                          **({"intent_id": f"approval:{symbol}:{side}:{ts}"}
+                          **({"intent_id": proposal_intent}
                              if default_executor else {}))
     except Exception as e:                                  # noqa: BLE001
         # The controller did not answer at all. `force_trade` guards its own

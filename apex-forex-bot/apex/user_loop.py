@@ -2,7 +2,6 @@
 import os
 import threading
 import time
-import uuid
 from datetime import datetime
 from apex import user_store, indicators, ai, strategies, forex, news, market
 from apex import access, sentinel, institutional, cot, ledger
@@ -5263,7 +5262,15 @@ def _loop(user_id, alert_fn, gen=None):
                                 ledger.record(_rid, _order_res)
                                 if (_order_res or {}).get("replayed"):
                                     order_ok = False
-                                    _persist_open_snapshot(_prev_snap)
+                                    if _order_res["status"] in ("FILLED", "CLOSED", "PARTIAL"):
+                                        try:
+                                            _mt5_replay_position(broker, symbol, _order_res,
+                                                                 _persist_open_snapshot)
+                                        except Exception:
+                                            # The next tick reads the EA snapshot again.
+                                            pass
+                                    else:
+                                        _persist_open_snapshot(_prev_snap)
                                     _order_res = None
                             except _StopBeforeSend:
                                 order_ok = False
@@ -6118,6 +6125,26 @@ def _mt5_replayed_result(outcome, intent_id):
     return {**outcome, "ok": False, "error": status, "intentId": intent_id}
 
 
+def _mt5_intent_error(user, intent_id):
+    if user.get("broker_kind") != "mt5" and intent_id is None:
+        return None
+    from apex.brokers import mt5_bridge
+
+    if not mt5_bridge.valid_intent_id(intent_id):
+        return {"ok": False, "error": "INVALID_MT5_INTENT_ID",
+                "detail": "Provide a valid intent_id and reuse it for every retry."}
+    return None
+
+
+def _mt5_replay_position(broker, symbol, outcome, persist):
+    """Only an EA position snapshot may replace a confirmed replay's snapshot."""
+    if outcome["status"] not in ("FILLED", "CLOSED", "PARTIAL"):
+        return
+    position = broker.get_open_position(symbol)
+    if position:
+        persist(position)
+
+
 def _mt5_previous_decision(user_id, user, intent_id):
     if intent_id is None:
         return None
@@ -6163,12 +6190,15 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
     # signal — but they do have to clear the same entitlement, risk, ownership
     # and idempotency checks, because an order is an order whoever asked.
     # (Sizing happens below; the gate is re-entered with the real units.)
+    intent_error = _mt5_intent_error(user, intent_id)
+    if intent_error is not None:
+        return intent_error
     previous = _mt5_previous_decision(user_id, user, intent_id)
     if previous is not None:
         return previous
     broker, cfg = _make_broker(user, user_id)
     if hasattr(broker, "decision_result") and intent_id is None:
-        intent_id = "manual:" + uuid.uuid4().hex
+        return _mt5_intent_error({"broker_kind": "mt5"}, intent_id)
     sym = (symbol or cfg.SYMBOL).upper()
     # Crypto, indices, stocks, ETFs and USD-less FX crosses are all refused,
     # each for a concrete reason — see forex.is_tradeable. Accepting one would
@@ -6550,6 +6580,9 @@ def force_close(user_id, origin="manual", emergency=False, *, intent_id=None):
     user_id = str(user_id)
     user = user_store.load(user_id)
 
+    intent_error = _mt5_intent_error(user, intent_id)
+    if intent_error is not None:
+        return intent_error
     previous = _mt5_previous_decision(user_id, user, intent_id)
     if previous is not None:
         return previous
@@ -6682,7 +6715,7 @@ def open_position_count(user_id):
     return 1 if dash.get("openPosition") else None
 
 
-def force_close_all(user_id):
+def force_close_all(user_id, *, intent_id=None):
     """Close every open position on this account. The emergency stop.
 
     Deliberately built on force_close() rather than a fresh order path: that
@@ -6698,6 +6731,15 @@ def force_close_all(user_id):
     """
     user_id = str(user_id)
     closed, failed = [], []
+
+    user = user_store.load(user_id)
+    intent_error = _mt5_intent_error(user, intent_id)
+    if intent_error is not None:
+        return intent_error
+    # MT5 exposes one current position through its bridge. Delegate it
+    # once using the caller's action ID so replay cannot sweep newer trades.
+    if user.get("broker_kind") == "mt5":
+        return force_close(user_id, intent_id=intent_id)
 
     first = force_close(user_id)
     if first.get("ok"):

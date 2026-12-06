@@ -184,7 +184,7 @@ def _build_context(user_id: str) -> str:
     return "\n".join(lines)
 
 
-def _run_tool(name: str, inp: dict, user_id: str, send_status, guard=None) -> str:
+def _run_tool(name: str, inp: dict, user_id: str, send_status, guard=None, *, intent_id=None) -> str:
     """Run one tool for this account.
 
     `guard`, when given, is a callable (name, input) -> str | None. Returning a
@@ -233,7 +233,8 @@ def _run_tool(name: str, inp: dict, user_id: str, send_status, guard=None) -> st
     if name == "close_position":
         send_status("🔄 Closing position…")
         try:
-            result = user_loop.force_close(user_id)
+            result = (user_loop.force_close(user_id, intent_id=intent_id)
+                      if intent_id is not None else user_loop.force_close(user_id))
             return json.dumps(result)
         except Exception as e:
             return json.dumps({"ok": False, "error": str(e)})

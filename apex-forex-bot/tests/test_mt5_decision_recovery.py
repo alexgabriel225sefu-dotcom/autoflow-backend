@@ -55,10 +55,18 @@ uid = "late-retry"
 secret, broker = setup(uid)
 old = enqueue(broker, "original-decision")
 original = bridge._load_durable_queue(uid)[0][0]
-# The same decision cannot replace the persisted order terms after resizes.
-again = broker.place_order("BUY", 120_000, "EURUSD", sl=1.05, tp=1.16,
+# Every changed order term is refused, while the initial queue row survives.
+for side, units, sl, tp in (("SELL", 100_000, 1.07, 1.14),
+                            ("BUY", 100_001, 1.07, 1.14),
+                            ("BUY", 100_000, 1.06, 1.14),
+                            ("BUY", 100_000, 1.07, 1.15)):
+    try:
+        broker.place_order(side, units, "EURUSD", sl=sl, tp=tp,
                            intent_id="original-decision")
-assert again["orderId"] == old
+    except RuntimeError as exc:
+        assert "MT5 intent mismatch" in str(exc)
+    else:
+        raise AssertionError("a changed order term passed the intent check")
 assert bridge._load_durable_queue(uid)[0] == [original]
 assert f"CMD={old}|" in sync(secret)[1]
 # Record the fill, then lose the CAS confirmation after the actual write.
@@ -85,8 +93,26 @@ with patch.object(bridge, "_new_command_id", side_effect=AssertionError("retry m
 assert replay == {"status": "FILLED", "fillPrice": 1.10, "ticket": "98765",
                   "orderId": old, "replayed": True}
 assert bridge._load_durable_queue(uid)[0] == []
-# A retry still resolves against the original bridge after a broker switch.
 from apex import user_loop
+
+with patch.object(user_loop, "_make_broker", side_effect=AssertionError("built a broker")):
+    for invalid in (None, "", 42, "a b", "bad\nintent", "x" * 129):
+        assert user_loop.force_trade(uid, "BUY", intent_id=invalid)["error"] == "INVALID_MT5_INTENT_ID"
+        assert user_loop.force_close(uid, intent_id=invalid)["error"] == "INVALID_MT5_INTENT_ID"
+    result = user_loop.force_trade(uid, "BUY", "EURUSD", intent_id="original-decision")
+    assert result["ok"] and result["status"] == "FILLED" and result["orderId"] == old
+assert bridge._load_durable_queue(uid)[0] == []
+
+pos = {"positionId": "7", "symbol": "EURUSD", "side": "BUY"}
+snapshots = []
+reader = SimpleNamespace(get_open_position=lambda symbol: pos)
+user_loop._mt5_replay_position(reader, "EURUSD", result, snapshots.append)
+assert snapshots == [pos]
+reader.get_open_position = lambda symbol: None
+user_loop._mt5_replay_position(reader, "EURUSD", {"status": "CLOSED"}, snapshots.append)
+assert snapshots == [pos]  # The regular EA-position reconciliation owns the flat transition.
+
+# A retry still resolves against the original bridge after a broker switch.
 
 user_store.update(uid, {"broker_kind": "ctrader"})
 with patch.object(user_loop, "_make_broker", side_effect=AssertionError("retry opened another broker")):
@@ -118,5 +144,31 @@ for refusal in ("WRONG_SYMBOL", "WRONG_POSITION"):
     assert bridge._outcome_for(old) is None
     assert sync(secret, f"ACK={old}|FILLED|1.10\n")[0] == 200
     assert broker.decision_result("redelivery")["status"] == "FILLED"
+
+with (patch.object(user_store, "_USE_REDIS", True),
+      patch.object(bridge, "_live_mapping", return_value=(None, False)) as read,
+      patch.object(user_store, "set_blob_nx", return_value=None)):
+    try:
+        bridge._stable_command_id("outage", "intent", durable_decision=True)
+    except user_store.StoreUnavailable as exc:
+        assert "unreachable" in str(exc) and read.call_count == 1
+    else:
+        raise AssertionError("assignment did not fail closed")
+with (patch.object(user_store, "_USE_REDIS", True),
+      patch.object(bridge, "_live_mapping", return_value=("42", False)) as read,
+      patch.object(bridge._store, "replace_if_unchanged", return_value="unavailable")):
+    try:
+        bridge._stable_command_id("outage", "stale")
+    except user_store.StoreUnavailable as exc:
+        assert "unreachable" in str(exc) and read.call_count == 1
+    else:
+        raise AssertionError("stale replacement did not fail closed")
+
+ea = (Path(__file__).resolve().parents[1] / "mt5" / "ApexBridge.mq5").read_text()
+assert '#property version   "2.15"' in ea
+assert "FILE_READ | FILE_BIN | FILE_COMMON" in ea
+assert "FILE_WRITE | FILE_BIN | FILE_COMMON" in ea
+assert "if(GlobalVariableSet(GV_INSTALL_ID, id) == 0)" in ea
+assert "if(ReadInstallIdFile(file) != id && !WriteInstallIdFile(file, id))" in ea
 
 print("MT5 decision restart, replay, and monotonic delivery checks passed")

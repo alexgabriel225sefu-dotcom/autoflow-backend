@@ -1,4 +1,4 @@
-# Checklist verificare `ApexBridge.mq5` (v2.14) — cont MT5 DEMO, manual, în MetaEditor/MetaTrader
+# Checklist verificare `ApexBridge.mq5` (v2.15) — cont MT5 DEMO, manual, în MetaEditor/MetaTrader
 
 Acest document e pentru tine (owner), nu pentru automatizare. Nimic din el nu poate
 fi rulat de Claude — nu există toolchain MQL5 în mediul cloud, și scopul explicit
@@ -25,7 +25,7 @@ Rulează pașii în ordine. La final, raportează-mi rezultatul fiecărei secți
 
 - [ ] Un cont MT5 **demo** deschis, cu fonduri de test, pe un broker care oferă MT5.
 - [ ] `mt5/ApexBridge.mq5` (branch `claude/apex4traders-platform-v1`, versiunea
-      din antet trebuie să fie **2.14**) copiat în `MQL5/Experts`.
+      din antet trebuie să fie **2.15**) copiat în `MQL5/Experts`.
 - [ ] URL-ul bot-ului adăugat la **Tools → Options → Expert Advisors → Allow
       WebRequest for listed URL**.
 - [ ] Contul tău de platformă are MT5 **conectat** (`POST mt5/connect` din
@@ -205,14 +205,14 @@ server-side.
    mediu cu MT5 activ, oprește automatizarea și confirmă oprirea motorului.
    Lasă EA-ul vechi să trimită confirmările și verifică în terminal orice
    ordin fără ACK. Nu muta secretul cât timp există comenzi nerezolvate.
-2. Actualizează API-ul și recompilă EA-ul v2.14 din același commit. Noul API
+2. Actualizează API-ul și recompilă EA-ul v2.15 din același commit. Noul API
    nu mai livrează ordine fără protocolul v2.14 cu `INSTALL` și `LOGIN`.
    EA-ul v2.13 indică HTTP 400 în Journal. Răspunsul HTTP conține
    `ERR=upgrade_required` și versiunea, dar binarul v2.13 nu afișează
    corpul răspunsurilor de eroare. Un sync vechi poate confirma ordine din
    coada veche, fără să primească alte ordine.
 3. Cu motorul oprit și coada rezolvată, generează un secret nou, lipește-l
-   într-o singură instalare v2.14 și verifică sync-ul de pe contul DEMO.
+   într-o singură instalare v2.15 și verifică sync-ul de pe contul DEMO.
    După reinstalare, repetă rotația dacă ID-ul instalării s-a schimbat.
    Verifică activarea și un ciclu OPEN/CLOSE pe DEMO înainte de reluare.
 4. Dacă un ordin livrat nu are confirmare, verifică pozițiile și istoricul la

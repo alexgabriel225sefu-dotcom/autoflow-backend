@@ -819,6 +819,7 @@ export type PendingApproval = {
   keyFactors: string[];
   detailKnown: boolean;
   proposedAt: number;
+  intentId?: string;
   ageSec: number;
   expiresAt: number;
   expiresInSec: number;
@@ -840,10 +841,13 @@ export type ApprovalRead = {
 export type ApprovalResult = {
   status: "ok";
   /** "placed" — the order went through. "unknown" — the broker never said. */
-  outcome?: "placed" | "unknown";
+  outcome?: "placed" | "unknown" | "refused";
   order?: {
     symbol: string; side: string; price: number | null;
     units: number | null; stopLoss: number | null; takeProfit: number | null;
+  } | {
+    orderId: number; status: string; replayed: true;
+    fillPrice?: number | null; ticket?: string | null;
   } | null;
   detail?: string;
   rejected?: boolean;

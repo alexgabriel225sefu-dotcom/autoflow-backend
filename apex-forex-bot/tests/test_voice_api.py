@@ -287,7 +287,7 @@ print("\n14. The voice door still refuses money on the asking turn")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AS = open(os.path.join(ROOT, "apex", "assistant.py"), encoding="utf-8").read()
 check("the guard reaches the tool runner",
-      "def _run_tool(name: str, inp: dict, user_id: str, send_status, guard=None)" in AS)
+      "def _run_tool(name: str, inp: dict, user_id: str, send_status, guard=None, *, intent_id=None)" in AS)
 check("only tool-capable providers are preferred for acting",
       assistant.TOOL_CAPABLE == ("Gemini",), assistant.TOOL_CAPABLE)
 check("both money tools are guarded",
