@@ -418,17 +418,14 @@ class Handler(BaseHTTPRequestHandler):
         # invented ones, could send unbounded 1 MB requests, each parsed and
         # stored, with ACK lines free to remove queued commands as fast as
         # they arrived. Found in Codex's review of commit a38a1e3.
-        secret = ""
-        for ln in body.splitlines():
-            ln = ln.strip()
-            if not ln:
-                continue
-            key, _, val = ln.partition("=")
-            if key.strip().upper() == "SECRET":
-                secret = val
-                break
+        try:
+            fields, records = mt5_bridge.parse_sync(body)
+            invalid = False
+        except mt5_bridge.InvalidSync:
+            fields, records = {}, []
+            invalid = True
         allowed, _bucket, retry_after = ratelimit.check_mt5_sync(
-            secret, client_key=http_security.client_key(self))
+            fields.get("SECRET"), client_key=http_security.client_key(self))
         if not allowed:
             out = f"ERR=rate_limited|{int(retry_after)}".encode("utf-8")
             self.send_response(429)
@@ -442,10 +439,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(out)
             return True
         try:
-            status, text = mt5_bridge.handle_sync(body)
+            if invalid:
+                status, text = 400, "ERR=duplicate_field"
+            else:
+                status, text = mt5_bridge.handle_parsed_sync(fields, records)
         except Exception as e:                               # noqa: BLE001
-            print(f"[API] unhandled {type(e).__name__} on MT5 sync: "
-                  f"{redact.scrub(str(e))[:300]}")
+            print(f"[API] unhandled {type(e).__name__} on MT5 sync")
             status, text = 500, "ERR=internal"
         out = text.encode("utf-8")
         self.send_response(status)

@@ -198,3 +198,23 @@ Pentru fiecare secțiune (1-6), spune-mi:
 Nu voi considera `ApexBridge.mq5` verificat — și nu voi propune merge/deploy —
 până nu am acest raport, indiferent de ce spune review-ul Codex pe partea
 server-side.
+
+## Cutover de protocol MT5 v2.14
+
+1. Confirmă că nu există utilizatori MT5 activi în producție. Pentru orice
+   mediu cu MT5 activ, oprește automatizarea și confirmă oprirea motorului.
+   Lasă EA-ul vechi să trimită confirmările și verifică în terminal orice
+   ordin fără ACK. Nu muta secretul cât timp există comenzi nerezolvate.
+2. Actualizează API-ul și recompilă EA-ul v2.14 din același commit. Noul API
+   nu mai livrează ordine fără protocolul v2.14 cu `INSTALL` și `LOGIN`.
+   EA-ul v2.13 indică HTTP 400 în Journal. Răspunsul HTTP conține
+   `ERR=upgrade_required` și versiunea, dar binarul v2.13 nu afișează
+   corpul răspunsurilor de eroare. Un sync vechi poate confirma ordine din
+   coada veche, fără să primească alte ordine.
+3. Cu motorul oprit și coada rezolvată, generează un secret nou, lipește-l
+   într-o singură instalare v2.14 și verifică sync-ul de pe contul DEMO.
+   După reinstalare, repetă rotația dacă ID-ul instalării s-a schimbat.
+   Verifică activarea și un ciclu OPEN/CLOSE pe DEMO înainte de reluare.
+4. Dacă un ordin livrat nu are confirmare, verifică pozițiile și istoricul la
+   broker înainte de a rezolva incidentul. Nu șterge coada pentru a forța
+   reconectarea. Conturile REAL și CONTEST rămân excluse.

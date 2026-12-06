@@ -61,7 +61,7 @@ USER = "install-binding-user"
 def sync(secret, install, mode="DEMO"):
     body = f"SECRET={secret}\n"
     if install is not None:
-        body += f"INSTALL={install}\n"
+        body += f"INSTALL={install}\nLOGIN=123456\n"
     body += (f"SYMBOL=EURUSD\nBID=1.1\nASK=1.1\nBALANCE=100\nEQUITY=100\n"
              f"MODE={mode}\n")
     return mb.handle_sync(body)
@@ -81,8 +81,10 @@ try:
     status, resp = sync(secret, "terminal-A")
     check("200 OK", status == 200 and resp.startswith("OK"), (status, resp))
     from apex import user_store as us2
+    generation = us2.load(USER)["mt5_generation"]
+    binding_key = mb._binding_key(USER, generation)
     check("the binding is recorded",
-          us2.load(USER).get("mt5_install_id") == "terminal-A",
+          mb._store.read_raw(binding_key) == "terminal-A",
           us2.load(USER))
 
     print("\n[3] the SAME terminal syncing again is unaffected")
@@ -97,7 +99,7 @@ try:
           resp.startswith("ERR=install_mismatch"), resp)
     check("the binding is still terminal-A, never overwritten by the "
           "mismatched attempt",
-          us2.load(USER).get("mt5_install_id") == "terminal-A", us2.load(USER))
+          mb._store.read_raw(binding_key) == "terminal-A", us2.load(USER))
 
     print("\n[5] terminal-A keeps working while terminal-B stays refused — "
           "the state the duplicate-order bug needed, now impossible")
@@ -115,7 +117,7 @@ try:
     check("terminal-B can now bind the NEW secret",
           status == 200 and resp.startswith("OK"), (status, resp))
     check("the new binding is terminal-B",
-          us2.load(USER).get("mt5_install_id") == "terminal-B", us2.load(USER))
+          mb._store.read_raw(mb._binding_key(USER, us2.load(USER)["mt5_generation"])) == "terminal-B", us2.load(USER))
     status, resp = sync(new_secret, "terminal-A")
     check("terminal-A is now the one refused on the NEW secret",
           status == 409 and resp.startswith("ERR=install_mismatch"),
@@ -123,7 +125,7 @@ try:
 
     print("\n[7] disconnect() clears the binding too, same as connect()")
     mb.revoke(USER)
-    check("mt5_install_id cleared", us2.load(USER).get("mt5_install_id") == "",
+    check("active generation cleared", us2.load(USER).get("mt5_generation") == "",
           us2.load(USER))
 
 except AssertionError as e:

@@ -24,6 +24,7 @@ this module existed.
 import time
 
 from apex import user_store
+from apex.platform import mt5_transition
 
 PROVIDER = "mt5"
 STALE_AFTER = 90  # mirrors apex.brokers.mt5_bridge.STALE_AFTER
@@ -49,6 +50,7 @@ class ActivationRefused(Exception):
         super().__init__(message)
 
 
+@mt5_transition.serialized(ConnectRefused)
 def connect(user_id: str) -> dict:
     """Issue a fresh bridge secret. Linking is NOT the same as making MT5
     the account's active broker — see activate() for why those are kept
@@ -58,12 +60,8 @@ def connect(user_id: str) -> dict:
     client pastes it into the EA's Secret input and we do not keep a display
     copy; user_store holds it encrypted from here on.
 
-    Refused while automation is RUNNING: mt5_bridge.generate_secret() always
-    resets the durable command queue to empty — correct for a genuinely new
-    connection, but a queued OPEN/CLOSE belonging to a loop that is still
-    live would vanish silently if a client regenerated the secret mid-run.
-    Found in Codex's review of commit a38a1e3. Same shape as activate()'s
-    and disconnect()'s own RUNNING refusal: stop automation first.
+    Rotation requires a confirmed stopped engine and a resolved command
+    queue. A successful rotation requires reactivation on the new login.
     """
     from apex.brokers import mt5_bridge
     from apex.platform import automation as _auto
@@ -71,12 +69,16 @@ def connect(user_id: str) -> dict:
     if _auto._read(user_id).get("state") == _auto.RUNNING:
         raise ConnectRefused(
             "AUTOMATION_RUNNING",
-            "stop automation before generating a new MT5 bridge secret — "
-            "regenerating drops any order still queued for the running loop")
-    secret = mt5_bridge.generate_secret(user_id)
+            "stop automation before generating a new MT5 bridge secret")
+    _require_stopped(user_id, ConnectRefused)
+    try:
+        secret = mt5_bridge.generate_secret(user_id)
+    except mt5_bridge.PendingCommands as exc:
+        raise ConnectRefused("MT5_COMMANDS_PENDING", str(exc)) from exc
     return {"secret": secret, "provider": PROVIDER}
 
 
+@mt5_transition.serialized(ActivationRefused)
 def activate(user_id: str) -> dict:
     """Make MT5 this user's active broker. Two things must both hold, and
     neither is trusted from a cached flag — both are read fresh:
@@ -119,13 +121,16 @@ def activate(user_id: str) -> dict:
             "MODE_UNVERIFIED",
             "the EA has not reported a verified account mode yet — make "
             "sure it is running and has synced at least once since "
-            "updating to version 2.10 or later")
+            "installing ApexBridge v2.14 with LOGIN support")
     if mode != "demo":
         raise ActivationRefused(
             "LIVE_CLOSED",
             "live trading is closed on this deployment — only a verified "
             "DEMO MT5 account can be activated right now")
-    user_store.update(user_id, {"broker_kind": "mt5"})
+    login = mt5_bridge.demo_login(user_id)
+    if not login:
+        raise ActivationRefused("MODE_UNVERIFIED", "a fresh DEMO login is required")
+    user_store.update(user_id, {"broker_kind": "mt5", "mt5_active_login": login}, strict=True)
     return {"activated": True, "mode": mode}
 
 
@@ -139,6 +144,7 @@ class DisconnectRefused(Exception):
         super().__init__(message)
 
 
+@mt5_transition.serialized(DisconnectRefused)
 def disconnect(user_id: str) -> None:
     """Revoke the bridge and fall back to cTrader as this user's broker.
 
@@ -165,8 +171,19 @@ def disconnect(user_id: str) -> None:
             "AUTOMATION_RUNNING",
             "stop automation before disconnecting the broker it is trading "
             "through")
-    mt5_bridge.revoke(user_id)
-    user_store.update(user_id, {"broker_kind": "ctrader"})
+    _require_stopped(user_id, DisconnectRefused)
+    try:
+        mt5_bridge.revoke(user_id)
+    except mt5_bridge.PendingCommands as exc:
+        raise DisconnectRefused("MT5_COMMANDS_PENDING", str(exc)) from exc
+
+
+def _require_stopped(user_id, refusal):
+    from apex import ownership, user_loop
+
+    if (user_store.load(user_id).get("active") or user_loop.is_running(user_id)
+            or ownership.lease_state(user_id) != ownership.LEASE_FREE):
+        raise refusal("AUTOMATION_RUNNING", "wait for automation to stop before changing MT5")
 
 
 def broker_kind(user_id: str) -> str:
@@ -206,5 +223,5 @@ def public_status(user_id: str) -> dict:
         # button out with the right reason instead of letting the user
         # click it and discover why it failed. Only "demo" is activatable —
         # live/contest are refused server-side now, not just in the UI.
-        "canActivate": (mode == "demo" and not automation_running),
+        "canActivate": (bool(mt5_bridge.demo_login(user_id)) and not automation_running),
     }

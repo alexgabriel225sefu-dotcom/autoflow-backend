@@ -102,7 +102,7 @@ STALE_AFTER = 90          # seconds without a sync -> bridge considered offline
 # Plain text, same "ERR=<code>|<message>" shape the EA's own Journal lines
 # already parse out of the bad-secret and rate-limit refusals.
 ERR_INSTALL_REQUIRED = (
-    "ERR=upgrade_required|update ApexBridge to 2.14 or later to sync")
+    "ERR=upgrade_required|install ApexBridge v2.14 with LOGIN support before trading")
 ERR_INSTALL_MISMATCH = (
     "ERR=install_mismatch|this secret is bound to another installation — "
     "regenerate it from the dashboard to move it here")
@@ -200,102 +200,65 @@ def _token_index_key(token: str) -> str:
     return "mt5tok:" + hashlib.sha256(token.encode()).hexdigest()
 
 
-def _cmdq_key(user_id: str) -> str:
-    return f"mt5cmdq:{user_id}"
+def _generation(token):
+    return hashlib.sha256(token.encode()).hexdigest()
 
 
-def _ensure_queue_record(user_id: str) -> None:
-    """Create an empty durable queue record if none exists yet.
-    generate_secret()/revoke() both call this so a read never sees
-    "missing" (no record ever written) just because nobody has written to
-    it, and so a fresh secret or a disconnect starts from a clean queue —
-    any command still pending under a previous secret belonged to a
-    connection this replaces, not to the one about to be used."""
-    _store.write_raw(_cmdq_key(user_id), "[]")
+def _cmdq_key(user_id, generation=None):
+    if generation is None:
+        generation = user_store.load(user_id).get("mt5_generation", "")
+    return f"mt5cmdq:{user_id}:{generation}" if generation else f"mt5cmdq:{user_id}"
 
 
-def _load_durable_queue(user_id: str):
-    """(queue, raw) from the shared store. queue is None when there is no
-    record at all — nothing ever written via _ensure_queue_record (should
-    not happen for a connected user) or the store could not answer even
-    once. raw is the exact string read, needed to compare-and-set it back
-    unchanged by anyone else in between.
+def _binding_key(user_id, generation):
+    return f"mt5install:{user_id}:{generation}"
 
-    store.read_raw is the STRICT read (user_store.get_blob_strict): a
-    configured backend that cannot be reached right now raises
-    StoreUnavailable rather than returning None, so that a caller which
-    actually needs to tell "empty" from "could not ask" can. Here, both
-    outcomes mean the same thing — no queue to reconcile against this
-    round — so the exception is caught and folded into the same (None,
-    None) a missing record already produces. Without this, a transient
-    read failure used to propagate straight out of handle_sync() and fail
-    the EA's entire heartbeat sync over a queue blip that should, at
-    worst, leave the queue reconciliation best-effort for one tick."""
-    try:
-        raw = _store.read_raw(_cmdq_key(user_id))
-    except user_store.StoreUnavailable:
-        return None, None
+
+def _load_durable_queue(user_id, generation=None):
+    raw = _store.read_raw(_cmdq_key(user_id, generation))
     if raw is None:
         return None, None
-    try:
-        data = json.loads(raw)
-    except (ValueError, TypeError):
-        data = []
-    return (data if isinstance(data, list) else []), raw
+    data = json.loads(raw)
+    if not isinstance(data, list):
+        raise user_store.StoreUnavailable("invalid MT5 queue")
+    return data, raw
 
 
-def _cas_queue(user_id: str, mutate):
-    """Atomically apply `mutate(list) -> list` to the durable queue and
-    report whether it is actually confirmed saved.
-
-    A plain GET-then-SET around one JSON blob is not safe across
-    instances: a sync on instance A and a place_order() on instance B can
-    both read the same queue and each overwrite it with their own version,
-    silently dropping whichever write landed second — found during review,
-    with a harness that ran two copies of this module against one fake
-    store and got two accepted orders but only one survived. This instead
-    uses `apex.platform.store.replace_if_unchanged`, a real compare-and-set
-    (a Lua script against a real Redis/Upstash backend, not two round
-    trips with a window between them): a conflicting write is retried
-    against the now-current value instead of clobbering it.
-
-    Returns (new_list, ok). ok is False when there is no durable record at
-    all (should not happen for a connected user — generate_secret() always
-    creates one via _ensure_queue_record, in dev-local too, through the
-    same local-file fallback store.read_raw/write_raw already use for
-    every other call) or the store could not confirm the write after a
-    few attempts. Callers MUST NOT treat ok=False as "saved": a backend
-    that cannot confirm a write is exactly the case that must not be
-    reported as queued, which is the other half of the same review
-    finding — place_order() used to say QUEUED even when the save
-    underneath it had silently failed. This also closes a second gap a
-    later review pass found: place_order() used to decide whether to
-    persist at all from a SEPARATE signal (user_store._USE_REDIS) than
-    the one handle_sync()'s reconciliation reads from (whether a record
-    exists) — in dev-local that meant place_order() appended in memory
-    only while a real (empty) file record already existed from
-    _ensure_queue_record, so the very next sync reloaded that stale empty
-    file over memory and the order vanished despite having "worked" by
-    every local test's reckoning. There is now exactly one source of
-    truth: does a durable record exist, read fresh, every time.
-    """
-    attempt_list = []
+def _cas_queue(user_id, mutate, generation=None):
+    key = _cmdq_key(user_id, generation)
     for _ in range(5):
-        current, raw = _load_durable_queue(user_id)
+        current, raw = _load_durable_queue(user_id, generation)
         if raw is None:
-            return (current or []), False
-        new_list = mutate(list(current))
-        attempt_list = new_list
-        result = _store.replace_if_unchanged(
-            _cmdq_key(user_id), raw, json.dumps(new_list))
+            return [], False
+        new_list = mutate(current)
+        result = _store.replace_if_unchanged(key, raw, json.dumps(new_list))
         if result == "written":
             return new_list, True
         if result == "missing":
-            return new_list, False
-        # "conflict" (someone else wrote in between) or "unavailable" (the
-        # backend could not be reached this attempt) — both are worth a
-        # retry against whatever is current now before giving up.
-    return attempt_list, False
+            break
+    return [], False
+
+
+def _write_bridge_record(key, value):
+    if user_store._USE_REDIS:
+        if not user_store.set_blob(key, value):
+            raise user_store.StoreUnavailable("could not save MT5 bridge record")
+    else:
+        _store.write_raw(key, value)
+
+
+def _require_empty_queue(user_id, rec):
+    if not rec.get("mt5_bridge_secret"):
+        return
+    queue, _ = _load_durable_queue(user_id, rec.get("mt5_generation", ""))
+    if queue is None:
+        raise user_store.StoreUnavailable("could not confirm MT5 queue is empty")
+    if any(not c.get("refused") or c.get("delivered") for c in queue):
+        raise PendingCommands("reconcile pending MT5 commands before changing the secret")
+
+
+class PendingCommands(RuntimeError):
+    pass
 
 
 def _new_command_id() -> int:
@@ -351,6 +314,15 @@ def account_mode(user_id: str):
     return st["mode"] if st else None
 
 
+def demo_login(user_id):
+    state = _by_user.get(str(user_id))
+    if (state and state.get("generation") == user_store.load(user_id).get("mt5_generation")
+            and state.get("mode") == "demo"
+            and time.time() - state["last_sync"] <= STALE_AFTER):
+        return state.get("login")
+    return None
+
+
 def _merge_mt5_close_row(prev: dict, new: dict) -> dict:
     """Add one more partial close of the SAME position to its row.
 
@@ -364,7 +336,7 @@ def _merge_mt5_close_row(prev: dict, new: dict) -> dict:
     """
     out = dict(prev)
     for k in ("netPnl", "grossPnl", "swap", "commissionUsd"):
-        out[k] = round((prev.get(k) or 0.0) + (new.get(k) or 0.0), 2)
+        out[k] = round((prev.get(k) or 0.0) + (new.get(k) or 0.0), 8)
     u0, u1 = prev.get("units") or 0.0, new.get("units") or 0.0
     out["units"] = round(u0 + u1, 8)
     p0, p1 = prev.get("exitPrice"), new.get("exitPrice")
@@ -406,41 +378,53 @@ def generate_secret(user_id: str) -> str:
     `ctrader_access_token`.
     """
     user_id = str(user_id)
-    token = secrets.token_urlsafe(32)
-    old = user_store.load(user_id).get("mt5_bridge_secret") or ""
-    if old:
-        user_store.del_blob(_token_index_key(old))
-    # A fresh secret is UNBOUND: no install_id has claimed it yet. The next
-    # sync to use this secret — whichever terminal that is — becomes the
-    # one this secret is bound to, per handle_sync's own check below. This
-    # is the only way a secret's binding changes: explicitly, by generating
-    # a new one, never by a later sync simply overwriting an earlier claim.
-    user_store.update(user_id, {"mt5_bridge_secret": token,
-                                 "mt5_linked_at": time.time(),
-                                 "mt5_install_id": ""})
-    user_store.set_blob(_token_index_key(token), user_id)
-    # A fresh secret starts with an empty queue — any command still pending
-    # under the old secret belonged to a connection this user just replaced,
-    # not to the one they are about to use.
-    _ensure_queue_record(user_id)
     with _lock:
+        rec = user_store.load(user_id)
+        _require_empty_queue(user_id, rec)
+        token = secrets.token_urlsafe(32)
+        generation = _generation(token)
+        _write_bridge_record(_cmdq_key(user_id, generation), "[]")
+        _write_bridge_record(_binding_key(user_id, generation), "")
+        _write_bridge_record(_token_index_key(token), user_id)
+        patch = {"mt5_bridge_secret": token, "mt5_generation": generation,
+                 "mt5_linked_at": time.time(), "mt5_active_login": ""}
+        if rec.get("broker_kind") == "mt5":
+            patch["broker_kind"] = "ctrader"
+        user_store.update(user_id, patch, strict=True)
+        _retire_generation(user_id, rec)
         _by_user[user_id] = _fresh_user_state()
     return token
 
 
 def revoke(user_id: str) -> None:
-    """Disconnect MT5 for this user. The EA keeps syncing but every call
-    is refused from the next sync onward, same as a client who forgot an
-    old token still gets a 403 and nothing else."""
     user_id = str(user_id)
-    token = user_store.load(user_id).get("mt5_bridge_secret") or ""
-    if token:
-        user_store.del_blob(_token_index_key(token))
-    user_store.update(user_id, {"mt5_bridge_secret": "", "mt5_linked_at": None,
-                                 "mt5_install_id": ""})
-    _ensure_queue_record(user_id)
     with _lock:
+        rec = user_store.load(user_id)
+        _require_empty_queue(user_id, rec)
+        patch = {"mt5_bridge_secret": "", "mt5_generation": "",
+                 "mt5_linked_at": None, "mt5_active_login": ""}
+        if rec.get("broker_kind") == "mt5":
+            patch["broker_kind"] = "ctrader"
+        user_store.update(user_id, patch, strict=True)
+        _retire_generation(user_id, rec)
         _by_user.pop(user_id, None)
+
+
+def _retire_generation(user_id, rec):
+    token = rec.get("mt5_bridge_secret")
+    if not token:
+        return
+    generation = rec.get("mt5_generation", "")
+    keys = [_token_index_key(token), _cmdq_key(user_id, generation)]
+    if generation:
+        keys.append(_binding_key(user_id, generation))
+    for key in keys:
+        try:
+            _store._delete(key)
+        except user_store.StoreUnavailable:
+            # The active user record has already changed. An old index is
+            # harmless because sync always compares the current credential.
+            print("[MT5] could not remove a retired bridge record")
 
 
 def is_connected(user_id: str) -> bool:
@@ -462,27 +446,55 @@ def user_id_for_token(token: str):
     sync endpoint — nothing else needs to resolve a token to a user."""
     if not token:
         return None
-    return user_store.get_blob_strict(_token_index_key(token))
+    return _store.read_raw(_token_index_key(token))
 
 
 # ─── EA sync endpoint logic ─────────────────────────────────────────────────
 
-def handle_sync(body: str) -> tuple:
-    """Process one EA sync. Returns (http_status, response_text).
+class InvalidSync(ValueError):
+    pass
 
-    Unlike the retired mtbridge.handle_sync, the secret in the body is looked
-    up to find WHICH user this is — it is never compared against one shared
-    value, so there is no secret whose compromise affects more than its own
-    owner.
-    """
-    lines = [ln.strip() for ln in (body or "").splitlines() if ln.strip()]
+
+def parse_sync(body):
     fields = {}
+    records = []
+    for line in (body or "").splitlines():
+        key, sep, value = line.strip().partition("=")
+        if not sep:
+            continue
+        key = key.strip().upper()
+        if key in ("CANDLE", "ACK", "DEAL"):
+            records.append((key, value))
+        elif key in fields:
+            raise InvalidSync("duplicate sync field")
+        else:
+            fields[key] = value
+    return fields, records
+
+
+def handle_sync(body):
+    try:
+        return handle_parsed_sync(*parse_sync(body))
+    except InvalidSync:
+        return 400, "ERR=duplicate_field"
+
+
+def _claim_install(user_id, generation, install):
+    key = _binding_key(user_id, generation)
+    current = _store.read_raw(key)
+    if current == "":
+        _store.replace_if_unchanged(key, "", install)
+        current = _store.read_raw(key)
+    if not current:
+        raise user_store.StoreUnavailable("could not confirm MT5 installation")
+    return current == install
+
+
+def handle_parsed_sync(fields, records):
     candles = []
     acks = []
     deals = []
-    for ln in lines:
-        key, _, val = ln.partition("=")
-        key = key.upper()
+    for key, val in records:
         if key == "CANDLE":
             p = val.split("|")
             if len(p) >= 6:
@@ -498,49 +510,63 @@ def handle_sync(body: str) -> tuple:
             p = val.split("|")
             if len(p) >= 11:
                 deals.append(p)
-        else:
-            fields[key] = val
 
     token = fields.get("SECRET") or ""
     user_id = user_id_for_token(token)
     if not token or not user_id:
         return 403, "ERR=bad secret"
 
-    # One secret pasted into two EA terminals used to let BOTH sync and
-    # dispatch the same command — each terminal's own ApexBridgeDone_* dedup
-    # store has no idea the other exists, so both could call
-    # trade.Buy/Sell for the same OPEN. install_id binds a secret to the
-    # FIRST terminal that syncs with it; every later sync from a different
-    # installation is refused outright, loudly, rather than silently
-    # racing. The only way to move a secret to a different terminal is to
-    # regenerate it from the dashboard — mt5_link.connect()/generate_secret
-    # above clear the binding, never a sync. Found in Codex's review of
-    # commit a38a1e3/44d712a.
+    from apex.platform import mt5_transition
+
+    try:
+        with mt5_transition.hold(user_id):
+            return _sync_account(user_id, token, fields, candles, deals, acks)
+    except mt5_transition.Busy:
+        return 503, "ERR=MT5_TRANSITION_BUSY"
+
+
+def _sync_account(user_id, token, fields, candles, deals, acks):
     install = fields.get("INSTALL") or ""
-    if not install:
-        return 400, ERR_INSTALL_REQUIRED
+    if install and (len(install) > 80 or not all(c.isascii() and
+                    (c.isalnum() or c in "-_") for c in install)):
+        return 400, "ERR=invalid_install"
+    login = fields.get("LOGIN") or ""
+    if not (login.isascii() and login.isdecimal() and len(login) <= 19 and int(login)):
+        login = ""
+    mode = _MODE_MAP.get((fields.get("MODE") or "").upper())
+    current = user_store.load(user_id)
+    active_login = current.get("mt5_active_login")
+    if (install and current.get("mt5_bridge_secret") == token
+            and current.get("broker_kind") == "mt5"
+            and (mode != "demo" or not login or active_login != login)
+            and current.get("mt5_generation")
+            and _store.read_raw(_binding_key(user_id, current["mt5_generation"])) == install):
+        from apex.platform import automation
+        automation.stop_for_mt5_account(user_id, current["mt5_generation"])
 
     with _lock:
         rec = user_store.load(user_id)
-        bound_install = rec.get("mt5_install_id") or ""
-        if not bound_install:
-            user_store.update(user_id, {"mt5_install_id": install})
-        elif bound_install != install:
+        if not secrets.compare_digest((rec.get("mt5_bridge_secret") or "").encode(), token.encode()):
+            return 403, "ERR=bad secret"
+        generation = rec.get("mt5_generation", "")
+        if not install:
+            # 2.13 may acknowledge previously dispatched work during cutover.
+            # Legacy queues had no delivery bit. Newly scoped queues do.
+            if acks:
+                _ack_legacy_sync(user_id, generation, acks)
+            return 400, ERR_INSTALL_REQUIRED
+        if not generation:
+            if acks:
+                _ack_legacy_sync(user_id, generation, acks)
+            return 409, "ERR=rotate_required|regenerate the bridge secret after draining the old queue"
+        if not _claim_install(user_id, generation, install):
             return 409, ERR_INSTALL_MISMATCH
-
         st = _state_for(user_id)
-        # Reconcile with the durable queue before deciding what to tell the
-        # EA: another instance may have taken a place_order() since this
-        # process's last sync, and this process's own in-memory copy would
-        # otherwise never learn about it, silently dropping the order. A
-        # plain read is enough here (not the CAS helper) — nothing is
-        # written back until the acks below are known, and a read failing
-        # to reach a configured backend falls back to whatever this
-        # process already has, which is strictly no worse than before this
-        # queue was durable at all.
-        durable, _ = _load_durable_queue(user_id)
-        if durable is not None:
-            st["commands"] = durable
+        if st.get("generation") != generation:
+            st = _by_user[user_id] = _fresh_user_state()
+        st["generation"] = generation
+        st["login"] = login
+        st["mode"] = mode
         st["symbol"] = _to_bot_symbol(fields.get("SYMBOL", ""))
         st["raw_symbol"] = fields.get("SYMBOL") or st.get("raw_symbol")
         for src, dst in (("BID", "bid"), ("ASK", "ask"),
@@ -596,10 +622,6 @@ def handle_sync(body: str) -> tuple:
                 continue
         st["deals"] = rows
 
-        mode_raw = (fields.get("MODE") or "").upper()
-        if mode_raw in _MODE_MAP:
-            st["mode"] = _MODE_MAP[mode_raw]
-
         spec = fields.get("SPEC") or ""
         parts = spec.split("|")
         if len(parts) == 5:
@@ -629,46 +651,101 @@ def handle_sync(body: str) -> tuple:
 
         st["last_sync"] = time.time()
 
-        for a in acks:
-            p = a.split("|")
-            try:
-                st["acks"][int(p[0])] = (p[1] if len(p) > 1 else "FILLED",
-                                         float(p[2]) if len(p) > 2 else 0.0)
-            except (ValueError, IndexError):
-                pass
-        acked = set(st["acks"])
-        now_i = int(time.time())
+        acknowledged = _parse_acks(acks)
+        now = int(time.time())
+        active_login = rec.get("mt5_active_login")
+        allow_dispatch = (mode == "demo" and bool(login)
+                          and (rec.get("broker_kind") != "mt5" or active_login == login))
+        account_refused = False
+        refused = {}
 
-        def _still_valid(c):
-            if c["id"] in acked:
-                return False
-            # A command that outlived its TTL (see COMMAND_TTL_S) is dropped
-            # here rather than ever being sent to the EA for this exact
-            # reason: if it is never sent, it cannot be executed against
-            # whatever the EA's chart/position has since become. The EA
-            # enforces the same expiry independently, against the copy
-            # embedded in the command line itself, for a command that was
-            # already in flight to it before this check could drop it.
-            exp = _cmd_expires_at(c["line"])
-            return exp is None or now_i <= exp
+        def reconcile(queue):
+            nonlocal account_refused
+            account_refused = any(
+                (cmd.get("delivered") and acknowledged.get(cmd["id"], (None,))[0]
+                 in ("MT5_ACCOUNT_REFUSED", "UNCERTAIN"))
+                or (not cmd.get("refused") and cmd.get("login") != login)
+                for cmd in queue)
+            result = []
+            refused.clear()
+            for cmd in queue:
+                command_id = cmd["id"]
+                if cmd.get("delivered") and command_id in acknowledged:
+                    ack = acknowledged[command_id]
+                    refused[command_id] = ack
+                    if ack[0] == "UNCERTAIN":
+                        result.append({**cmd, "refused": "UNCERTAIN"})
+                    continue
+                expires = _cmd_expires_at(cmd["line"])
+                if (not cmd.get("delivered") and not cmd.get("refused")
+                        and (expires is None or now > expires)):
+                    refused[command_id] = ("EXPIRED", 0)
+                    continue
+                if not allow_dispatch or account_refused:
+                    refused[command_id] = ("MT5_ACCOUNT_REFUSED", 0)
+                    account_refused = True
+                    result.append({**cmd, "refused": "MT5_ACCOUNT_REFUSED"})
+                    continue
+                if cmd.get("engine_order") and rec.get("active") is False:
+                    refused[command_id] = ("STOP_REQUESTED", 0)
+                    result.append({**cmd, "refused": "STOP_REQUESTED"})
+                    continue
+                if cmd.get("refused") or expires is None or now > expires:
+                    result.append(cmd)
+                    continue
+                result.append({**cmd, "delivered": True})
+            return result
 
-        if durable is not None:
-            # Atomic remove-acked-or-expired, against whatever the queue
-            # currently holds — not the snapshot read above, which another
-            # instance may have already moved on from. Best-effort: a sync
-            # is the EA's heartbeat, not an order being placed, so a queue
-            # write that cannot be confirmed here still answers the EA with
-            # this process's own view rather than failing the whole sync
-            # (which would drop market data over a queue hiccup). The
-            # stricter rule — refuse to CONFIRM an order the durable write
-            # could not prove — belongs to place_order(), not here.
-            new_list, _ok = _cas_queue(
-                user_id, lambda cur: [c for c in cur if _still_valid(c)])
-            st["commands"] = new_list
-        else:
-            st["commands"][:] = [c for c in st["commands"] if _still_valid(c)]
-        out = "OK\n" + "".join(f"CMD={c['line']}\n" for c in st["commands"])
+        try:
+            queue, saved = _cas_queue(user_id, reconcile, generation)
+        except user_store.StoreUnavailable:
+            return 503, "ERR=queue_unavailable"
+        if not saved:
+            return 503, "ERR=queue_unavailable"
+        st["commands"] = queue
+        st["acks"].update(refused)
+        current = user_store.load(user_id)
+        if current.get("mt5_generation") != generation:
+            return 403, "ERR=bad secret"
+        out = "OK\n"
+        if allow_dispatch and not account_refused:
+            out += "".join(f"CMD={cmd['line']}\n" for cmd in queue
+                           if cmd.get("delivered") and not cmd.get("refused")
+                           and cmd.get("login") == login
+                           and (_cmd_expires_at(cmd["line"]) or 0) >= now)
+            out += "".join(f"CHECK={cmd['id']}\n" for cmd in queue
+                           if cmd.get("delivered") and cmd.get("login") == login
+                           and (cmd.get("refused")
+                                or (_cmd_expires_at(cmd["line"]) or 0) < now))
+        unsafe = not allow_dispatch or account_refused
+    if unsafe and current.get("broker_kind") == "mt5":
+        from apex.platform import automation
+        automation.stop_for_mt5_account(user_id, generation)
+        return 409, "ERR=MT5_ACCOUNT_REFUSED|automation stopped: a matching DEMO account is required"
     return 200, out
+
+
+def _parse_acks(acks):
+    result = {}
+    for ack in acks:
+        fields = ack.split("|")
+        if len(fields) != 3:
+            continue
+        try:
+            result[int(fields[0])] = (fields[1], float(fields[2]))
+        except ValueError:
+            continue
+    return result
+
+
+def _ack_legacy_sync(user_id, generation, acks):
+    # A legacy client cannot authenticate as a bound 2.14 installation.
+    # Its ACKs are valid only against the old, unscoped queue.
+    if generation:
+        return
+    acknowledged = _parse_acks(acks)
+    _cas_queue(user_id, lambda queue: [
+        cmd for cmd in queue if cmd["id"] not in acknowledged], "")
 
 
 # ─── broker interface (same shape as CtraderBroker) ─────────────────────────
@@ -687,6 +764,10 @@ class MT5Broker:
         self.user_id = str(getattr(user_cfg, "USER_ID", "") or "")
         if not self.user_id:
             raise ValueError("MT5Broker requires a user_id")
+        self.engine_account = getattr(user_cfg, "BROKER_KIND", None) == "mt5"
+        rec = user_store.load(self.user_id)
+        self.generation = rec.get("mt5_generation")
+        self.login = rec.get("mt5_active_login")
 
     def _state(self) -> dict:
         with _lock:
@@ -913,6 +994,12 @@ class MT5Broker:
         if cfg.PAPER_TRADING:
             print(f"[PAPER][MT5] {side} {units} {instrument} (not sent to EA)")
             return {"orderId": "PAPER_" + str(int(time.time() * 1000)), "status": "FILLED"}
+        from apex.platform import mt5_transition
+
+        with mt5_transition.hold(self.user_id):
+            return self._enqueue_order(side, units, instrument, sl, tp)
+
+    def _enqueue_order(self, side, units, instrument, sl, tp):
         self._check_symbol(instrument)
         cmd_id = _new_command_id()
         expires_at = int(time.time()) + COMMAND_TTL_S
@@ -921,22 +1008,25 @@ class MT5Broker:
             # already holds it. threading.Lock is not reentrant, so that
             # would deadlock the very first live order every time.
             st = _state_for(self.user_id)
+            login = st.get("login")
+            generation = st.get("generation")
+            rec = user_store.load(self.user_id)
+            if (not generation or generation != rec.get("mt5_generation")
+                    or st.get("mode") != "demo" or not login
+                    or time.time() - st["last_sync"] > STALE_AFTER):
+                raise RuntimeError("MT5_ACCOUNT_REFUSED: a fresh DEMO account is required")
+            if self.engine_account and (not rec.get("active")
+                    or rec.get("broker_kind") != "mt5"
+                    or generation != self.generation or login != self.login
+                    or login != rec.get("mt5_active_login")):
+                raise RuntimeError("MT5_ACCOUNT_REFUSED: automation account changed or stopped")
             if side == "CLOSE":
-                # Bound to the position ticket THIS call means to close — the
-                # EA's most recently reported one — not left for the EA to
-                # infer "whatever is open" at execution time. A CLOSE can sit
-                # queued across several syncs before it is acked; if the
-                # position it was meant for closes and a new one opens in
-                # that window, an unbound CLOSE would land on the NEW
-                # position instead of doing nothing (or erroring) for the one
-                # that is already gone. Empty when no position is currently
-                # known (e.g. a close requested right after a restart with no
-                # recent sync) — the EA then falls back to its old behaviour
-                # of closing whatever is open, which is no worse than before
-                # this field existed.
+                # Never turn an unknown position into a wildcard close.
                 pos = st.get("position") or {}
                 ticket = pos.get("ticket") or ""
-                line = f"{cmd_id}|CLOSE|{ticket}|{expires_at}"
+                if not ticket:
+                    raise RuntimeError("MT5 close requires a known position ticket")
+                line = f"{cmd_id}|CLOSE|{ticket}|{login}|{expires_at}"
             else:
                 vol_min = st.get("vol_min")
                 lots = max(0.01, round(units / _contract_size(st), 2))
@@ -971,8 +1061,9 @@ class MT5Broker:
                 sym_for_ea = st.get("raw_symbol") or st.get("symbol") or ""
                 line = (f"{cmd_id}|OPEN|{side}|{lots:.2f}|"
                         f"{(sl or 0):.5f}|{(tp or 0):.5f}|"
-                        f"{sym_for_ea}|{expires_at}")
-            new_cmd = {"id": cmd_id, "line": line}
+                        f"{sym_for_ea}|{login}|{expires_at}")
+            new_cmd = {"id": cmd_id, "line": line, "login": login,
+                       "engine_order": self.engine_account}
             # Always the durable path, never a branch on whether one is
             # "configured" — generate_secret() guarantees a record exists
             # (dev-local's local-file fallback included), and the save
@@ -984,11 +1075,11 @@ class MT5Broker:
             # and the order this call just claimed to have queued
             # disappears with nobody told. Refusing here is the honest
             # answer, not an unimplemented one — the caller can retry.
-            new_list, ok = _cas_queue(self.user_id, lambda cur: cur + [new_cmd])
+            new_list, ok = _cas_queue(self.user_id, lambda cur: cur + [new_cmd], generation)
             if not ok:
                 raise RuntimeError(
                     "MT5 bridge: could not confirm this order was saved — "
                     "refusing to report it as queued")
             st["commands"] = new_list
-        print(f"[MT5:{self.user_id}] queued -> {line}")
+        print(f"[MT5:{self.user_id}] queued command {cmd_id}")
         return {"orderId": cmd_id, "status": "QUEUED"}

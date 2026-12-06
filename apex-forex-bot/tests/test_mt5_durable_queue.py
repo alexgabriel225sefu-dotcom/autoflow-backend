@@ -54,8 +54,23 @@ class SharedBackend:
     def install(self):
         self.saved = {n: getattr(user_store, n) for n in (
             "load", "update", "get_blob", "get_blob_strict", "set_blob",
-            "del_blob", "_eval", "_USE_REDIS")}
+            "del_blob", "_eval", "_USE_REDIS", "claim_value", "release_claim")}
         user_store._USE_REDIS = True
+        def claim(key, owner, ttl_s):
+            if key in self.transition_claims:
+                return False
+            self.transition_claims[key] = owner
+            return True
+
+        def release(key, owner):
+            if self.transition_claims.get(key) != owner:
+                return False
+            del self.transition_claims[key]
+            return True
+
+        self.transition_claims = {}
+        user_store.claim_value = claim
+        user_store.release_claim = release
         user_store.load = lambda uid: dict(self.users.get(str(uid), {}))
         user_store.update = (lambda uid, patch, **k:
                              self.users.setdefault(str(uid), {}).update(patch) or True)
@@ -95,7 +110,7 @@ try:
     print("\n1. a command placed on one instance reaches the EA via another")
     tok = mb.generate_secret("durable-user")
     broker_a = mb.MT5Broker(types.SimpleNamespace(USER_ID="durable-user"))
-    sync = (f"SECRET={tok}\nINSTALL=test-install\nSYMBOL=EURUSD\nBID=1.08\nASK=1.0801\n"
+    sync = (f"SECRET={tok}\nINSTALL=test-install\nLOGIN=123456\nSYMBOL=EURUSD\nBID=1.08\nASK=1.0801\n"
             f"BALANCE=1000\nEQUITY=1000\nMODE=DEMO\nPOSITION=NONE\n")
     mb.handle_sync(sync)
     broker_a.place_order("BUY", 100_000, "EURUSD")
@@ -132,9 +147,11 @@ try:
     with mb._lock:
         mb._by_user.pop("durable-user", None)
     broker_b = mb.MT5Broker(types.SimpleNamespace(USER_ID="durable-user"))
+    mb.handle_sync(sync)
     broker_a.place_order("BUY", 100_000, "EURUSD")
     with mb._lock:
         mb._by_user.pop("durable-user", None)  # "b" never saw "a"'s append in memory
+    mb.handle_sync(sync)
     broker_b.place_order("SELL", 50_000, "EURUSD")
     status, resp = mb.handle_sync(sync)
     check("both commands are present, not one clobbering the other",
@@ -175,7 +192,17 @@ try:
     check("more than one attempt was actually needed — this proved the "
           "retry path, not just the happy path", calls["n"] >= 2, calls["n"])
 
-    print("\n5. disconnecting clears the durable queue, not just the in-process one")
+    print("\n5. disconnect refuses unresolved commands")
+    try:
+        mb.revoke("durable-user")
+    except mb.PendingCommands:
+        pass
+    else:
+        raise AssertionError("disconnect discarded unresolved commands")
+    pending, _ = mb._load_durable_queue("durable-user")
+    ack_all = "".join(f"ACK={c['id']}|FILLED|1.08\n"
+                      for c in pending if c.get("delivered"))
+    mb.handle_sync(sync + ack_all)
     mb.revoke("durable-user")
     raw = user_store.get_blob(mb._cmdq_key("durable-user"))
     check("the shared queue blob is emptied on revoke",
@@ -194,7 +221,7 @@ try:
     with mb._lock:
         mb._by_user.pop("durable-user", None)
     broker_c = mb.MT5Broker(types.SimpleNamespace(USER_ID="durable-user"))
-    sync_c = (f"SECRET={tok2}\nINSTALL=test-install\nSYMBOL=EURUSD\nBID=1.08\nASK=1.0801\n"
+    sync_c = (f"SECRET={tok2}\nINSTALL=test-install\nLOGIN=123456\nSYMBOL=EURUSD\nBID=1.08\nASK=1.0801\n"
               f"BALANCE=1000\nEQUITY=1000\nMODE=DEMO\nPOSITION=NONE\n")
     mb.handle_sync(sync_c)
 

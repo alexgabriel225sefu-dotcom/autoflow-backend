@@ -41,8 +41,23 @@ class MemStore:
     def install(self):
         self.saved = {n: getattr(user_store, n) for n in (
             "load", "update", "get_blob_strict", "set_blob", "del_blob",
-            "_eval", "_USE_REDIS")}
+            "_eval", "_USE_REDIS", "claim_value", "release_claim")}
         user_store._USE_REDIS = True
+        def claim(key, owner, ttl_s):
+            if key in self.transition_claims:
+                return False
+            self.transition_claims[key] = owner
+            return True
+
+        def release(key, owner):
+            if self.transition_claims.get(key) != owner:
+                return False
+            del self.transition_claims[key]
+            return True
+
+        self.transition_claims = {}
+        user_store.claim_value = claim
+        user_store.release_claim = release
         user_store.load = lambda uid: dict(self.users.get(str(uid), {}))
         user_store.update = (lambda uid, patch, **k:
                              self.users.setdefault(str(uid), {}).update(patch) or True)
@@ -92,8 +107,8 @@ try:
     print("\n2. Sync auth")
 
     def ea_sync(secret, position="NONE", acks=(), n_candles=210, symbol="EURUSD"):
-        body = (f"SECRET={secret}\nINSTALL=test-install\nSYMBOL={symbol}\nBID=1.08500\nASK=1.08512\n"
-                f"BALANCE=10000.00\nEQUITY=10005.20\nPOSITION={position}\n")
+        body = (f"SECRET={secret}\nINSTALL=test-install\nLOGIN=123456\nSYMBOL={symbol}\nBID=1.08500\nASK=1.08512\n"
+                f"BALANCE=10000.00\nEQUITY=10005.20\nMODE=DEMO\nPOSITION={position}\n")
         for a in acks:
             body += f"ACK={a}\n"
         for i in range(n_candles):
@@ -126,6 +141,14 @@ try:
     check("user B's command queue is untouched by A's order", len(b_cmds) == 0, b_cmds)
 
     print("\n4. Revocation")
+    try:
+        mb.revoke("user-a")
+    except mb.PendingCommands:
+        pass
+    else:
+        raise AssertionError("revocation must not discard a queued order")
+    mb.handle_sync(ea_sync(tok_a))
+    mb.handle_sync(ea_sync(tok_a, acks=[f"{a_cmds[0]['id']}|FILLED|1.08512"]))
     mb.revoke("user-a")
     check("revoked user's own token no longer resolves",
           mb.user_id_for_token(tok_a) is None)
@@ -155,13 +178,13 @@ try:
     check("is_connected is true right after a sync", bc.is_connected())
     candles = bc.get_candles(limit=5)
     check("get_candles returns the trailing window", len(candles) == 5, len(candles))
-    result = bc.close_position()
-    check("close_position queues a CLOSE", result["status"] == "QUEUED")
 
     print("\n6b. v2 POSITION= (ticket/sl/tp) and DEAL= closed-trade history")
     body = ea_sync(tok_b2, position="555|SELL|0.20|1.09000|1.09500|1.08000")
     body += "DEAL=901|EURUSD|BUY|0.10|1.08000|1.08500|45.00|1700000000|1700003600|-0.50|-1.00\n"
     mb.handle_sync(body)
+    result = bc.close_position()
+    check("close_position queues a ticket-bound CLOSE", result["status"] == "QUEUED")
     pos = bc.position_reported()
     check("v2 ticket/sl/tp parsed",
           pos == {"ticket": "555", "side": "SELL", "lots": 0.20, "entry": 1.09000,

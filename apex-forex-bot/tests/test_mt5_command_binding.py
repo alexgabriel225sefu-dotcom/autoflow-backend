@@ -49,8 +49,23 @@ class MemStore:
     def install(self):
         self.saved = {n: getattr(user_store, n) for n in (
             "load", "update", "get_blob_strict", "set_blob", "del_blob",
-            "_eval", "_USE_REDIS")}
+            "_eval", "_USE_REDIS", "claim_value", "release_claim")}
         user_store._USE_REDIS = True
+        def claim(key, owner, ttl_s):
+            if key in self.transition_claims:
+                return False
+            self.transition_claims[key] = owner
+            return True
+
+        def release(key, owner):
+            if self.transition_claims.get(key) != owner:
+                return False
+            del self.transition_claims[key]
+            return True
+
+        self.transition_claims = {}
+        user_store.claim_value = claim
+        user_store.release_claim = release
         user_store.load = lambda uid: dict(self.users.get(str(uid), {}))
         user_store.update = (lambda uid, patch, **k:
                              self.users.setdefault(str(uid), {}).update(patch) or True)
@@ -85,7 +100,7 @@ try:
     broker = mb.MT5Broker(types.SimpleNamespace(USER_ID="bind-user"))
 
     def sync(symbol="EURUSD", spec=None, position="NONE"):
-        body = (f"SECRET={tok}\nINSTALL=test-install\nSYMBOL={symbol}\nBID=1.0850\nASK=1.0852\n"
+        body = (f"SECRET={tok}\nINSTALL=test-install\nLOGIN=123456\nSYMBOL={symbol}\nBID=1.0850\nASK=1.0852\n"
                 f"BALANCE=10000\nEQUITY=10000\nMODE=DEMO\n")
         if spec:
             body += "SPEC=" + "|".join(str(x) for x in spec) + "\n"
@@ -101,12 +116,12 @@ try:
     check("exactly one command queued", len(cmds) == 1, cmds)
     line = cmds[0]["line"]
     parts = line.split("|")
-    check("8 fields: id|OPEN|side|lots|sl|tp|symbol|expiresAt",
-          len(parts) == 8, parts)
+    check("9 fields: id|OPEN|side|lots|sl|tp|symbol|login|expiresAt",
+          len(parts) == 9 and parts[7] == "123456", parts)
     check("the EA's OWN raw symbol is embedded, not the bot-normalized form",
           parts[6] == "EURUSD.a", parts)
     check("the expiry is in the future, within COMMAND_TTL_S of now",
-          int(parts[7]) > 0, parts)
+          int(parts[8]) > 0, parts)
 
     print("\n2. a CLOSE command is bound to the EA's currently-known ticket")
     sync(symbol="EURUSD.a", position="777|BUY|1.00|1.08400|0|0")
@@ -116,22 +131,20 @@ try:
             if c["id"] != cmds[0]["id"]]
     check("exactly one new command", len(cmds2) == 1, cmds2)
     cparts = cmds2[0]["line"].split("|")
-    check("4 fields: id|CLOSE|ticket|expiresAt", len(cparts) == 4, cparts)
+    check("5 fields: id|CLOSE|ticket|login|expiresAt", len(cparts) == 5 and cparts[3] == "123456", cparts)
     check("the ticket is the EA's last-reported one", cparts[2] == "777", cparts)
 
-    print("\n3. a CLOSE with no known position falls back to an empty ticket "
-          "(old 'close whatever is open' behaviour), not a crash")
+    print("\n3. a CLOSE with no known position is refused")
     tok3 = mb.generate_secret("bind-user-2")
     broker3 = mb.MT5Broker(types.SimpleNamespace(USER_ID="bind-user-2"))
-    body3 = (f"SECRET={tok3}\nINSTALL=test-install\nSYMBOL=GBPUSD\nBID=1.25\nASK=1.2502\n"
-             f"BALANCE=10000\nEQUITY=10000\nMODE=DEMO\nPOSITION=NONE\n")
-    mb.handle_sync(body3)
-    res3 = broker3.close_position("GBPUSD")
-    check("still queued even with no known position", res3.get("status") == "QUEUED", res3)
-    cmds3 = mb._state_for("bind-user-2")["commands"]
-    cparts3 = cmds3[0]["line"].split("|")
-    check("empty ticket field, not a crash or a fabricated one",
-          cparts3[2] == "", cparts3)
+    mb.handle_sync(f"SECRET={tok3}\nINSTALL=test-install\nLOGIN=123456\n"
+                   "MODE=DEMO\nSYMBOL=GBPUSD\nPOSITION=NONE\n")
+    try:
+        broker3.close_position("GBPUSD")
+    except RuntimeError as exc:
+        check("requires a position ticket", "ticket" in str(exc))
+    else:
+        check("requires a position ticket", False)
 
     print("\n4. lot-min rejection — a broker-reported minimum above the "
           "floored request refuses rather than letting the EA round up")
@@ -139,7 +152,7 @@ try:
     broker4 = mb.MT5Broker(types.SimpleNamespace(USER_ID="bind-user-3"))
     # contractSize=100_000, volMin=0.10, volStep=0.01, volMax=50, digits=5 —
     # a broker whose real minimum (0.10) is well above the 0.01 floor.
-    sync_body = (f"SECRET={tok4}\nINSTALL=test-install\nSYMBOL=EURUSD\nBID=1.0850\nASK=1.0852\n"
+    sync_body = (f"SECRET={tok4}\nINSTALL=test-install\nLOGIN=123456\nSYMBOL=EURUSD\nBID=1.0850\nASK=1.0852\n"
                 f"BALANCE=10000\nEQUITY=10000\nMODE=DEMO\n"
                 f"SPEC=100000|0.10|0.01|50|5\nPOSITION=NONE\n")
     mb.handle_sync(sync_body)
@@ -162,7 +175,7 @@ try:
           "never served in CMD=, without needing an ACK at all")
     tok6 = mb.generate_secret("bind-user-4")
     broker6 = mb.MT5Broker(types.SimpleNamespace(USER_ID="bind-user-4"))
-    body6 = (f"SECRET={tok6}\nINSTALL=test-install\nSYMBOL=EURUSD\nBID=1.0850\nASK=1.0852\n"
+    body6 = (f"SECRET={tok6}\nINSTALL=test-install\nLOGIN=123456\nSYMBOL=EURUSD\nBID=1.0850\nASK=1.0852\n"
              f"BALANCE=10000\nEQUITY=10000\nMODE=DEMO\nPOSITION=NONE\n")
     mb.handle_sync(body6)
     broker6.place_order("BUY", 100_000, "EURUSD", sl=1.07, tp=1.10)
@@ -189,7 +202,7 @@ try:
     tok7 = mb.generate_secret("bind-user-5")
     broker7 = mb.MT5Broker(types.SimpleNamespace(USER_ID="bind-user-5"))
     check("no leverage before any sync", broker7.leverage_for("EURUSD") is None)
-    body7 = (f"SECRET={tok7}\nINSTALL=test-install\nSYMBOL=EURUSD\nBID=1.0850\nASK=1.0852\n"
+    body7 = (f"SECRET={tok7}\nINSTALL=test-install\nLOGIN=123456\nSYMBOL=EURUSD\nBID=1.0850\nASK=1.0852\n"
              f"BALANCE=10000\nEQUITY=10000\nMODE=DEMO\nLEVERAGE=100\n"
              f"POSITION=NONE\n")
     mb.handle_sync(body7)
@@ -200,7 +213,7 @@ try:
           "answers None for a symbol this bridge is not attached to")
     tok8 = mb.generate_secret("bind-user-6")
     broker8 = mb.MT5Broker(types.SimpleNamespace(USER_ID="bind-user-6"))
-    body8 = (f"SECRET={tok8}\nINSTALL=test-install\nSYMBOL=EURUSD\nBID=1.0850\nASK=1.0852\n"
+    body8 = (f"SECRET={tok8}\nINSTALL=test-install\nLOGIN=123456\nSYMBOL=EURUSD\nBID=1.0850\nASK=1.0852\n"
              f"BALANCE=10000\nEQUITY=10000\nMODE=DEMO\n"
              f"POSITION=555|SELL|0.20|1.09000|1.09500|1.08000\n")
     mb.handle_sync(body8)

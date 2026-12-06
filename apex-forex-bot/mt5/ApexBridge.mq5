@@ -76,16 +76,9 @@
 //| own sum across tranches adds back up to the one real commission   |
 //| the broker charged instead of counting it once per tranche.       |
 //|                                                                  |
-//| VERSION 2.14 (2026-12): the other half of the same bug. A netting |
-//| position BUILT in several fills (e.g. two 0.5-lot BUYs netted     |
-//| into one 1.0-lot position) and then closed in one close used to   |
-//| have EACH opening fill's commission divided by that fill's OWN    |
-//| (smaller) volume and added in full — double-counting the opening  |
-//| side whenever more than one opening deal matched. Commission is   |
-//| now allocated by this close's share of the COMBINED matched       |
-//| opening volume, not of each opening deal's own volume, so the     |
-//| single-fill case (2.13's fix) is unchanged and the multi-fill     |
-//| case now sums back to the one real commission too.                |
+//| VERSION 2.14: chronological netting and reversal accounting.   |
+//| Partial closes consume the position's remaining entry commission,|
+//| and a reversal allocates its fee to both sides by their volume.  |
 //|                                                                  |
 //| ALSO IN 2.14: a persistent per-terminal install id, sent as       |
 //| INSTALL= on every sync. The server binds a bridge secret to the   |
@@ -130,16 +123,29 @@ int     g_installBlocked = 0;  // count of consecutive ERR=install_mismatch repl
 //| the one the server's binding check refuses.                      |
 //+------------------------------------------------------------------+
 #define GV_INSTALL_ID "ApexBridgeInstallId"
+#define GV_EXECUTION_LOCK "ApexBridgeExecutionLock"
+#define GV_IN_FLIGHT "ApexBridgeInFlight_"
 string GetInstallId()
 {
    if(!GlobalVariableCheck(GV_INSTALL_ID))
    {
-      MathSrand((int)TimeLocal() ^ (int)GetTickCount());
-      double id = (double)AccountInfoInteger(ACCOUNT_LOGIN) * 1000000.0 +
-                  (double)MathRand() * 10.0 + (double)(GetTickCount() % 10);
-      GlobalVariableSet(GV_INSTALL_ID, id);
+      string path = TerminalInfoString(TERMINAL_DATA_PATH);
+      uint seed = (uint)TimeLocal() ^ GetTickCount() ^ (uint)GetMicrosecondCount();
+      for(int i = 0; i < StringLen(path); i++)
+         seed = (seed ^ StringGetCharacter(path, i)) * 16777619;
+      MathSrand((int)seed);
+      // Four draws form an exactly representable integer independent of the
+      // broker login. Keep using any ID already persisted by this terminal.
+      double id = (double)MathRand() * 274877906944.0 +
+                  (double)MathRand() * 8388608.0 +
+                  (double)MathRand() * 256.0 + (double)(MathRand() % 256);
+      if(id == 0 || GlobalVariableSet(GV_INSTALL_ID, id) == 0)
+         return "";
+      GlobalVariablesFlush();
    }
-   return DoubleToString(GlobalVariableGet(GV_INSTALL_ID), 0);
+   double stored = 0;
+   if(!GlobalVariableGet(GV_INSTALL_ID, stored) || stored <= 0) return "";
+   return DoubleToString(stored, 0);
 }
 
 //+------------------------------------------------------------------+
@@ -151,6 +157,13 @@ int OnInit()
       return(INIT_PARAMETERS_INCORRECT);
    }
    g_installId = GetInstallId();
+   if(g_installId == "")
+   {
+      Alert("ApexBridge: this terminal could not persist its installation ID.");
+      return(INIT_FAILED);
+   }
+   if(!GlobalVariableCheck(GV_EXECUTION_LOCK))
+      GlobalVariableTemp(GV_EXECUTION_LOCK);
    trade.SetDeviationInPoints(20);
    EventSetTimer(SyncSeconds);
    Print("ApexBridge started → ", BotURL, " (", _Symbol, " ", EnumToString(Timeframe), ")",
@@ -170,6 +183,7 @@ void OnTimer()
 
    string body = "SECRET=" + Secret + "\n";
    body += "INSTALL=" + g_installId + "\n";
+   body += "LOGIN=" + (string)AccountInfoInteger(ACCOUNT_LOGIN) + "\n";
    body += "SYMBOL=" + _Symbol + "\n";
    body += "BID=" + DoubleToString(tick.bid, _Digits) + "\n";
    body += "ASK=" + DoubleToString(tick.ask, _Digits) + "\n";
@@ -248,6 +262,16 @@ void OnTimer()
                   "ApexBridge.mq5 (2.14 or later) and reattach it.");
          return;
       }
+      if(StringFind(errBody, "ERR=MT5_ACCOUNT_REFUSED") == 0 ||
+         StringFind(errBody, "ERR=rotate_required") == 0)
+      {
+         g_installBlocked++;
+         if(g_installBlocked == 1 || g_installBlocked % 30 == 0)
+            Print(StringFind(errBody, "ERR=rotate_required") == 0 ?
+                  "ApexBridge: drain the legacy queue, then regenerate the secret." :
+                  "ApexBridge: MT5_ACCOUNT_REFUSED — select the activated DEMO account.");
+         return;
+      }
       g_installBlocked = 0;
       g_failures++;
       if(g_failures == 1 || g_failures % 30 == 0)
@@ -263,8 +287,24 @@ void OnTimer()
    string lines[];
    int k = StringSplit(resp, '\n', lines);
    for(int i = 0; i < k; i++)
+   {
       if(StringFind(lines[i], "CMD=") == 0)
-         HandleCommand(StringSubstr(lines[i], 4));
+      {
+         // Two charts in the same terminal share the installation. Only
+         // one may check the command journal and submit an order at a time.
+         if(GlobalVariableSetOnCondition(GV_EXECUTION_LOCK, 1, 0))
+         {
+            HandleCommand(StringSubstr(lines[i], 4));
+            GlobalVariableSetOnCondition(GV_EXECUTION_LOCK, 0, 1);
+         }
+      }
+      else if(StringFind(lines[i], "CHECK=") == 0)
+      {
+         string id = StringSubstr(lines[i], 6);
+         if(AlreadyHandled(id))
+            g_acks += "ACK=" + id + "|DUPLICATE|0\n";
+      }
+   }
 }
 
 //+------------------------------------------------------------------+
@@ -301,123 +341,152 @@ int DigitsOf(string symbol)
 //| so a missed sync or a restarted server loses nothing: the next    |
 //| successful sync repopulates it, same as bid/ask/balance/position. |
 //+------------------------------------------------------------------+
+struct HistoryDealRef
+{
+   ulong ticket;
+   long timeMsc;
+};
+
+struct OpenDealBalance
+{
+   long positionId;
+   double lots;
+   double commission;
+   double price;
+   long openedAt;
+};
+
+double AllocateCloseCommission(bool reversal, double lots, double commission,
+                               double &remainingLots, double &remainingCommission,
+                               double &closedLots)
+{
+   closedLots = reversal ? MathMin(lots, remainingLots) : lots;
+   double consumed = MathMin(closedLots, remainingLots);
+   double opening = remainingLots > 0 ? remainingCommission * consumed / remainingLots : 0;
+   double exitCommission = commission * closedLots / lots;
+   remainingLots -= consumed;
+   remainingCommission -= opening;
+   if(remainingLots < 1e-8)
+   {
+      remainingLots = 0;
+      remainingCommission = 0;
+   }
+   if(reversal && lots > closedLots)
+   {
+      remainingLots = lots - closedLots;
+      remainingCommission = commission - exitCommission;
+   }
+   return opening + exitCommission;
+}
+
 string BuildDealHistory()
 {
-   datetime from = TimeCurrent() - HistoryDays * 86400;
-   if(!HistorySelect(from, TimeCurrent())) return("");
+   datetime now = TimeCurrent();
+   datetime from = now - HistoryDays * 86400;
+   // Seed the balances with opening and partial-close deals before the
+   // report window. Only closing rows in the window go over the wire.
+   if(!HistorySelect(0, now)) return("");
 
    int total = HistoryDealsTotal();
-   string out = "";
-   // OUT, OUT_BY and INOUT deals all become a closed-trade row. INOUT is a
-   // netting-account reversal: an opposite order larger than the open
-   // position closes it AND opens the new direction in the SAME deal —
-   // excluding it entirely (as an earlier version of this EA did) drops
-   // the realized profit on the closed portion from the history the
-   // platform sees. Partial closes are not merged here — every closing
-   // deal is its own row, same as the platform never aggregates cTrader's
-   // own partial-close deals into one line; the bridge server merges rows
-   // that share a position id.
+   HistoryDealRef deals[];
+   if(ArrayResize(deals, total) != total) return("");
+   int count = 0;
    for(int i = 0; i < total; i++)
    {
-      ulong outTicket = HistoryDealGetTicket(i);
-      if(outTicket == 0) continue;
-      long dealType = HistoryDealGetInteger(outTicket, DEAL_TYPE);
-      if(dealType != DEAL_TYPE_BUY && dealType != DEAL_TYPE_SELL) continue;
-      long entryType = HistoryDealGetInteger(outTicket, DEAL_ENTRY);
-      if(entryType != DEAL_ENTRY_OUT && entryType != DEAL_ENTRY_OUT_BY
-         && entryType != DEAL_ENTRY_INOUT) continue;
-
-      long     posId   = (long)HistoryDealGetInteger(outTicket, DEAL_POSITION_ID);
-      string   symbol  = HistoryDealGetString(outTicket, DEAL_SYMBOL);
-      int      symDigits = DigitsOf(symbol);
-      // The OUT deal's own side is the closing trade; the position's side
-      // is the opposite (closing a BUY position is a SELL deal).
-      string side    = (dealType == DEAL_TYPE_SELL) ? "BUY" : "SELL";
-      double lots    = HistoryDealGetDouble(outTicket, DEAL_VOLUME);
-      double exitPx  = HistoryDealGetDouble(outTicket, DEAL_PRICE);
-      double net     = HistoryDealGetDouble(outTicket, DEAL_PROFIT);
-      double swap    = HistoryDealGetDouble(outTicket, DEAL_SWAP);
-      double comm    = HistoryDealGetDouble(outTicket, DEAL_COMMISSION);
-      long   closeTs = (long)HistoryDealGetInteger(outTicket, DEAL_TIME);
-
-      // The opening deal for THIS closing leg: the position id can be
-      // reused across a netting reversal, so the right opening deal is not
-      // "the first IN found" but the LATEST IN-or-INOUT deal on this
-      // position id that happened at or before this close — a later
-      // reversal's own entry, not the position's original one. INOUT
-      // counts here too: it is simultaneously the close of the old leg
-      // and the open of the new one.
-      string entryPxStr = "", openTsStr = "";
-      long   bestOpenTs = -1;
-      // Pass 1: find the display entry price (the LATEST matching opening
-      // deal, same reasoning as before) and MATCHEDVOLUME — the combined
-      // volume of every opening deal this close can be attributed to, which
-      // is more than one deal whenever the position was BUILT in several
-      // fills (a netting account's own averaging: e.g. two 0.5-lot BUYs
-      // netted into one 1.0-lot position, then closed in a single SELL).
-      double matchedVolume = 0;
-      for(int j = 0; j < total; j++)
+      ulong ticket = HistoryDealGetTicket(i);
+      if(ticket == 0) continue;
+      long type = HistoryDealGetInteger(ticket, DEAL_TYPE);
+      if(type != DEAL_TYPE_BUY && type != DEAL_TYPE_SELL) continue;
+      long msc = HistoryDealGetInteger(ticket, DEAL_TIME_MSC);
+      // The history list is normally chronological. Resolve timestamp
+      // ties by deal ticket so same-second fills are applied in order.
+      int j = count;
+      while(j > 0 && (deals[j-1].timeMsc > msc ||
+            (deals[j-1].timeMsc == msc && deals[j-1].ticket > ticket)))
       {
-         ulong inTicket = HistoryDealGetTicket(j);
-         if(inTicket == 0 || inTicket == outTicket) continue;
-         if((long)HistoryDealGetInteger(inTicket, DEAL_POSITION_ID) != posId) continue;
-         long inEntry = HistoryDealGetInteger(inTicket, DEAL_ENTRY);
-         if(inEntry != DEAL_ENTRY_IN && inEntry != DEAL_ENTRY_INOUT) continue;
-         long inTs = (long)HistoryDealGetInteger(inTicket, DEAL_TIME);
-         if(inTs > closeTs) continue;              // opened after this close: not it
-         matchedVolume += HistoryDealGetDouble(inTicket, DEAL_VOLUME);
-         if(inTs < bestOpenTs) continue;            // an earlier open already found
-         bestOpenTs = inTs;
-         entryPxStr = DoubleToString(HistoryDealGetDouble(inTicket, DEAL_PRICE), symDigits);
-         openTsStr  = (string)inTs;
+         deals[j] = deals[j-1];
+         j--;
       }
-      // Pass 2: the entry side's own commission, where the broker charges
-      // one on the opening leg too — summed into this row's total rather
-      // than only ever reporting the exit side's.
-      //
-      // ALLOCATED BY THIS CLOSE'S SHARE OF MATCHEDVOLUME (every matching
-      // opening deal's volume combined), not of each individual opening
-      // deal's own volume. Dividing each opening deal's commission by ITS
-      // OWN volume — what this used to do — was correct only when exactly
-      // one opening deal matched: with two, each got divided by its own
-      // (smaller) volume and both full shares were added, double-counting
-      // the pair. A position opened in 2x0.5-lot fills and closed in one
-      // 1.0-lot close used to report 2x the real opening commission,
-      // because `lots` (1.0, the close) was divided by 0.5 (one single
-      // fill) TWICE — once per matching opening deal. Dividing by
-      // matchedVolume instead keeps the single-opening-deal case unchanged
-      // (matchedVolume == that deal's own volume there) while making the
-      // multi-fill case sum back to exactly the real total: each deal's
-      // share is (lots / matchedVolume) of ITS OWN commission, and those
-      // shares sum to (lots / matchedVolume) * totalOpenCommission, which
-      // for a position fully closed across one or more tranches totals
-      // exactly the real commission paid on the open side — the same
-      // tranche-sums-to-one property the partial-close fix already proved,
-      // now also holding across multiple opening fills, not just one.
-      // Found as a separate, deeper bug in the same area during Codex's
-      // review of commit d9115e7 (which fixed the partial-close direction
-      // of this same double-count but not this one).
-      for(int j = 0; j < total; j++)
-      {
-         ulong inTicket = HistoryDealGetTicket(j);
-         if(inTicket == 0 || inTicket == outTicket) continue;
-         if((long)HistoryDealGetInteger(inTicket, DEAL_POSITION_ID) != posId) continue;
-         long inEntry = HistoryDealGetInteger(inTicket, DEAL_ENTRY);
-         if(inEntry != DEAL_ENTRY_IN && inEntry != DEAL_ENTRY_INOUT) continue;
-         long inTs = (long)HistoryDealGetInteger(inTicket, DEAL_TIME);
-         if(inTs > closeTs) continue;
-         double inComm = HistoryDealGetDouble(inTicket, DEAL_COMMISSION);
-         comm += (matchedVolume > 0) ? inComm * (lots / matchedVolume) : inComm;
-      }
-
-      out += "DEAL=" + (string)posId + "|" + symbol + "|" + side + "|" +
-             DoubleToString(lots, 2) + "|" + entryPxStr + "|" +
-             DoubleToString(exitPx, symDigits) + "|" +
-             DoubleToString(net, 2) + "|" + openTsStr + "|" +
-             (string)closeTs + "|" + DoubleToString(swap, 2) + "|" +
-             DoubleToString(comm, 2) + "\n";
+      deals[j].ticket = ticket;
+      deals[j].timeMsc = msc;
+      count++;
    }
-   return(out);
+
+   OpenDealBalance balances[];
+   string out = "";
+   for(int i = 0; i < count; i++)
+   {
+      ulong ticket = deals[i].ticket;
+      long entry = HistoryDealGetInteger(ticket, DEAL_ENTRY);
+      if(entry != DEAL_ENTRY_IN && entry != DEAL_ENTRY_OUT &&
+         entry != DEAL_ENTRY_OUT_BY && entry != DEAL_ENTRY_INOUT) continue;
+      long posId = HistoryDealGetInteger(ticket, DEAL_POSITION_ID);
+      long ts = HistoryDealGetInteger(ticket, DEAL_TIME);
+      double lots = HistoryDealGetDouble(ticket, DEAL_VOLUME);
+      if(posId <= 0 || lots <= 0) continue;
+      double price = HistoryDealGetDouble(ticket, DEAL_PRICE);
+      double commission = HistoryDealGetDouble(ticket, DEAL_COMMISSION);
+
+      int size = ArraySize(balances);
+      int index = 0;
+      while(index < size && balances[index].positionId != posId) index++;
+      if(index == size)
+      {
+         if(ArrayResize(balances, size + 1, 128) != size + 1) return("");
+         balances[index].positionId = posId;
+         balances[index].lots = 0;
+         balances[index].commission = 0;
+         balances[index].price = 0;
+         balances[index].openedAt = 0;
+      }
+      OpenDealBalance balance = balances[index];
+
+      if(entry == DEAL_ENTRY_IN)
+      {
+         if(balance.lots <= 0) balance.openedAt = ts;
+         balance.price = (balance.price * balance.lots + price * lots) /
+                         (balance.lots + lots);
+         balance.lots += lots;
+         balance.commission += commission;
+      }
+      else
+      {
+         bool reversal = (entry == DEAL_ENTRY_INOUT);
+         double closedLots = 0;
+         double reportedCommission = AllocateCloseCommission(
+            reversal, lots, commission, balance.lots, balance.commission, closedLots);
+         if(ts >= from && closedLots > 0)
+         {
+            string symbol = HistoryDealGetString(ticket, DEAL_SYMBOL);
+            int digits = DigitsOf(symbol);
+            long type = HistoryDealGetInteger(ticket, DEAL_TYPE);
+            string side = (type == DEAL_TYPE_SELL) ? "BUY" : "SELL";
+            string openPrice = balance.openedAt > 0 ? DoubleToString(balance.price, digits) : "";
+            string openTime = balance.openedAt > 0 ? (string)balance.openedAt : "";
+            out += "DEAL=" + (string)posId + "|" + symbol + "|" + side + "|" +
+                   DoubleToString(closedLots, 8) + "|" + openPrice + "|" +
+                   DoubleToString(price, digits) + "|" +
+                   DoubleToString(HistoryDealGetDouble(ticket, DEAL_PROFIT), 2) + "|" +
+                   openTime + "|" + (string)ts + "|" +
+                   DoubleToString(HistoryDealGetDouble(ticket, DEAL_SWAP), 2) + "|" +
+                   DoubleToString(reportedCommission, 8) + "\n";
+         }
+         if(reversal && lots > closedLots)
+         {
+            balance.price = price;
+            balance.openedAt = ts;
+         }
+      }
+      if(balance.lots > 0)
+         balances[index] = balance;
+      else
+      {
+         // Only open positions need balances. Compact after a full close.
+         balances[index] = balances[ArraySize(balances) - 1];
+         ArrayResize(balances, ArraySize(balances) - 1, 128);
+      }
+   }
+   return out;
 }
 
 //+------------------------------------------------------------------+
@@ -473,12 +542,35 @@ void PruneOldHandled()
 }
 
 //+------------------------------------------------------------------+
-//| Execute one bot command:                                         |
-//|   id|OPEN|side|lots|sl|tp|rawSymbol|expiresAt   (2.12+)          |
-//|   id|OPEN|side|lots|sl|tp                       (pre-2.12 server) |
-//|   id|CLOSE|ticket|expiresAt                     (2.12+)          |
-//|   id|CLOSE                                      (pre-2.12 server) |
+//| Execute a command bound to a DEMO login, expiry and symbol/ticket |
 //+------------------------------------------------------------------+
+bool IsCommandAccount(string login)
+{
+   return AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_DEMO &&
+          login == (string)AccountInfoInteger(ACCOUNT_LOGIN);
+}
+
+void AckCommand(string id, string status, double price = 0)
+{
+   MarkHandled(id);
+   GlobalVariablesFlush();
+   if(AlreadyHandled(id))
+      GlobalVariableDel(GV_IN_FLIGHT + id);
+   g_acks += "ACK=" + id + "|" + status + "|" + DoubleToString(price, _Digits) + "\n";
+}
+
+bool ReserveCommand(string id)
+{
+   if(GlobalVariableSet(GV_IN_FLIGHT + id, (double)TimeCurrent()) == 0)
+   {
+      AckCommand(id, "REJECTED");
+      return false;
+   }
+   // Crash between submission and ACK must never cause a replay.
+   GlobalVariablesFlush();
+   return true;
+}
+
 void HandleCommand(string cmd)
 {
    string p[];
@@ -488,105 +580,89 @@ void HandleCommand(string cmd)
 
    if(AlreadyHandled(id))
    {
-      // Already executed (or already rejected) — resend the ack in case
-      // the first one never reached the server, but never trade twice.
       g_acks += "ACK=" + id + "|DUPLICATE|0\n";
       return;
    }
 
-   if(action == "OPEN" && n >= 6)
+   if(GlobalVariableCheck(GV_IN_FLIGHT + id))
    {
-      // A 2.12+ command carries the symbol and expiry it was built for.
-      // Checked BEFORE anything is sent to the trade server: a command
-      // that sat queued across several sync cycles must not execute
-      // against a chart that has since changed, or long after the moment
-      // it was meant for — see place_order()'s own comment in
-      // apex/brokers/mt5_bridge.py for why this matters.
-      if(n >= 8)
+      g_acks += "ACK=" + id + "|UNCERTAIN|0\n";
+      return;
+   }
+
+   bool open = (action == "OPEN" && n == 9);
+   bool close = (action == "CLOSE" && n == 5);
+   if(!open && !close)
+   {
+      AckCommand(id, "MT5_ACCOUNT_REFUSED");
+      return;
+   }
+
+   string login = p[n-2];
+   datetime expiresAt = (datetime)StringToInteger(p[n-1]);
+   if(TimeGMT() > expiresAt)
+   {
+      AckCommand(id, "EXPIRED");
+      return;
+   }
+
+   bool ok;
+   if(open)
+   {
+      if(StringCompare(p[6], _Symbol, false) != 0)
       {
-         string wantSymbol = p[6];
-         datetime expiresAt = (datetime)StringToInteger(p[7]);
-         if(TimeCurrent() > expiresAt)
-         {
-            MarkHandled(id);
-            g_acks += "ACK=" + id + "|EXPIRED|0\n";
-            Print("ApexBridge: OPEN ", id, " expired before it could run — skipped");
-            return;
-         }
-         if(StringCompare(wantSymbol, _Symbol, false) != 0)
-         {
-            MarkHandled(id);
-            g_acks += "ACK=" + id + "|WRONG_SYMBOL|0\n";
-            Print("ApexBridge: OPEN ", id, " was for ", wantSymbol,
-                  " but this chart is ", _Symbol, " — refused, not executed here");
-            return;
-         }
+         AckCommand(id, "WRONG_SYMBOL");
+         return;
+      }
+      if(p[2] != "BUY" && p[2] != "SELL")
+      {
+         AckCommand(id, "REJECTED");
+         return;
       }
       double lots = NormalizeLots(StringToDouble(p[3]));
-      double sl   = StringToDouble(p[4]);
-      double tp   = StringToDouble(p[5]);
-      bool ok;
+      double sl = StringToDouble(p[4]);
+      double tp = StringToDouble(p[5]);
+      if(!ReserveCommand(id)) return;
+      if(!IsCommandAccount(login))
+      {
+         AckCommand(id, "MT5_ACCOUNT_REFUSED");
+         return;
+      }
       if(p[2] == "BUY")
          ok = trade.Buy(lots, _Symbol, 0.0, sl, tp, "ApexBot");
       else
          ok = trade.Sell(lots, _Symbol, 0.0, sl, tp, "ApexBot");
-      double fill = trade.ResultPrice();
-      MarkHandled(id);
-      g_acks += "ACK=" + id + "|" + (ok ? "FILLED" : "REJECTED") + "|" +
-                DoubleToString(fill, _Digits) + "\n";
-      Print("ApexBridge: OPEN ", p[2], " ", DoubleToString(lots, 2), " → ",
-            ok ? "filled @ " + DoubleToString(fill, _Digits) : "REJECTED " + (string)trade.ResultRetcode());
-   }
-   else if(action == "CLOSE")
-   {
-      // A 2.12+ command carries the ticket it means to close and an
-      // expiry. An empty ticket (an older server, or no position known
-      // when the close was queued) falls back to the pre-2.12 behaviour
-      // of closing whatever is open on this chart.
-      string wantTicket = (n >= 3) ? p[2] : "";
-      if(n >= 4)
-      {
-         datetime expiresAt = (datetime)StringToInteger(p[3]);
-         if(TimeCurrent() > expiresAt)
-         {
-            MarkHandled(id);
-            g_acks += "ACK=" + id + "|EXPIRED|0\n";
-            Print("ApexBridge: CLOSE ", id, " expired before it could run — skipped");
-            return;
-         }
-      }
-      bool ok = true;
-      double px = 0;
-      if(PositionSelect(_Symbol))
-      {
-         string haveTicket = (string)PositionGetInteger(POSITION_TICKET);
-         if(StringLen(wantTicket) > 0 && wantTicket != haveTicket)
-         {
-            // The position this close was meant for is gone — a different
-            // one is open now. Closing it anyway would be exactly the
-            // review finding this field closes: a stale CLOSE landing on
-            // the WRONG position because none of this was checked.
-            MarkHandled(id);
-            g_acks += "ACK=" + id + "|WRONG_POSITION|0\n";
-            Print("ApexBridge: CLOSE ", id, " was for ticket ", wantTicket,
-                  " but the open position here is ", haveTicket,
-                  " — refused, not closed");
-            return;
-         }
-         ok = trade.PositionClose(_Symbol);
-         px = trade.ResultPrice();
-      }
-      MarkHandled(id);
-      g_acks += "ACK=" + id + "|" + (ok ? "CLOSED" : "REJECTED") + "|" +
-                DoubleToString(px, _Digits) + "\n";
-      Print("ApexBridge: CLOSE → ", ok ? "done" : "REJECTED");
    }
    else
    {
-      // Unknown command — ack it so the queue doesn't jam
-      MarkHandled(id);
-      g_acks += "ACK=" + id + "|REJECTED|0\n";
+      ulong ticket = (ulong)StringToInteger(p[2]);
+      if(ticket == 0 || !PositionSelectByTicket(ticket) ||
+         PositionGetString(POSITION_SYMBOL) != _Symbol)
+      {
+         AckCommand(id, "WRONG_POSITION");
+         return;
+      }
+      if(!ReserveCommand(id)) return;
+      if(!IsCommandAccount(login))
+      {
+         AckCommand(id, "MT5_ACCOUNT_REFUSED");
+         return;
+      }
+      ok = trade.PositionClose(ticket);
    }
+   uint code = trade.ResultRetcode();
+   bool done = ok && (code == TRADE_RETCODE_DONE || code == TRADE_RETCODE_DONE_PARTIAL);
+   if(code == TRADE_RETCODE_TIMEOUT || code == TRADE_RETCODE_PLACED)
+   {
+      // The broker may still complete the request. Retain the reservation
+      // and report uncertainty rather than acknowledge it as rejected.
+      g_acks += "ACK=" + id + "|UNCERTAIN|0\n";
+      return;
+   }
+   string status = done ? (open ? "FILLED" : "CLOSED") : "REJECTED";
+   if(done && code == TRADE_RETCODE_DONE_PARTIAL) status = "PARTIAL";
+   AckCommand(id, status, trade.ResultPrice());
+   Print("ApexBridge: ", action, " ", id, " ", status, " (", code, ")");
 }
 
 //+------------------------------------------------------------------+

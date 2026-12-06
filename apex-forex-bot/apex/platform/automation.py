@@ -48,6 +48,7 @@ from apex.platform import engine_config as _ecfg
 from apex.platform import entitlement as _ent
 from apex.platform import journal_store as _jstore
 from apex.platform import mt5_link as _mt5_link
+from apex.platform import mt5_transition
 from apex.platform import notifications as _notify
 from apex.platform import ruledoc as _rd
 from apex.platform import signals as _signals
@@ -500,18 +501,20 @@ def _mt5_preflight_tail(user_id, rule):
     from apex.brokers import mt5_bridge as _mb
     try:
         mode = _mb.account_mode(user_id)
+        login = _mb.demo_login(user_id)
+        expected = user_store.load(user_id).get("mt5_active_login")
     except Exception as e:
         raise AutomationRefused(
             "STORE_UNAVAILABLE",
             f"could not confirm this MT5 account's mode, so nothing was "
             f"started: {e}")
-    if mode not in (DEMO, LIVE):
+    if mode != DEMO or not login or login != expected:
         raise AutomationRefused(
             "MODE_UNVERIFIED",
-            "the EA has not reported a verified demo/live mode yet — make "
+            "the EA has not reported a current DEMO login — make "
             "sure it is running and has synced at least once since "
             "activating MT5")
-    conn = {"mode": mode, "ctid": None, "provider": "mt5"}
+    conn = {"mode": mode, "ctid": login, "provider": "mt5"}
     # Asked a second time, now that the mode and the instruments are known —
     # same reasoning as the cTrader path's own second call just below.
     for symbol in (rule.get("symbols") or [None]):
@@ -833,6 +836,7 @@ def _allocation_balance(user_id):
     return None
 
 
+@mt5_transition.serialized(AutomationRefused)
 def start(user_id, rule_doc_id, *, starter=None, now=None,
           mode_lister=None, revive=False):
     """Begin automation for one rule. Idempotent unless `revive`.
@@ -1269,6 +1273,7 @@ def _run_starter(starter, user_id, lock, corr, held):
                 pass
 
 
+@mt5_transition.serialized(AutomationRefused, linked_only=True)
 def pause(user_id, *, stopper=None):
     """Stop the loop but remember which rule was running.
 
@@ -1529,6 +1534,7 @@ def _flatten_answer(rec):
     }
 
 
+@mt5_transition.serialized(AutomationRefused, linked_only=True)
 def stop(user_id, *, stopper=None):
     """Stop and forget. Idempotent — stopping something stopped is fine."""
     rec = _read(user_id)
@@ -1588,6 +1594,21 @@ def stop(user_id, *, stopper=None):
             "update — it will notice this stop at its next check, within about "
             "five minutes.")
     return out
+
+
+def stop_for_mt5_account(user_id, generation):
+    current = user_store.load(user_id)
+    if (current.get("mt5_generation") != generation
+            or current.get("broker_kind") != "mt5"):
+        return
+    record = _read(user_id)
+    if record.get("state") in (RUNNING, PAUSED) or current.get("active"):
+        user_store.update(user_id, {"active": False}, strict=True)
+        _store._write_strict(_k(user_id), {
+            **_STOPPED_RECORD, "userId": str(user_id), "updatedAt": time.time(),
+            "blockReason": "MT5_ACCOUNT_REFUSED",
+        })
+        _halt(user_id, None)
 
 
 def _settle_stop(user_id, stopper):

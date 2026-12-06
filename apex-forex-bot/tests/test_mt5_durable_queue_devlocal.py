@@ -84,7 +84,7 @@ print("\n1. place_order()'s own queue agrees with the real local-file "
       "reproduced: QUEUED, then gone after the next sync")
 secret = mb.generate_secret(USER)
 broker = mb.MT5Broker(types.SimpleNamespace(USER_ID=USER))
-sync_body = (f"SECRET={secret}\nINSTALL=test-install\nSYMBOL=EURUSD\nBID=1.08\nASK=1.0801\n"
+sync_body = (f"SECRET={secret}\nINSTALL=test-install\nLOGIN=123456\nSYMBOL=EURUSD\nBID=1.08\nASK=1.0801\n"
              f"BALANCE=1000\nEQUITY=1000\nMODE=DEMO\nPOSITION=NONE\n")
 mb.handle_sync(sync_body)
 
@@ -115,8 +115,8 @@ def flaky_read_raw(key):
 _store.read_raw = flaky_read_raw
 try:
     status, resp = mb.handle_sync(sync_body)
-    check("the sync still succeeds despite the queue read failing",
-          status == 200 and resp.startswith("OK"), (status, resp))
+    check("the sync does not deliver from a stale queue",
+          status == 503 and "CMD=" not in resp, (status, resp))
 finally:
     _store.read_raw = real_read_raw
 

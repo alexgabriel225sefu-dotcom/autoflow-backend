@@ -74,10 +74,12 @@ try:
           "automation — the cTrader-specific path is never touched")
     plans_mod.start_trial(USER)
     mb.account_mode = lambda uid: "demo"
+    mb.demo_login = lambda uid: "123456"
+    auto.user_store.update(USER, {"mt5_active_login": "123456"})
     rule, conn = auto._preflight(USER, RULE_ID)
     check("rule is handed back unchanged", rule.get("state") == rd.ACTIVE, rule)
     check("conn reports the MT5-verified mode",
-          conn == {"mode": "demo", "ctid": None, "provider": "mt5"}, conn)
+          conn == {"mode": "demo", "ctid": "123456", "provider": "mt5"}, conn)
     check("the cTrader connection getter was never read",
           _ctrader_connection_calls == [], _ctrader_connection_calls)
 
