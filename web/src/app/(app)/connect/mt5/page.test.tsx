@@ -77,6 +77,27 @@ describe("live account detected", () => {
     const activate = screen.getByRole("button", { name: /activate mt5 as my broker/i });
     expect((activate as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it("still offers Disconnect — a secret that can never be activated must not be a dead end", async () => {
+    // Found in Codex's review: Disconnect used to render only once MT5 was
+    // the active broker, so a client whose EA reported MODE=REAL had no way
+    // back from the connect page at all.
+    routes["mt5/status"] = LIVE_SYNCED;
+    await mount();
+    expect(await screen.findByRole("button", { name: /disconnect mt5/i })).toBeTruthy();
+  });
+});
+
+describe("linked but never activated (still on cTrader)", () => {
+  it("offers Disconnect alongside the onboarding steps", async () => {
+    routes["mt5/status"] = { ok: true, data: {
+      status: "ok", provider: "mt5", linked: true, connected: true,
+      lastSyncAgoSec: 4, mode: "demo", isCurrentBroker: false, canActivate: true,
+    } };
+    await mount();
+    expect(await screen.findByRole("heading", { name: /step 1/i })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /disconnect mt5/i })).toBeTruthy();
+  });
 });
 
 describe("verified demo account ready to activate", () => {

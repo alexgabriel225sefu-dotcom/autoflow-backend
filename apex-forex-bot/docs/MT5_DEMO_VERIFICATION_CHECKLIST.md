@@ -1,4 +1,4 @@
-# Checklist verificare `ApexBridge.mq5` (v2.13) — cont MT5 DEMO, manual, în MetaEditor/MetaTrader
+# Checklist verificare `ApexBridge.mq5` (v2.14) — cont MT5 DEMO, manual, în MetaEditor/MetaTrader
 
 Acest document e pentru tine (owner), nu pentru automatizare. Nimic din el nu poate
 fi rulat de Claude — nu există toolchain MQL5 în mediul cloud, și scopul explicit
@@ -25,7 +25,7 @@ Rulează pașii în ordine. La final, raportează-mi rezultatul fiecărei secți
 
 - [ ] Un cont MT5 **demo** deschis, cu fonduri de test, pe un broker care oferă MT5.
 - [ ] `mt5/ApexBridge.mq5` (branch `claude/apex4traders-platform-v1`, versiunea
-      din antet trebuie să fie **2.13**) copiat în `MQL5/Experts`.
+      din antet trebuie să fie **2.14**) copiat în `MQL5/Experts`.
 - [ ] URL-ul bot-ului adăugat la **Tools → Options → Expert Advisors → Allow
       WebRequest for listed URL**.
 - [ ] Contul tău de platformă are MT5 **conectat** (`POST mt5/connect` din

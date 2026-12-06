@@ -115,6 +115,27 @@ export default function ConnectMt5Page() {
   // sibling cTrader page has the identical lesson, several times over.
   const showOnboarding = !data?.isCurrentBroker;
 
+  // A secret that exists must always have a way back, even before MT5 is
+  // ever activated — a client who generated one and then saw the EA report
+  // MODE=REAL (never activatable) had no Disconnect button at all, because
+  // this card used to live only in the "already active broker" branch
+  // below. Found in Codex's review of commit 9828714/a38a1e3/d9115e7.
+  const disconnectCard = data?.linked ? (
+    <section className="card">
+      <div className="card-head"><h2>Disconnect</h2></div>
+      <p className="muted">
+        Removes the bridge secret{data?.isCurrentBroker
+          ? " and falls back to cTrader as your active broker"
+          : ""}. Refused while automation is running through MT5 — stop it
+        first.
+      </p>
+      <button className="btn btn-danger btn-sm" onClick={() => void disconnect()}
+              disabled={busy !== null}>
+        {busy === "disconnect" ? "Disconnecting…" : "Disconnect MT5"}
+      </button>
+    </section>
+  ) : null;
+
   return (
     <main>
       <div className="page-head">
@@ -285,6 +306,8 @@ export default function ConnectMt5Page() {
               {busy === "activate" ? "Activating…" : "Activate MT5 as my broker"}
             </button>
           </section>
+
+          {disconnectCard}
         </>
       ) : (
         <>
@@ -300,18 +323,7 @@ export default function ConnectMt5Page() {
             </button>
           </section>
 
-          <section className="card">
-            <div className="card-head"><h2>Disconnect</h2></div>
-            <p className="muted">
-              Removes the bridge secret and falls back to cTrader as your
-              active broker. Refused while automation is running through MT5
-              — stop it first.
-            </p>
-            <button className="btn btn-danger btn-sm" onClick={() => void disconnect()}
-                    disabled={busy !== null}>
-              {busy === "disconnect" ? "Disconnecting…" : "Disconnect MT5"}
-            </button>
-          </section>
+          {disconnectCard}
         </>
       )}
 

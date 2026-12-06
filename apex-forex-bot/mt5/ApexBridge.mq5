@@ -75,10 +75,21 @@
 //| (proportional to the tranche's volume), so the bridge server's    |
 //| own sum across tranches adds back up to the one real commission   |
 //| the broker charged instead of counting it once per tranche.       |
+//|                                                                  |
+//| VERSION 2.14 (2026-12): the other half of the same bug. A netting |
+//| position BUILT in several fills (e.g. two 0.5-lot BUYs netted     |
+//| into one 1.0-lot position) and then closed in one close used to   |
+//| have EACH opening fill's commission divided by that fill's OWN    |
+//| (smaller) volume and added in full — double-counting the opening  |
+//| side whenever more than one opening deal matched. Commission is   |
+//| now allocated by this close's share of the COMBINED matched       |
+//| opening volume, not of each opening deal's own volume, so the     |
+//| single-fill case (2.13's fix) is unchanged and the multi-fill     |
+//| case now sums back to the one real commission too.                |
 //+------------------------------------------------------------------+
 #property copyright "Apex4Traders"
 #property link      "https://apex4traders.com"
-#property version   "2.13"
+#property version   "2.14"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -273,6 +284,13 @@ string BuildDealHistory()
       // and the open of the new one.
       string entryPxStr = "", openTsStr = "";
       long   bestOpenTs = -1;
+      // Pass 1: find the display entry price (the LATEST matching opening
+      // deal, same reasoning as before) and MATCHEDVOLUME — the combined
+      // volume of every opening deal this close can be attributed to, which
+      // is more than one deal whenever the position was BUILT in several
+      // fills (a netting account's own averaging: e.g. two 0.5-lot BUYs
+      // netted into one 1.0-lot position, then closed in a single SELL).
+      double matchedVolume = 0;
       for(int j = 0; j < total; j++)
       {
          ulong inTicket = HistoryDealGetTicket(j);
@@ -282,30 +300,49 @@ string BuildDealHistory()
          if(inEntry != DEAL_ENTRY_IN && inEntry != DEAL_ENTRY_INOUT) continue;
          long inTs = (long)HistoryDealGetInteger(inTicket, DEAL_TIME);
          if(inTs > closeTs) continue;              // opened after this close: not it
+         matchedVolume += HistoryDealGetDouble(inTicket, DEAL_VOLUME);
          if(inTs < bestOpenTs) continue;            // an earlier open already found
          bestOpenTs = inTs;
          entryPxStr = DoubleToString(HistoryDealGetDouble(inTicket, DEAL_PRICE), symDigits);
          openTsStr  = (string)inTs;
-         // The entry side's own commission, where the broker charges one on
-         // the opening leg too — summed into this row's total rather than
-         // only ever reporting the exit side's.
-         //
-         // ALLOCATED BY THIS CLOSE'S SHARE OF THE OPENING VOLUME, not added
-         // in full. A position closed in several tranches reaches this loop
-         // once PER tranche (the outer loop is over every OUT/OUT_BY/INOUT
-         // deal), and each time it re-finds the SAME opening deal — adding
-         // its full commission to every tranche's row would double- (or
-         // N-times-) count it once the bridge server sums the tranches back
-         // together (see _merge_mt5_close_row in mt5_bridge.py). Dividing by
-         // this tranche's fraction of the opening volume means the tranches'
-         // allocated shares sum back to exactly the one real commission the
-         // broker charged, whatever the partial-close sizes were. Found
-         // during review, grouped with the P1s as a P2: this duplicated
-         // commission cost, overstating it and understating net P&L, but
-         // never affected execution.
-         double inVolume = HistoryDealGetDouble(inTicket, DEAL_VOLUME);
-         double inComm   = HistoryDealGetDouble(inTicket, DEAL_COMMISSION);
-         comm += (inVolume > 0) ? inComm * (lots / inVolume) : inComm;
+      }
+      // Pass 2: the entry side's own commission, where the broker charges
+      // one on the opening leg too — summed into this row's total rather
+      // than only ever reporting the exit side's.
+      //
+      // ALLOCATED BY THIS CLOSE'S SHARE OF MATCHEDVOLUME (every matching
+      // opening deal's volume combined), not of each individual opening
+      // deal's own volume. Dividing each opening deal's commission by ITS
+      // OWN volume — what this used to do — was correct only when exactly
+      // one opening deal matched: with two, each got divided by its own
+      // (smaller) volume and both full shares were added, double-counting
+      // the pair. A position opened in 2x0.5-lot fills and closed in one
+      // 1.0-lot close used to report 2x the real opening commission,
+      // because `lots` (1.0, the close) was divided by 0.5 (one single
+      // fill) TWICE — once per matching opening deal. Dividing by
+      // matchedVolume instead keeps the single-opening-deal case unchanged
+      // (matchedVolume == that deal's own volume there) while making the
+      // multi-fill case sum back to exactly the real total: each deal's
+      // share is (lots / matchedVolume) of ITS OWN commission, and those
+      // shares sum to (lots / matchedVolume) * totalOpenCommission, which
+      // for a position fully closed across one or more tranches totals
+      // exactly the real commission paid on the open side — the same
+      // tranche-sums-to-one property the partial-close fix already proved,
+      // now also holding across multiple opening fills, not just one.
+      // Found as a separate, deeper bug in the same area during Codex's
+      // review of commit d9115e7 (which fixed the partial-close direction
+      // of this same double-count but not this one).
+      for(int j = 0; j < total; j++)
+      {
+         ulong inTicket = HistoryDealGetTicket(j);
+         if(inTicket == 0 || inTicket == outTicket) continue;
+         if((long)HistoryDealGetInteger(inTicket, DEAL_POSITION_ID) != posId) continue;
+         long inEntry = HistoryDealGetInteger(inTicket, DEAL_ENTRY);
+         if(inEntry != DEAL_ENTRY_IN && inEntry != DEAL_ENTRY_INOUT) continue;
+         long inTs = (long)HistoryDealGetInteger(inTicket, DEAL_TIME);
+         if(inTs > closeTs) continue;
+         double inComm = HistoryDealGetDouble(inTicket, DEAL_COMMISSION);
+         comm += (matchedVolume > 0) ? inComm * (lots / matchedVolume) : inComm;
       }
 
       out += "DEAL=" + (string)posId + "|" + symbol + "|" + side + "|" +

@@ -603,8 +603,14 @@ def _dispatch(method, route, headers, body, query=None):
             return _err(405, "METHOD_NOT_ALLOWED", f"{method} not allowed")
         # connect/activate/disconnect all switch which broker a user's
         # account is scoped to, same reasoning as ctrader/complete and
-        # ctrader/disconnect above: neither trusts a cached session.
-        p = _authenticate(headers, fresh=action in ("connect", "activate", "disconnect"))
+        # ctrader/disconnect above: neither trusts a cached session. status
+        # is read here too — unlike a generic poll (e.g. GET /me), it can
+        # reveal which broker is currently active and whether a secret is
+        # linked for a user whose session may have just been revoked
+        # (logout-everywhere, password change). Found in Codex's review of
+        # commit 9828714/a38a1e3/d9115e7: this was the one action in the
+        # mt5/ block left on the positive auth cache.
+        p = _authenticate(headers, fresh=True)
         if action == "status":
             return _ok(_mt5link.public_status(p.user_id))
         if action == "connect":

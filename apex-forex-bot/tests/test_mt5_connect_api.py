@@ -175,6 +175,30 @@ print("\n[10] an unknown mt5/ action 404s instead of falling through to another 
 status, body = _call("mt5/nonsense", method="POST")
 check("404", status == 404, (status, body))
 
+print("\n[11] mt5/status never trusts a cached session either — found in "
+      "Codex's review: connect/activate/disconnect were already fresh, "
+      "status was left on the positive auth cache")
+_seen_fresh = []
+_real_verify_token = _API._id.verify_token
+
+
+def _spy(token, **kw):
+    _seen_fresh.append(kw.get("fresh"))
+    return _ID.Principal(user_id=USER, email="o@apex4traders.test",
+                         email_verified=True)
+
+
+_API._id.verify_token = _spy
+try:
+    status, _body = _API._handle(
+        "GET", "/api/v1/mt5/status", headers={"Authorization": "Bearer stub"},
+        client_key="203.0.113.250")
+    check("200", status == 200, status)
+    check("verify_token was called with fresh=True",
+          _seen_fresh and _seen_fresh[-1] is True, _seen_fresh)
+finally:
+    _API._id.verify_token = _real_verify_token
+
 print()
 if _fails:
     print(f"FAILED ({len(_fails)}):")
