@@ -290,27 +290,103 @@ def _new_command_id() -> int:
 
 # _new_command_id()'s values stay far below this for millennia (it is a
 # millisecond epoch times 1000, roughly 1.8e15 today) — offsetting
-# _command_id_for()'s output above it means the two id spaces can never
-# collide, so a client_order_id-derived id is always unambiguously
-# distinguishable from a freshly minted one.
-_CLIENT_ID_OFFSET = 10 ** 18
+def _open_intent_key(user_id, side, units, instrument, sl, tp) -> str:
+    """A time-INDEPENDENT key for one OPEN trading intent.
+
+    Deliberately NOT apex.ledger.request_id(), which buckets by wall-clock
+    time — exactly what Codex's round-6 review found insufficient here: a
+    retry authorized after that window elapsed got a brand new id, and if
+    the first attempt's durable-queue write had actually landed with only
+    its confirmation lost, the SAME intent could be queued, and executed,
+    twice under two different ids the EA's dedup cannot correlate. This
+    key never changes for the same (user, side, instrument, size, sl, tp)
+    no matter how long the gap between attempts — see _stable_command_id,
+    which persists the id this key maps to until the intent is reconciled
+    (a durable, not time-windowed, idempotency boundary)."""
+    raw = "|".join(str(x) for x in (
+        "OPEN", str(user_id), str(side or "").upper(),
+        _normalize_symbol(instrument), round(float(units or 0), 2),
+        round(float(sl or 0), 5), round(float(tp or 0), 5)))
+    return hashlib.sha256(raw.encode()).hexdigest()[:40]
 
 
-def _command_id_for(user_id, client_order_id) -> int:
-    """A deterministic command id for one (user, client_order_id) pair.
+def _close_intent_key(user_id, ticket) -> str:
+    """Same idea as _open_intent_key, for a CLOSE — keyed on the ticket
+    being closed, which is itself already unique per position."""
+    raw = "|".join(str(x) for x in ("CLOSE", str(user_id), ticket))
+    return hashlib.sha256(raw.encode()).hexdigest()[:40]
 
-    place_order()/close_position() accept an optional client_order_id so a
-    caller that retries the SAME trading intent after an ambiguous failure
-    (the order may or may not have reached the durable queue, or the EA)
-    reuses the ORIGINAL id instead of minting a new one via
-    _new_command_id(). That id is what both the durable queue's idempotent
-    append (_enqueue_order's _append_if_absent) and the EA's own dedup
-    (AlreadyHandled) key off — without it, a retry after a lost
-    confirmation could queue, and the EA could execute, the same intent
-    twice under two different ids with no way to tell they were ever the
-    same order."""
-    digest = hashlib.sha256(f"mt5cmdid:{user_id}:{client_order_id}".encode()).hexdigest()
-    return _CLIENT_ID_OFFSET + int(digest[:15], 16)
+
+def _intent_store_key(user_id, intent_key) -> str:
+    return f"mt5intent:{user_id}:{intent_key}"
+
+
+def _stable_command_id(user_id, intent_key) -> int:
+    """The durable command id for one trading intent — the SAME id on
+    every call for as long as the intent is unreconciled, regardless of
+    how much time passes between calls. First-writer-wins: the first
+    caller to ask for this intent_key mints a FRESH, RANDOM id (via
+    _new_command_id() — deliberately not a deterministic hash of
+    intent_key) and persists it; every later caller, including one
+    retrying long after any caller-side dedup window has expired, gets
+    back that SAME stored id instead of a fresh one. Randomness here
+    matters: clear_intent() below releases the mapping once the intent's
+    outcome is known, so a genuinely NEW, LATER order that happens to
+    share the same parameters (side/symbol/size/sl/tp) is free to mint
+    its own id — if this were a deterministic function of intent_key
+    instead, that later order would be handed the EXACT SAME id as the
+    one that already filled, and the EA's own dedup (AlreadyHandled)
+    would answer DUPLICATE and silently refuse to execute a genuinely
+    new, distinct trade."""
+    user_id = str(user_id)
+    key = _intent_store_key(user_id, intent_key)
+    existing = _store.read_raw(key)
+    if existing:
+        try:
+            return int(existing)
+        except ValueError:
+            pass
+    candidate = str(_new_command_id())
+    if user_store._USE_REDIS:
+        written = user_store.set_blob_nx(key, candidate)
+        if written is False:
+            # Another process created it first, in the gap between our
+            # own read_raw() miss and this write attempt — read back
+            # whatever won, rather than trusting our own candidate.
+            existing = _store.read_raw(key)
+            return int(existing) if existing else int(candidate)
+        if written is None:
+            # Could not reach the shared store. Degrade to a local-only
+            # record rather than refuse the order outright — the same
+            # fail-open posture every other primitive in this module
+            # takes when the backend is unreachable (see _write_bridge_record).
+            _store.write_raw(key, candidate)
+            return int(candidate)
+        return int(candidate)
+    # Dev-local (no shared store, single process): not truly atomic, same
+    # accepted caveat _cas_queue's own dev-local fallback already has.
+    if _store.read_raw(key) is None:
+        _store.write_raw(key, candidate)
+    stored = _store.read_raw(key)
+    return int(stored) if stored else int(candidate)
+
+
+def clear_intent(user_id, intent_key):
+    """Release the durable per-intent id mapping once the intent's
+    outcome is confirmed — filled, rejected, refused, expired, or an
+    EA-confirmed NOT_SEEN. Called from _sync_account's reconcile() at
+    every point a command leaves the queue (or is marked permanently
+    refused) for one of those reasons. Deliberately NOT called for
+    UNCERTAIN or a WRONG_SYMBOL/WRONG_POSITION reset — both leave the
+    intent's outcome genuinely unresolved, so the SAME id must keep being
+    handed back rather than freed for reuse."""
+    if not intent_key:
+        return
+    key = _intent_store_key(str(user_id), intent_key)
+    try:
+        _store.del_raw(key)
+    except user_store.StoreUnavailable:
+        pass
 
 
 def _cmd_expires_at(line: str):
@@ -722,6 +798,13 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                           and (rec.get("broker_kind") != "mt5" or active_login == login))
         account_refused = False
         refused = {}
+        # Collected during reconcile() and only ACTED on (clear_intent, a
+        # side effect on a DIFFERENT durable store) after _cas_queue
+        # confirms the write — reconcile() itself may run several times
+        # speculatively inside _cas_queue's own retry loop, and clearing a
+        # durable intent mapping on a speculative attempt that never
+        # actually commits would release it too early.
+        to_reconcile = []
 
         def reconcile(queue):
             nonlocal account_refused
@@ -733,6 +816,7 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                 for cmd in queue)
             result = []
             refused.clear()
+            to_reconcile.clear()
             for cmd in queue:
                 command_id = cmd["id"]
                 if cmd.get("delivered") and command_id in acknowledged:
@@ -740,7 +824,8 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                     refused[command_id] = ack
                     if ack[0] == "UNCERTAIN":
                         result.append({**cmd, "refused": "UNCERTAIN"})
-                    elif ack[0] == "WRONG_SYMBOL":
+                        continue
+                    if ack[0] == "WRONG_SYMBOL":
                         # Only told us THIS chart's _Symbol doesn't match —
                         # not that the command itself is wrong. A different
                         # EA instance on the same INSTALL may be attached to
@@ -749,20 +834,31 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                         # still receive it on a later sync — see the
                         # symbol-scoped CMD= filter below.
                         result.append({**cmd, "delivered": False})
+                        continue
+                    # Any other ack (FILLED/CLOSED/PARTIAL/REJECTED/
+                    # DUPLICATE/MT5_ACCOUNT_REFUSED/NOT_SEEN/...) is a
+                    # genuine, EA-confirmed outcome — dropped from the
+                    # queue (fall through with no append) and the intent
+                    # it belongs to is reconciled: free to be reused by a
+                    # genuinely new, later order with the same parameters.
+                    to_reconcile.append(cmd.get("intent_key"))
                     continue
                 expires = _cmd_expires_at(cmd["line"])
                 if (not cmd.get("delivered") and not cmd.get("refused")
                         and (expires is None or now > expires)):
                     refused[command_id] = ("EXPIRED", 0)
+                    to_reconcile.append(cmd.get("intent_key"))
                     continue
                 if not allow_dispatch or account_refused:
                     refused[command_id] = ("MT5_ACCOUNT_REFUSED", 0)
                     account_refused = True
                     result.append({**cmd, "refused": "MT5_ACCOUNT_REFUSED"})
+                    to_reconcile.append(cmd.get("intent_key"))
                     continue
                 if cmd.get("engine_order") and rec.get("active") is False:
                     refused[command_id] = ("STOP_REQUESTED", 0)
                     result.append({**cmd, "refused": "STOP_REQUESTED"})
+                    to_reconcile.append(cmd.get("intent_key"))
                     continue
                 # A delivered command that is simply expired with no ack at
                 # all is NOT treated as resolved here — Codex round 5: the
@@ -805,6 +901,12 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
             return 503, "ERR=queue_unavailable"
         st["commands"] = queue
         st["acks"].update(refused)
+        # Only now, with the write CONFIRMED (not merely attempted — see
+        # the comment on to_reconcile's declaration above), release the
+        # durable per-intent id mappings for every command this call
+        # actually resolved.
+        for _intent_key in to_reconcile:
+            clear_intent(user_id, _intent_key)
         current = user_store.load(user_id)
         if current.get("mt5_generation") != generation:
             return 403, "ERR=bad secret"
@@ -818,10 +920,19 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                                 or _normalize_symbol(cmd.get("symbol"))
                                    == _normalize_symbol(raw_symbol_now))
                            and (_cmd_expires_at(cmd["line"]) or 0) >= now)
+            # Only for commands that can no longer be (re)delivered — a
+            # purely time-based test, never "refused" on its own. Codex
+            # round 6: sending CHECK= for a command that is merely marked
+            # refused (UNCERTAIN, in particular) but not yet expired asks
+            # the EA to resolve an id that may still be genuinely in
+            # flight or about to be (re)sent — exactly the race that let
+            # a premature NOT_SEEN drop a command the EA could still have
+            # executed. Once a command IS expired, it is no longer
+            # eligible for the CMD= filter above either way (the `>= now`
+            # check), so asking about it here can never race a delivery.
             out += "".join(f"CHECK={cmd['id']}\n" for cmd in queue
                            if cmd.get("delivered") and cmd.get("login") == login
-                           and (cmd.get("refused")
-                                or (_cmd_expires_at(cmd["line"]) or 0) < now))
+                           and (_cmd_expires_at(cmd["line"]) or 0) < now)
         unsafe = not allow_dispatch or account_refused
     if unsafe and current.get("broker_kind") == "mt5":
         from apex.platform import automation
@@ -1098,6 +1209,16 @@ class MT5Broker:
 
     def place_order(self, side, units, instrument=None, sl=None, tp=None,
                      client_order_id=None):
+        # client_order_id is accepted for backward-compatible call-site
+        # shape (user_loop.py's real callers still pass one) but no
+        # longer determines the MT5 command id on its own — Codex round 6:
+        # a caller's own id (apex.ledger's time-bucketed rid) still
+        # changes once its dedup window elapses, so using it directly
+        # could not survive a retry authorized after that window. The id
+        # actually used now comes from _stable_command_id(), keyed on the
+        # order's own time-independent parameters (see _open_intent_key /
+        # _close_intent_key below) and persisted durably until the intent
+        # is reconciled — see clear_intent().
         if cfg.PAPER_TRADING:
             print(f"[PAPER][MT5] {side} {units} {instrument} (not sent to EA)")
             return {"orderId": "PAPER_" + str(int(time.time() * 1000)), "status": "FILLED"}
@@ -1108,8 +1229,6 @@ class MT5Broker:
 
     def _enqueue_order(self, side, units, instrument, sl, tp, client_order_id=None):
         self._check_symbol(instrument)
-        cmd_id = (_command_id_for(self.user_id, client_order_id) if client_order_id
-                  else _new_command_id())
         expires_at = int(time.time()) + COMMAND_TTL_S
         with _lock:
             # NOT self._state() — that takes _lock itself, and this block
@@ -1142,6 +1261,8 @@ class MT5Broker:
                 ticket = pos.get("ticket") or ""
                 if not ticket:
                     raise RuntimeError("MT5 close requires a known position ticket")
+                intent_key = _close_intent_key(self.user_id, ticket)
+                cmd_id = _stable_command_id(self.user_id, intent_key)
                 line = f"{cmd_id}|CLOSE|{ticket}|{login}|{server}|{expires_at}"
             else:
                 vol_min = st.get("vol_min")
@@ -1174,11 +1295,14 @@ class MT5Broker:
                 # instead of refusing. Falls back to the bot-normalized form
                 # only when no raw sync has ever been seen, which should not
                 # happen for a connected, synced EA.
+                intent_key = _open_intent_key(self.user_id, side, units, instrument, sl, tp)
+                cmd_id = _stable_command_id(self.user_id, intent_key)
                 line = (f"{cmd_id}|OPEN|{side}|{lots:.2f}|"
                         f"{(sl or 0):.5f}|{(tp or 0):.5f}|"
                         f"{sym_for_ea}|{login}|{server}|{expires_at}")
             new_cmd = {"id": cmd_id, "line": line, "login": login,
                        "server": server, "symbol": sym_for_ea,
+                       "intent_key": intent_key,
                        "engine_order": self.engine_account}
 
             def _append_if_absent(cur, _id=cmd_id, _cmd=new_cmd):
@@ -1187,10 +1311,12 @@ class MT5Broker:
                 # new list but its CONFIRMATION was lost (so _cas_queue
                 # retries), the re-read `cur` already contains this id —
                 # appending again would queue, and risk executing, the same
-                # order twice. A caller-level retry with the SAME
-                # client_order_id hits this same guard on its own first
-                # attempt, for the same reason: _command_id_for() makes
-                # cmd_id identical across retries of one intent.
+                # order twice. A caller-level retry of the SAME intent —
+                # even long after any caller-side dedup window has
+                # expired — hits this same guard on its own first
+                # attempt, for the same reason: _stable_command_id() makes
+                # cmd_id identical across every retry of one intent, not
+                # just within one process's CAS loop.
                 if any(c.get("id") == _id for c in cur):
                     return cur
                 return cur + [_cmd]

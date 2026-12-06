@@ -307,6 +307,14 @@ def is_set(key):
     return bool(raw) and raw.lstrip().startswith("[")
 
 
+def del_raw(key):
+    """Public wrapper over `_delete` for callers outside this module that
+    hold a raw (read_raw/write_raw) key and need to remove it — e.g. a
+    durable per-intent idempotency mapping once its outcome is known.
+    True only if something was actually there; see `_delete`."""
+    return _delete(key)
+
+
 def _delete(key):
     """Remove whatever is stored at `key`. True only if something was there.
 

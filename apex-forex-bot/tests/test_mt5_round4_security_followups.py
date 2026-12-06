@@ -20,7 +20,7 @@ fields only, same as every prior bump in this file's history).
      with the first attempt. The append is now idempotent on the
      command's id (_enqueue_order's _append_if_absent), and
      place_order()/close_position() accept an optional client_order_id so
-     a retry of the SAME intent reuses the SAME id via _command_id_for().
+     a retry of the SAME intent reuses the SAME id — superseded in round 6 by mt5_bridge._stable_command_id(), a durable per-intent mapping independent of any caller-side window; see test_mt5_round6_security_followups.py.
 
   3. The server persisted delivered=True before any ack arrived, and a
      delivered command with no ack at all just sat there forever once
@@ -89,7 +89,8 @@ class MemStore:
         import apex.user_store as us
         self.saved = {n: getattr(us, n) for n in (
             "load", "update", "get_blob_strict", "get_blob", "set_blob",
-            "del_blob", "_eval", "_USE_REDIS", "claim_value", "release_claim")}
+            "set_blob_nx", "del_blob", "_eval", "_USE_REDIS",
+            "claim_value", "release_claim")}
         us._USE_REDIS = True
 
         def claim(key, owner, ttl_s):
@@ -113,6 +114,13 @@ class MemStore:
         us.get_blob = lambda k: self.kv.get(k)
         us.set_blob = lambda k, v, ttl_s=None: self.kv.__setitem__(k, v) or True
         us.del_blob = lambda k: (1 if self.kv.pop(k, None) is not None else 0)
+
+        def _set_blob_nx(k, v):
+            if k in self.kv:
+                return False
+            self.kv[k] = v
+            return True
+        us.set_blob_nx = _set_blob_nx
 
         def _fake_eval(script, keys, args):
             key = keys[0]

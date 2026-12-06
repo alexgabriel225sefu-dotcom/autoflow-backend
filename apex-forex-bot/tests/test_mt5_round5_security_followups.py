@@ -15,7 +15,15 @@ on top of it. EA stays v2.14.
      user+symbol+side+units+sl+tp (or position/symbol for a close) in a
      time bucket — through to place_order()/close_position() as
      client_order_id at every real call site, instead of leaving the
-     bridge to mint a fresh one on every call.
+     bridge to mint a fresh one on every call. Superseded in round 6:
+     this rid is STILL time-bucketed, so a retry authorized after the
+     bucket expired got a different one after all — see
+     test_mt5_round6_security_followups.py's durable, per-intent
+     mt5_bridge._stable_command_id(), which the bridge now uses
+     internally instead of client_order_id for the actual id. The
+     call-site wiring tested below is harmless and kept (it is what a
+     future, more specific override would hook into) but no longer the
+     mechanism that makes a retry safe.
 
   2. The round-4 fix for a stuck "delivered, never acknowledged" command
      was ITSELF wrong: it inferred NOT_SEEN from bare expiry alone, but a
@@ -84,7 +92,8 @@ class MemStore:
         import apex.user_store as us
         self.saved = {n: getattr(us, n) for n in (
             "load", "update", "get_blob_strict", "get_blob", "set_blob",
-            "del_blob", "_eval", "_USE_REDIS", "claim_value", "release_claim")}
+            "set_blob_nx", "del_blob", "_eval", "_USE_REDIS",
+            "claim_value", "release_claim")}
         us._USE_REDIS = True
 
         def claim(key, owner, ttl_s):
@@ -108,6 +117,13 @@ class MemStore:
         us.get_blob = lambda k: self.kv.get(k)
         us.set_blob = lambda k, v, ttl_s=None: self.kv.__setitem__(k, v) or True
         us.del_blob = lambda k: (1 if self.kv.pop(k, None) is not None else 0)
+
+        def _set_blob_nx(k, v):
+            if k in self.kv:
+                return False
+            self.kv[k] = v
+            return True
+        us.set_blob_nx = _set_blob_nx
 
         def _fake_eval(script, keys, args):
             key = keys[0]

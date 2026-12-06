@@ -308,20 +308,50 @@ void OnTimer()
       else if(StringFind(lines[i], "CHECK=") == 0)
       {
          string id = StringSubstr(lines[i], 6);
-         if(AlreadyHandled(id))
-            g_acks += "ACK=" + id + "|DUPLICATE|0\n";
-         // GlobalVariable state is TERMINAL-wide, not per-chart, so this
-         // answers for every EA instance sharing this installation, not
-         // just the one replying: if neither the "done" journal nor the
-         // in-flight reservation has this id, NOTHING in this terminal
-         // ever received or started it — an authoritative, explicit
-         // confirmation the server may safely treat as terminal (see
-         // reconcile()'s NOT_SEEN handling). If it IS in-flight (reserved,
-         // outcome unknown — a crash between submission and ack), stay
-         // silent rather than guess; the server keeps it queued until this
-         // resolves one way or the other.
-         else if(!GlobalVariableCheck(GV_IN_FLIGHT + id))
-            g_acks += "ACK=" + id + "|NOT_SEEN|0\n";
+         // Resolved under the SAME terminal-wide lock HandleCommand() uses
+         // for CMD=, not read freely — Codex round 6: CHECK= used to read
+         // the Handled/in-flight marks without any lock, so it could run
+         // on ANOTHER chart in the exact window between this chart
+         // deciding to execute a command and actually calling
+         // ReserveCommand() for it, and answer NOT_SEEN for an id that was
+         // a few instructions away from being reserved. Serializing both
+         // under GV_EXECUTION_LOCK makes that window impossible: either
+         // HandleCommand() for this id has the lock (CHECK= waits, and by
+         // the time it gets the lock the id is Handled or in-flight), or
+         // CHECK= has it first (and HandleCommand() for a same-moment
+         // CMD= of this id waits behind it instead).
+         if(GlobalVariableSetOnCondition(GV_EXECUTION_LOCK, 1, 0))
+         {
+            if(AlreadyHandled(id))
+               g_acks += "ACK=" + id + "|DUPLICATE|0\n";
+            // GlobalVariable state is TERMINAL-wide, not per-chart, so
+            // this answers for every EA instance sharing this
+            // installation, not just the one replying: if neither the
+            // "done" journal nor the in-flight reservation has this id,
+            // NOTHING in this terminal ever received or started it — an
+            // authoritative, explicit confirmation the server may safely
+            // treat as terminal (see reconcile()'s NOT_SEEN handling). If
+            // it IS in-flight (reserved, outcome unknown — a crash
+            // between submission and ack), stay silent rather than guess;
+            // the server keeps it queued until this resolves one way or
+            // the other.
+            else if(!GlobalVariableCheck(GV_IN_FLIGHT + id))
+            {
+               // Tombstoned BEFORE the ack is queued, still inside the
+               // lock: a CMD= for this SAME id arriving later (a resend,
+               // a reordered/delayed response, or the server simply not
+               // having processed our NOT_SEEN yet) must never execute
+               // once we have told the server we never saw it — see
+               // HandleCommand()'s own tombstone check.
+               Tombstone(id);
+               g_acks += "ACK=" + id + "|NOT_SEEN|0\n";
+            }
+            GlobalVariableSetOnCondition(GV_EXECUTION_LOCK, 0, 1);
+         }
+         // else: the lock is held by an execution in progress right now.
+         // Stay silent rather than block or guess — the next sync asks
+         // again, by which point this id will be Handled, in-flight, or
+         // still neither.
       }
    }
 }
@@ -528,6 +558,15 @@ string BuildDealHistory()
 //+------------------------------------------------------------------+
 #define GV_PREFIX "ApexBridgeDone_"
 #define GV_TTL_S  (7 * 86400)
+// A terminal-wide tombstone for an id this terminal has told the server
+// NOT_SEEN for. Distinct from GV_PREFIX ("executed, outcome known") —
+// NOT_SEEN means the OPPOSITE, that nothing here ever ran it — but it
+// must be just as permanent a block on ever running it LATER: once the
+// server has been told NOT_SEEN, it drops the command from its queue, so
+// a CMD= for this id arriving afterwards (a resend, a delayed/reordered
+// response, or the server simply racing its own drop) is for an id
+// nobody is tracking anymore. See HandleCommand()'s tombstone check.
+#define GV_TOMBSTONE "ApexBridgeNotSeen_"
 
 bool AlreadyHandled(string idStr)
 {
@@ -540,11 +579,23 @@ void MarkHandled(string idStr)
    PruneOldHandled();
 }
 
+bool IsTombstoned(string idStr)
+{
+   return(GlobalVariableCheck(GV_TOMBSTONE + idStr));
+}
+
+void Tombstone(string idStr)
+{
+   GlobalVariableSet(GV_TOMBSTONE + idStr, (double)TimeCurrent());
+   GlobalVariablesFlush();
+   PruneOldHandled();
+}
+
 //+------------------------------------------------------------------+
-//| Housekeeping: drop handled-command markers older than GV_TTL_S so |
-//| this terminal's global-variable list does not grow without bound  |
-//| over months of live trading. Walked backwards because deleting by |
-//| index shifts everything after it forward.                         |
+//| Housekeeping: drop handled-command AND tombstone markers older     |
+//| than GV_TTL_S so this terminal's global-variable list does not     |
+//| grow without bound over months of live trading. Walked backwards   |
+//| because deleting by index shifts everything after it forward.      |
 //+------------------------------------------------------------------+
 void PruneOldHandled()
 {
@@ -553,7 +604,8 @@ void PruneOldHandled()
    for(int i = total - 1; i >= 0; i--)
    {
       string name = GlobalVariableName(i);
-      if(StringFind(name, GV_PREFIX) != 0) continue;
+      if(StringFind(name, GV_PREFIX) != 0 && StringFind(name, GV_TOMBSTONE) != 0)
+         continue;
       datetime ts = (datetime)GlobalVariableGet(name);
       if(now - ts > GV_TTL_S)
          GlobalVariableDel(name);
@@ -620,6 +672,19 @@ void HandleCommand(string cmd)
    int n = StringSplit(cmd, '|', p);
    if(n < 2) return;
    string id = p[0], action = p[1];
+
+   if(IsTombstoned(id))
+   {
+      // This terminal already told the server NOT_SEEN for this id — the
+      // server has dropped it from its queue. Whatever delivered THIS
+      // CMD= (a resend, network reordering, a race with the CHECK= that
+      // tombstoned it), executing it now would place an order nobody is
+      // tracking on either side. Re-ack NOT_SEEN rather than silently
+      // dropping it, so a server that somehow still has it queued learns
+      // the same thing again.
+      g_acks += "ACK=" + id + "|NOT_SEEN|0\n";
+      return;
+   }
 
    if(AlreadyHandled(id))
    {
