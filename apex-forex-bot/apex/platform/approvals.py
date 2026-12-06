@@ -474,7 +474,8 @@ def approve(user_id, *, now=None, executor=None):
     # Approve on the same setup then finds nothing to approve.
     _clear(user_id)
 
-    if executor is None:
+    default_executor = executor is None
+    if default_executor:
         # Imported here, not at module import, so this file can be loaded and
         # tested without pulling in the whole engine.
         from apex import user_loop
@@ -490,7 +491,9 @@ def approve(user_id, *, now=None, executor=None):
     # second sizing implementation reading the same document, and the two
     # would eventually disagree about one trade.
     try:
-        result = executor(user_id, side, symbol=symbol, origin=ORIGIN)
+        result = executor(user_id, side, symbol=symbol, origin=ORIGIN,
+                          **({"intent_id": f"approval:{symbol}:{side}:{ts}"}
+                             if default_executor else {}))
     except Exception as e:                                  # noqa: BLE001
         # The controller did not answer at all. `force_trade` guards its own
         # broker call and returns a dict for every refusal, so an exception

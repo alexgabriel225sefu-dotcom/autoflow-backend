@@ -288,7 +288,7 @@ _fc = LSRC[LSRC.index("def force_close"):LSRC.index("def force_close_all")]
 # pass somebody else's account through.
 check("force_close takes a user and nothing that names an account",
       LSRC[LSRC.index("def force_close("):].split(")")[0]
-      == "def force_close(user_id, origin=\"manual\", emergency=False",
+      == "def force_close(user_id, origin=\"manual\", emergency=False, *, intent_id=None",
       LSRC[LSRC.index("def force_close("):].split(")")[0])
 check("force_close acts on the caller's OWN account",
       "user_store.load(user_id)" in _fc

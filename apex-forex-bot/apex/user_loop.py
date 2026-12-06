@@ -2,6 +2,7 @@
 import os
 import threading
 import time
+import uuid
 from datetime import datetime
 from apex import user_store, indicators, ai, strategies, forex, news, market
 from apex import access, sentinel, institutional, cot, ledger
@@ -1883,6 +1884,20 @@ def _manage_trailing(broker, cfg, pos, symbol, price, initial_risk=None,
     return None
 
 
+def _mt5_decision_args(broker, intent_id):
+    """Use a stable decision identity on MT5, without changing cTrader's API."""
+    return {"intent_id": intent_id} if hasattr(broker, "decision_result") else {}
+
+
+def _mt5_close_args(broker, position, intent_id=None):
+    if not hasattr(broker, "decision_result"):
+        return {}
+    ticket = (position or {}).get("positionId") or (position or {}).get("ticket")
+    if not ticket:
+        raise ValueError("MT5 close requires the decision's position ticket")
+    return {"intent_id": intent_id or f"close:{ticket}", "expected_ticket": str(ticket)}
+
+
 def _authorized_close(user_id, user, broker, symbol, position, origin):
     """Close through the same gate force_close uses. Returns (result, ok).
 
@@ -1911,7 +1926,8 @@ def _authorized_close(user_id, user, broker, symbol, position, origin):
         print(f"[UserLoop:{user_id}] {origin} close of {symbol} refused by the "
               f"gate: {decision.reason} — position left open and still managed")
         return None, False
-    return broker.close_position(symbol, client_order_id=rid), True
+    return broker.close_position(
+        symbol, client_order_id=rid, **_mt5_close_args(broker, pos)), True
 
 
 def _loop(user_id, alert_fn, gen=None):
@@ -3311,7 +3327,8 @@ def _loop(user_id, alert_fn, gen=None):
                         exit_price = price
                         _close_res = None
                         try:
-                            _close_res = broker.close_position(symbol, client_order_id=_prid)
+                            _close_res = broker.close_position(symbol, client_order_id=_prid,
+                                                               **_mt5_close_args(broker, open_pos))
                             exit_price = (_close_res or {}).get("fillPrice") or price
                             if alert_fn:
                                 alert_fn(user_id, {"action": "CLOSE", "symbol": symbol,
@@ -3952,7 +3969,8 @@ def _loop(user_id, alert_fn, gen=None):
                     _nclose = None
                     if not cfg.PAPER_TRADING:
                         try:
-                            _nclose = broker.close_position(_nsym, client_order_id=_nrid)
+                            _nclose = broker.close_position(_nsym, client_order_id=_nrid,
+                                                           **_mt5_close_args(broker, _np))
                         except Exception as _nce:
                             # Do NOT book a close that did not happen. The
                             # position is still live, still exposed, and the
@@ -5231,8 +5249,22 @@ def _loop(user_id, alert_fn, gen=None):
                                         "openedAt": now_str,
                                         "pending": True}) is False and _is_live_cfg(cfg):
                                     raise _IntentNotRecorded()
-                                _order_res = broker.place_order(action, units, symbol, sl=sl_price, tp=tp_price, client_order_id=_rid)
+                                if hasattr(broker, "decision_result"):
+                                    bar = candles[-1].get("time") if candles else None
+                                    if bar is None:
+                                        raise RuntimeError("MT5 signal has no stable bar identity")
+                                    _signal_intent = f"signal:{cfg.TIMEFRAME}:{symbol}:{action}:{bar}"
+                                else:
+                                    _signal_intent = None
+                                _order_res = broker.place_order(
+                                    action, units, symbol, sl=sl_price, tp=tp_price,
+                                    client_order_id=_rid,
+                                    **_mt5_decision_args(broker, _signal_intent))
                                 ledger.record(_rid, _order_res)
+                                if (_order_res or {}).get("replayed"):
+                                    order_ok = False
+                                    _persist_open_snapshot(_prev_snap)
+                                    _order_res = None
                             except _StopBeforeSend:
                                 order_ok = False
                                 print(f"[UserLoop:{user_id}] stop requested - "
@@ -6079,9 +6111,30 @@ def broker_result_ambiguous(err) -> bool:
     return True
 
 
+def _mt5_replayed_result(outcome, intent_id):
+    status = outcome["status"]
+    if status in ("FILLED", "CLOSED", "PARTIAL"):
+        return {**outcome, "ok": True, "intentId": intent_id}
+    return {**outcome, "ok": False, "error": status, "intentId": intent_id}
+
+
+def _mt5_previous_decision(user_id, user, intent_id):
+    if intent_id is None:
+        return None
+    from apex.brokers import mt5_bridge
+
+    command_id, outcome = mt5_bridge.read_decision(user_id, intent_id)
+    if outcome is not None:
+        return _mt5_replayed_result(outcome, intent_id)
+    if command_id is not None and user.get("broker_kind") != "mt5":
+        return {"ok": False, "error": "MT5_DECISION_PENDING",
+                "orderId": int(command_id), "intentId": intent_id}
+    return None
+
+
 def force_trade(user_id, side, symbol=None, lots=None, *,
                 sl_override=None, tp_override=None, risk_override=None,
-                origin="manual"):
+                origin="manual", intent_id=None):
     """Open a trade immediately (AI assistant, /buy /sell, or a platform rule).
 
     If lots is specified, use that lot size instead of auto-calculating from risk.
@@ -6110,7 +6163,12 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
     # signal — but they do have to clear the same entitlement, risk, ownership
     # and idempotency checks, because an order is an order whoever asked.
     # (Sizing happens below; the gate is re-entered with the real units.)
+    previous = _mt5_previous_decision(user_id, user, intent_id)
+    if previous is not None:
+        return previous
     broker, cfg = _make_broker(user, user_id)
+    if hasattr(broker, "decision_result") and intent_id is None:
+        intent_id = "manual:" + uuid.uuid4().hex
     sym = (symbol or cfg.SYMBOL).upper()
     # Crypto, indices, stocks, ETFs and USD-less FX crosses are all refused,
     # each for a concrete reason — see forex.is_tradeable. Accepting one would
@@ -6305,7 +6363,8 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
                 "side": side, "symbol": sym}
     try:
         _res = broker.place_order(side, units, sym, sl=sl_price, tp=tp_price,
-                                   client_order_id=_rid)
+                                   client_order_id=_rid,
+                                   **_mt5_decision_args(broker, intent_id))
         ledger.record(_rid, _res)
     except Exception as e:
         # The idempotency claim STANDS. It was taken before the broker was
@@ -6316,7 +6375,7 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
         if not _ambiguous:
             _persist_open_position(user_id, cfg, _prev_snapshot)
         return {"ok": False, "error": str(e), "side": side, "symbol": sym,
-                "ambiguous": _ambiguous}
+                "ambiguous": _ambiguous, **({"intentId": intent_id} if intent_id else {})}
 
     # WHAT THE BROKER ACTUALLY DID, WHICH THIS FUNCTION USED TO THROW AWAY.
     #
@@ -6340,6 +6399,8 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
     # what Approve and the bot's own /buy go through, and it handled
     # neither — so the one path where a human explicitly said "do this" was
     # the one that lied about the outcome.
+    if (_res or {}).get("replayed"):
+        return _mt5_replayed_result(_res, intent_id)
     _status = str((_res or {}).get("status") or "").strip().upper()
     if _status == "QUEUED":
         # MT5Broker.place_order only confirms the command reached the
@@ -6353,7 +6414,7 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
         # pre-send snapshot written above stays `pending` — nothing here
         # promotes it to a confirmed open position, and the caller is told
         # the truth instead of "placed".
-        return {"ok": True, "pending": True, "side": side, "symbol": sym,
+        return {"ok": True, "pending": True, "intentId": intent_id, "side": side, "symbol": sym,
                 "units": units,
                 "sl": round(sl_price, 5) if sl_price else None,
                 "tp": round(tp_price, 5) if tp_price else None,
@@ -6474,7 +6535,7 @@ def read_candles(user_id, symbol=None, count=50, timeframe=None):
         return []
 
 
-def force_close(user_id, origin="manual", emergency=False):
+def force_close(user_id, origin="manual", emergency=False, *, intent_id=None):
     """Close the open position immediately (AI assistant, /close, control plane).
 
     Routed through gates.authorize_close so every close origin gets the same
@@ -6488,6 +6549,10 @@ def force_close(user_id, origin="manual", emergency=False):
     """
     user_id = str(user_id)
     user = user_store.load(user_id)
+
+    previous = _mt5_previous_decision(user_id, user, intent_id)
+    if previous is not None:
+        return previous
 
     with _lock:
         dash = _loops.get(user_id, {}).get("dash", {})
@@ -6514,13 +6579,19 @@ def force_close(user_id, origin="manual", emergency=False):
         price = 0.0
 
     try:
-        _close_res = broker.close_position(sym, client_order_id=_close_rid)
+        close_args = _mt5_close_args(broker, open_pos, intent_id)
+        intent_id = close_args.get("intent_id", intent_id)
+        _close_res = broker.close_position(sym, client_order_id=_close_rid,
+                                           **close_args)
     except Exception as e:
         # The claim STANDS. A close that raised may still have reached the
         # broker, and retrying it seconds later can close a position that was
         # reopened in between. The next tick re-reads the broker and settles it.
         return {"ok": False, "error": str(e), "symbol": sym,
-                "ambiguous": broker_result_ambiguous(e)}
+                "ambiguous": broker_result_ambiguous(e),
+                **({"intentId": intent_id} if intent_id else {})}
+    if (_close_res or {}).get("replayed"):
+        return _mt5_replayed_result(_close_res, intent_id)
     _close_status = str((_close_res or {}).get("status") or "").strip().upper()
     if _close_status == "QUEUED":
         # MT5Broker.close_position only confirms the CLOSE command reached
@@ -6533,7 +6604,7 @@ def force_close(user_id, origin="manual", emergency=False):
         # close confirms.
         ledger.record(_close_rid, {"closed": False, "pending": True,
                                    "symbol": sym})
-        return {"ok": True, "pending": True, "symbol": sym,
+        return {"ok": True, "pending": True, "intentId": intent_id, "symbol": sym,
                 "detail": "close queued for the MT5 terminal; it will clear "
                           "once the EA confirms the position is gone"}
     # Record the outcome against the intent, so a duplicate request is answered
@@ -6670,7 +6741,8 @@ def force_close_all(user_id):
                            "gate": _d.reason})
             continue
         try:
-            res = broker.close_position(sym, client_order_id=_rid) or {}
+            res = broker.close_position(sym, client_order_id=_rid,
+                                        **_mt5_close_args(broker, pos)) or {}
         except Exception as e:
             # The claim STANDS — same rule as force_close(). A close that raised
             # may still have reached the broker, and retrying it can close a

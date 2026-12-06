@@ -420,7 +420,9 @@ def build():
 
     def h_force_close(args):
         uid = str(args["user_id"])
-        return {"user": uid, "result": user_loop.force_close(uid)}
+        intent_id = args.get("intent_id")
+        return {"user": uid, "result": user_loop.force_close(
+            uid, **({"intent_id": str(intent_id)} if intent_id else {}))}
 
     def h_force_trade(args):
         """Open a trade on command (BUY/SELL a symbol). SAFETY: demo accounts
@@ -435,7 +437,9 @@ def build():
         env = (u.get("ctrader_env") or "demo").lower()
         if env not in ("demo", "practice"):
             raise ValueError("refused: force_trade is demo-only (real-money account)")
-        return {"user": uid, "result": user_loop.force_trade(uid, side, symbol)}
+        intent_id = args.get("intent_id")
+        return {"user": uid, "result": user_loop.force_trade(
+            uid, side, symbol, **({"intent_id": str(intent_id)} if intent_id else {}))}
 
 
     # Commands that are destructive, irreversible, or move real money are NOT

@@ -190,7 +190,8 @@ def submit(rule_doc, decision, snapshot, *, user_id, account_id, mode,
                             "detail": getattr(e, "detail", str(e))},
                 "journal": entry}
 
-    if executor is None:
+    default_executor = executor is None
+    if default_executor:
         # Imported here, not at module import, so this file can be loaded and
         # tested without pulling in the whole engine.
         from apex import user_loop
@@ -211,7 +212,8 @@ def submit(rule_doc, decision, snapshot, *, user_id, account_id, mode,
 
     result = executor(user_id, req.side, symbol=req.symbol, lots=lots,
                       sl_override=req.stop_loss, tp_override=req.take_profit,
-                      risk_override=risk, origin="rule")
+                      risk_override=risk, origin="rule",
+                      **({"intent_id": f"rule:{req.decision_id}"} if default_executor else {}))
 
     entry = _jstore.record_execution(req, correlation_id=correlation_id,
                                      result=result)

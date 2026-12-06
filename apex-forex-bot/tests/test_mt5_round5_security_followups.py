@@ -170,22 +170,14 @@ try:
     import apex.user_loop as _ul
     ul_src = Path(_ul.__file__).read_text()
     for marker, label in (
-            ("return broker.close_position(symbol, client_order_id=rid), True",
-             "the generic authorize_close()-gated close wrapper"),
-            ("broker.close_position(symbol, client_order_id=_prid)",
-             "the protective-stop close"),
-            ("broker.close_position(_nsym, client_order_id=_nrid)",
-             "the news-exit close"),
-            ("broker.place_order(action, units, symbol, sl=sl_price, "
-             "tp=tp_price, client_order_id=_rid)",
-             "the autonomous loop's own open"),
-            ("client_order_id=_rid)", "force_trade's open (via gates' rid)"),
-            ("broker.close_position(sym, client_order_id=_close_rid)",
-             "force_close's close"),
-            ("broker.close_position(sym, client_order_id=_rid) or {}",
-             "the emergency sweep's close"),
+            ("_mt5_close_args(broker, pos)", "gated close and emergency sweep"),
+            ("_mt5_close_args(broker, open_pos)", "protective-stop close"),
+            ("_mt5_close_args(broker, _np)", "news-exit close"),
+            ("_mt5_decision_args(broker, _signal_intent)", "autonomous open"),
+            ("_mt5_decision_args(broker, intent_id)", "manual open"),
+            ("_mt5_close_args(broker, open_pos, intent_id)", "manual close"),
     ):
-        check(f"{label} passes client_order_id", marker in ul_src, marker)
+        check(f"{label} passes the MT5 decision identity", marker in ul_src, marker)
 
     print("\n[1b] that id is apex.ledger's own deterministic, "
           "signal/position-keyed intent id — not a fresh random one per "

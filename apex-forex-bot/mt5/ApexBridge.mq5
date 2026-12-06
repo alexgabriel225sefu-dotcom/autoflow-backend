@@ -643,13 +643,15 @@ bool IsCommandAccount(string login, string server)
           server == AccountInfoString(ACCOUNT_SERVER);
 }
 
-void AckCommand(string id, string status, double price = 0)
+void AckCommand(string id, string status, double price = 0, ulong deal = 0)
 {
    MarkHandled(id);
    GlobalVariablesFlush();
    if(AlreadyHandled(id))
       GlobalVariableDel(GV_IN_FLIGHT + id);
-   g_acks += "ACK=" + id + "|" + status + "|" + DoubleToString(price, _Digits) + "\n";
+   g_acks += "ACK=" + id + "|" + status + "|" + DoubleToString(price, _Digits);
+   if(deal > 0) g_acks += "|" + (string)deal;
+   g_acks += "\n";
 }
 
 //+------------------------------------------------------------------+
@@ -788,7 +790,7 @@ void HandleCommand(string cmd)
    }
    string status = done ? (open ? "FILLED" : "CLOSED") : "REJECTED";
    if(done && code == TRADE_RETCODE_DONE_PARTIAL) status = "PARTIAL";
-   AckCommand(id, status, trade.ResultPrice());
+   AckCommand(id, status, trade.ResultPrice(), trade.ResultDeal());
    Print("ApexBridge: ", action, " ", id, " ", status, " (", code, ")");
 }
 
