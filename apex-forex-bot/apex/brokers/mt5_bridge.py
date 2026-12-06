@@ -32,9 +32,15 @@ No MT5 login, no MT5 password, no broker server name. The bridge secret this
 module hands out authorises *relaying through our server*, nothing at the
 broker. The EA itself holds the only thing that can reach the trade server.
 
-WIRE FORMAT (v2.12, 2026-12 — see mt5/ApexBridge.mq5's own version note):
+WIRE FORMAT (v2.14, 2026-12 — see mt5/ApexBridge.mq5's own version note):
 
     SECRET=...                          this user's bridge token
+    INSTALL=...                          persistent per-terminal id
+    LOGIN=12345678                       AccountInfoInteger(ACCOUNT_LOGIN)
+    SERVER=ICMarketsSC-Demo02            AccountInfoString(ACCOUNT_SERVER) —
+                                          a login is only unique PER SERVER,
+                                          so this is part of command identity
+                                          alongside the login, not cosmetic
     SYMBOL=EURUSD
     BID=1.08500 / ASK=1.08512
     BALANCE=10000.00 / EQUITY=10005.20
@@ -67,19 +73,22 @@ pre-2.12 EA (no LEVERAGE=) leaves `leverage_for()` answering None, same
 
 Response:
     OK
-    CMD=42|OPEN|BUY|0.12|1.08350|1.08800|EURUSD|1718003600
-                 id|action|side|lots|sl|tp|rawSymbol|expiresAtUnix
-    CMD=43|CLOSE|987654321|1718003600
-                 id|action|ticket(or empty)|expiresAtUnix
+    CMD=42|OPEN|BUY|0.12|1.08350|1.08800|EURUSD|12345678|ICMarketsSC-Demo02|1718003600
+                 id|action|side|lots|sl|tp|rawSymbol|login|server|expiresAtUnix
+    CMD=43|CLOSE|987654321|12345678|ICMarketsSC-Demo02|1718003600
+                 id|action|ticket(or empty)|login|server|expiresAtUnix
 
-Both shapes carry an expiry (see COMMAND_TTL_S) and, for OPEN, the EA's own
-raw symbol at the moment the command was built — see place_order()'s own
-comment for why a command sitting queued across several sync cycles must
-carry what it was bound to rather than let the EA infer "whatever is
-current" at execution time. A pre-2.12 EA ignores the extra fields it does
-not parse (additive, same as every prior wire-format change here) and gets
-none of the new validation; see HandleCommand's version note in the EA for
-what a 2.12+ EA actually checks.
+Both shapes carry an expiry (see COMMAND_TTL_S), the login AND server they
+are bound to (see IsCommandAccount in the EA — a login alone is not unique
+across broker servers), and, for OPEN, the EA's own raw symbol at the
+moment the command was built — see place_order()'s own comment for why a
+command sitting queued across several sync cycles must carry what it was
+bound to rather than let the EA infer "whatever is current" at execution
+time. A pre-2.14 EA (no SERVER=) still syncs fine — SERVER= is additive,
+same as every prior field — but demo_server() then has nothing to report,
+so mt5_link.activate() and place_order() both refuse (MODE_UNVERIFIED /
+MT5_ACCOUNT_REFUSED) until it upgrades, rather than binding a command to
+the login alone.
 """
 import hashlib
 import json
@@ -151,6 +160,15 @@ def _fresh_user_state() -> dict:
         # "demo" / "live" / "contest", or None until a 2.10+ EA reports one.
         # Never guessed — see account_mode().
         "mode": None,
+        # AccountInfoString(ACCOUNT_SERVER) from a 2.14+ EA, or None until
+        # it reports one. A login number is only unique PER BROKER SERVER —
+        # the same login can exist on two different demo servers of the
+        # same broker (or after a server migration within one install), so
+        # a command bound to login alone can land on the wrong account if
+        # the broker server changes under the same installation. See
+        # place_order's command-binding comment and IsCommandAccount in the
+        # EA, which both now check this alongside the login.
+        "server": None,
         # Real per-symbol broker metadata from a 2.10+ EA's SPEC= line, or
         # None until it reports one. _contract_size() falls back to the
         # legacy constant when these are missing.
@@ -270,6 +288,31 @@ def _new_command_id() -> int:
     return int(time.time() * 1000) * 1000 + secrets.randbelow(1000)
 
 
+# _new_command_id()'s values stay far below this for millennia (it is a
+# millisecond epoch times 1000, roughly 1.8e15 today) — offsetting
+# _command_id_for()'s output above it means the two id spaces can never
+# collide, so a client_order_id-derived id is always unambiguously
+# distinguishable from a freshly minted one.
+_CLIENT_ID_OFFSET = 10 ** 18
+
+
+def _command_id_for(user_id, client_order_id) -> int:
+    """A deterministic command id for one (user, client_order_id) pair.
+
+    place_order()/close_position() accept an optional client_order_id so a
+    caller that retries the SAME trading intent after an ambiguous failure
+    (the order may or may not have reached the durable queue, or the EA)
+    reuses the ORIGINAL id instead of minting a new one via
+    _new_command_id(). That id is what both the durable queue's idempotent
+    append (_enqueue_order's _append_if_absent) and the EA's own dedup
+    (AlreadyHandled) key off — without it, a retry after a lost
+    confirmation could queue, and the EA could execute, the same intent
+    twice under two different ids with no way to tell they were ever the
+    same order."""
+    digest = hashlib.sha256(f"mt5cmdid:{user_id}:{client_order_id}".encode()).hexdigest()
+    return _CLIENT_ID_OFFSET + int(digest[:15], 16)
+
+
 def _cmd_expires_at(line: str):
     """The expiry Unix timestamp embedded as the LAST field of a command
     line built by place_order() below (both the OPEN and CLOSE shapes end
@@ -320,6 +363,21 @@ def demo_login(user_id):
             and state.get("mode") == "demo"
             and time.time() - state["last_sync"] <= STALE_AFTER):
         return state.get("login")
+    return None
+
+
+def demo_server(user_id):
+    """The broker server (AccountInfoString(ACCOUNT_SERVER)) of the same
+    fresh, verified DEMO sync demo_login() reports a login for — the other
+    half of the account identity activate() persists. A login alone is only
+    unique per broker server; this is what lets the platform tell apart two
+    different DEMO accounts that happen to share a login number on
+    different servers (or the same install after a server migration)."""
+    state = _by_user.get(str(user_id))
+    if (state and state.get("generation") == user_store.load(user_id).get("mt5_generation")
+            and state.get("mode") == "demo"
+            and time.time() - state["last_sync"] <= STALE_AFTER):
+        return state.get("server")
     return None
 
 
@@ -534,11 +592,14 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
     if not (login.isascii() and login.isdecimal() and len(login) <= 19 and int(login)):
         login = ""
     mode = _MODE_MAP.get((fields.get("MODE") or "").upper())
+    server = fields.get("SERVER") or ""
     current = user_store.load(user_id)
     active_login = current.get("mt5_active_login")
+    active_server = current.get("mt5_active_server")
     if (install and current.get("mt5_bridge_secret") == token
             and current.get("broker_kind") == "mt5"
-            and (mode != "demo" or not login or active_login != login)
+            and (mode != "demo" or not login or not server
+                 or active_login != login or active_server != server)
             and current.get("mt5_generation")
             and _store.read_raw(_binding_key(user_id, current["mt5_generation"])) == install):
         from apex.platform import automation
@@ -566,6 +627,7 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
             st = _by_user[user_id] = _fresh_user_state()
         st["generation"] = generation
         st["login"] = login
+        st["server"] = fields.get("SERVER") or st.get("server")
         st["mode"] = mode
         st["symbol"] = _to_bot_symbol(fields.get("SYMBOL", ""))
         st["raw_symbol"] = fields.get("SYMBOL") or st.get("raw_symbol")
@@ -654,6 +716,8 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
         acknowledged = _parse_acks(acks)
         now = int(time.time())
         active_login = rec.get("mt5_active_login")
+        server = st.get("server")
+        raw_symbol_now = fields.get("SYMBOL") or ""
         allow_dispatch = (mode == "demo" and bool(login)
                           and (rec.get("broker_kind") != "mt5" or active_login == login))
         account_refused = False
@@ -664,7 +728,8 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
             account_refused = any(
                 (cmd.get("delivered") and acknowledged.get(cmd["id"], (None,))[0]
                  in ("MT5_ACCOUNT_REFUSED", "UNCERTAIN"))
-                or (not cmd.get("refused") and cmd.get("login") != login)
+                or (not cmd.get("refused") and (cmd.get("login") != login
+                    or cmd.get("server") != server))
                 for cmd in queue)
             result = []
             refused.clear()
@@ -675,6 +740,15 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                     refused[command_id] = ack
                     if ack[0] == "UNCERTAIN":
                         result.append({**cmd, "refused": "UNCERTAIN"})
+                    elif ack[0] == "WRONG_SYMBOL":
+                        # Only told us THIS chart's _Symbol doesn't match —
+                        # not that the command itself is wrong. A different
+                        # EA instance on the same INSTALL may be attached to
+                        # the right chart. Reset to "not yet delivered"
+                        # instead of dropping it, so the matching chart can
+                        # still receive it on a later sync — see the
+                        # symbol-scoped CMD= filter below.
+                        result.append({**cmd, "delivered": False})
                     continue
                 expires = _cmd_expires_at(cmd["line"])
                 if (not cmd.get("delivered") and not cmd.get("refused")
@@ -689,6 +763,22 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                 if cmd.get("engine_order") and rec.get("active") is False:
                     refused[command_id] = ("STOP_REQUESTED", 0)
                     result.append({**cmd, "refused": "STOP_REQUESTED"})
+                    continue
+                if (cmd.get("delivered") and not cmd.get("refused")
+                        and expires is not None and now > expires):
+                    # Sent (CMD=) and expired, but never acknowledged at
+                    # all — not even UNCERTAIN. The EA that was supposed to
+                    # execute it never did (never received it, or the reply
+                    # never reached us). Unlike the "no ack yet, not expired"
+                    # case below, there is no more time left for an ack to
+                    # arrive, so this is a genuine terminal state: without
+                    # it, the command sits "delivered" forever, which also
+                    # blocks _require_empty_queue from ever letting the
+                    # secret regenerate. NOT_SEEN is distinct from
+                    # UNCERTAIN: UNCERTAIN means the EA tried and doesn't
+                    # know the outcome; NOT_SEEN means the EA never even
+                    # confirmed it saw the command.
+                    refused[command_id] = ("NOT_SEEN", 0)
                     continue
                 if cmd.get("refused") or expires is None or now > expires:
                     result.append(cmd)
@@ -712,6 +802,10 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
             out += "".join(f"CMD={cmd['line']}\n" for cmd in queue
                            if cmd.get("delivered") and not cmd.get("refused")
                            and cmd.get("login") == login
+                           and cmd.get("server") == server
+                           and (not cmd.get("symbol")
+                                or _normalize_symbol(cmd.get("symbol"))
+                                   == _normalize_symbol(raw_symbol_now))
                            and (_cmd_expires_at(cmd["line"]) or 0) >= now)
             out += "".join(f"CHECK={cmd['id']}\n" for cmd in queue
                            if cmd.get("delivered") and cmd.get("login") == login
@@ -768,6 +862,7 @@ class MT5Broker:
         rec = user_store.load(self.user_id)
         self.generation = rec.get("mt5_generation")
         self.login = rec.get("mt5_active_login")
+        self.server = rec.get("mt5_active_server")
 
     def _state(self) -> dict:
         with _lock:
@@ -987,21 +1082,23 @@ class MT5Broker:
                           if pos_id in out else row)
         return {"ok": True, "deals": out}
 
-    def close_position(self, instrument=None):
-        return self.place_order("CLOSE", 0, instrument)
+    def close_position(self, instrument=None, client_order_id=None):
+        return self.place_order("CLOSE", 0, instrument, client_order_id=client_order_id)
 
-    def place_order(self, side, units, instrument=None, sl=None, tp=None):
+    def place_order(self, side, units, instrument=None, sl=None, tp=None,
+                     client_order_id=None):
         if cfg.PAPER_TRADING:
             print(f"[PAPER][MT5] {side} {units} {instrument} (not sent to EA)")
             return {"orderId": "PAPER_" + str(int(time.time() * 1000)), "status": "FILLED"}
         from apex.platform import mt5_transition
 
         with mt5_transition.hold(self.user_id):
-            return self._enqueue_order(side, units, instrument, sl, tp)
+            return self._enqueue_order(side, units, instrument, sl, tp, client_order_id)
 
-    def _enqueue_order(self, side, units, instrument, sl, tp):
+    def _enqueue_order(self, side, units, instrument, sl, tp, client_order_id=None):
         self._check_symbol(instrument)
-        cmd_id = _new_command_id()
+        cmd_id = (_command_id_for(self.user_id, client_order_id) if client_order_id
+                  else _new_command_id())
         expires_at = int(time.time()) + COMMAND_TTL_S
         with _lock:
             # NOT self._state() — that takes _lock itself, and this block
@@ -1009,24 +1106,32 @@ class MT5Broker:
             # would deadlock the very first live order every time.
             st = _state_for(self.user_id)
             login = st.get("login")
+            server = st.get("server")
             generation = st.get("generation")
             rec = user_store.load(self.user_id)
             if (not generation or generation != rec.get("mt5_generation")
-                    or st.get("mode") != "demo" or not login
+                    or st.get("mode") != "demo" or not login or not server
                     or time.time() - st["last_sync"] > STALE_AFTER):
                 raise RuntimeError("MT5_ACCOUNT_REFUSED: a fresh DEMO account is required")
             if self.engine_account and (not rec.get("active")
                     or rec.get("broker_kind") != "mt5"
                     or generation != self.generation or login != self.login
-                    or login != rec.get("mt5_active_login")):
+                    or login != rec.get("mt5_active_login")
+                    or server != rec.get("mt5_active_server")):
                 raise RuntimeError("MT5_ACCOUNT_REFUSED: automation account changed or stopped")
+            # The EA's own raw symbol at command-creation time — embedded on
+            # EVERY command (OPEN and CLOSE alike) as queue metadata, not
+            # just in the OPEN line, so delivery can be filtered by symbol
+            # the same way it already is by login/server. See the
+            # symbol-scoped CMD= filter in _sync_account's reconcile().
+            sym_for_ea = st.get("raw_symbol") or st.get("symbol") or ""
             if side == "CLOSE":
                 # Never turn an unknown position into a wildcard close.
                 pos = st.get("position") or {}
                 ticket = pos.get("ticket") or ""
                 if not ticket:
                     raise RuntimeError("MT5 close requires a known position ticket")
-                line = f"{cmd_id}|CLOSE|{ticket}|{login}|{expires_at}"
+                line = f"{cmd_id}|CLOSE|{ticket}|{login}|{server}|{expires_at}"
             else:
                 vol_min = st.get("vol_min")
                 lots = max(0.01, round(units / _contract_size(st), 2))
@@ -1058,12 +1163,27 @@ class MT5Broker:
                 # instead of refusing. Falls back to the bot-normalized form
                 # only when no raw sync has ever been seen, which should not
                 # happen for a connected, synced EA.
-                sym_for_ea = st.get("raw_symbol") or st.get("symbol") or ""
                 line = (f"{cmd_id}|OPEN|{side}|{lots:.2f}|"
                         f"{(sl or 0):.5f}|{(tp or 0):.5f}|"
-                        f"{sym_for_ea}|{login}|{expires_at}")
+                        f"{sym_for_ea}|{login}|{server}|{expires_at}")
             new_cmd = {"id": cmd_id, "line": line, "login": login,
+                       "server": server, "symbol": sym_for_ea,
                        "engine_order": self.engine_account}
+
+            def _append_if_absent(cur, _id=cmd_id, _cmd=new_cmd):
+                # Guards against _cas_queue's OWN retry loop duplicating
+                # this append: if the first CAS attempt actually wrote the
+                # new list but its CONFIRMATION was lost (so _cas_queue
+                # retries), the re-read `cur` already contains this id —
+                # appending again would queue, and risk executing, the same
+                # order twice. A caller-level retry with the SAME
+                # client_order_id hits this same guard on its own first
+                # attempt, for the same reason: _command_id_for() makes
+                # cmd_id identical across retries of one intent.
+                if any(c.get("id") == _id for c in cur):
+                    return cur
+                return cur + [_cmd]
+
             # Always the durable path, never a branch on whether one is
             # "configured" — generate_secret() guarantees a record exists
             # (dev-local's local-file fallback included), and the save
@@ -1075,7 +1195,7 @@ class MT5Broker:
             # and the order this call just claimed to have queued
             # disappears with nobody told. Refusing here is the honest
             # answer, not an unimplemented one — the caller can retry.
-            new_list, ok = _cas_queue(self.user_id, lambda cur: cur + [new_cmd], generation)
+            new_list, ok = _cas_queue(self.user_id, _append_if_absent, generation)
             if not ok:
                 raise RuntimeError(
                     "MT5 bridge: could not confirm this order was saved — "

@@ -184,6 +184,13 @@ void OnTimer()
    string body = "SECRET=" + Secret + "\n";
    body += "INSTALL=" + g_installId + "\n";
    body += "LOGIN=" + (string)AccountInfoInteger(ACCOUNT_LOGIN) + "\n";
+   // A login number is only unique PER BROKER SERVER — the same login can
+   // exist on two different demo servers (or the same login after a
+   // server migration within one install). Reported so the server can
+   // bind commands to the actual account, not just its login, and so this
+   // EA can re-verify it immediately before executing one — see
+   // IsCommandAccount below.
+   body += "SERVER=" + AccountInfoString(ACCOUNT_SERVER) + "\n";
    body += "SYMBOL=" + _Symbol + "\n";
    body += "BID=" + DoubleToString(tick.bid, _Digits) + "\n";
    body += "ASK=" + DoubleToString(tick.ask, _Digits) + "\n";
@@ -544,10 +551,17 @@ void PruneOldHandled()
 //+------------------------------------------------------------------+
 //| Execute a command bound to a DEMO login, expiry and symbol/ticket |
 //+------------------------------------------------------------------+
-bool IsCommandAccount(string login)
+bool IsCommandAccount(string login, string server)
 {
+   // Login alone is not enough: the same login number can exist on a
+   // DIFFERENT demo server within this same installation (a broker server
+   // change, or a second demo account that happens to share a login).
+   // Checked here, immediately before execution, not just at the server
+   // when the command was built — the account attached to this chart can
+   // change in the window a command sits queued.
    return AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_DEMO &&
-          login == (string)AccountInfoInteger(ACCOUNT_LOGIN);
+          login == (string)AccountInfoInteger(ACCOUNT_LOGIN) &&
+          server == AccountInfoString(ACCOUNT_SERVER);
 }
 
 void AckCommand(string id, string status, double price = 0)
@@ -590,15 +604,19 @@ void HandleCommand(string cmd)
       return;
    }
 
-   bool open = (action == "OPEN" && n == 9);
-   bool close = (action == "CLOSE" && n == 5);
+   // v2.14's SERVER field adds one to each shape's field count:
+   // id|OPEN|side|lots|sl|tp|symbol|login|server|expiresAt (n==10) and
+   // id|CLOSE|ticket|login|server|expiresAt (n==6).
+   bool open = (action == "OPEN" && n == 10);
+   bool close = (action == "CLOSE" && n == 6);
    if(!open && !close)
    {
       AckCommand(id, "MT5_ACCOUNT_REFUSED");
       return;
    }
 
-   string login = p[n-2];
+   string login = p[n-3];
+   string server = p[n-2];
    datetime expiresAt = (datetime)StringToInteger(p[n-1]);
    if(TimeGMT() > expiresAt)
    {
@@ -623,7 +641,7 @@ void HandleCommand(string cmd)
       double sl = StringToDouble(p[4]);
       double tp = StringToDouble(p[5]);
       if(!ReserveCommand(id)) return;
-      if(!IsCommandAccount(login))
+      if(!IsCommandAccount(login, server))
       {
          AckCommand(id, "MT5_ACCOUNT_REFUSED");
          return;
@@ -643,7 +661,7 @@ void HandleCommand(string cmd)
          return;
       }
       if(!ReserveCommand(id)) return;
-      if(!IsCommandAccount(login))
+      if(!IsCommandAccount(login, server))
       {
          AckCommand(id, "MT5_ACCOUNT_REFUSED");
          return;

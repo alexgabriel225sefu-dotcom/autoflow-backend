@@ -24,7 +24,7 @@ secret = mt5_link.connect(uid)["secret"]
 
 def sync(token=secret, install="first", mode="DEMO", login="42", extra=""):
     return bridge.handle_sync(
-        f"SECRET={token}\nINSTALL={install}\nMODE={mode}\nLOGIN={login}\n"
+        f"SECRET={token}\nINSTALL={install}\nMODE={mode}\nLOGIN={login}\nSERVER=demo-server-1\n"
         "SYMBOL=EURUSD\nPOSITION=7|BUY|1.00|1.08|0|0\n" + extra)
 
 
@@ -126,7 +126,7 @@ assert "CMD=" not in body and bridge._load_durable_queue(uid, "")[0] == []
 
 ea = (Path(__file__).resolve().parents[1] / "mt5" / "ApexBridge.mq5").read_text()
 assert '#property version   "2.14"' in ea
-assert ea.count("if(!IsCommandAccount(login))") == 2
+assert ea.count("if(!IsCommandAccount(login, server))") == 2
 assert "ACCOUNT_TRADE_MODE_DEMO &&" in ea
 assert "trade.PositionClose(ticket)" in ea
 print("MT5 account safety, queue lifecycle and cutover checks passed")

@@ -128,9 +128,23 @@ def activate(user_id: str) -> dict:
             "live trading is closed on this deployment — only a verified "
             "DEMO MT5 account can be activated right now")
     login = mt5_bridge.demo_login(user_id)
-    if not login:
-        raise ActivationRefused("MODE_UNVERIFIED", "a fresh DEMO login is required")
-    user_store.update(user_id, {"broker_kind": "mt5", "mt5_active_login": login}, strict=True)
+    server = mt5_bridge.demo_server(user_id)
+    if not login or not server:
+        raise ActivationRefused(
+            "MODE_UNVERIFIED",
+            "a fresh DEMO login and broker server are required — update to "
+            "ApexBridge v2.14 with SERVER support and resync")
+    user_store.update(user_id, {
+        "broker_kind": "mt5", "mt5_active_login": login,
+        # Persisted alongside the login, not just the login alone: a login
+        # number is only unique PER BROKER SERVER, so a command bound to
+        # login only can land on a DIFFERENT demo account that happens to
+        # share the same login number on another server (or the same
+        # install after a server migration). Found in Codex's round-4
+        # review. See mt5_bridge.demo_server and IsCommandAccount in the EA,
+        # which both now check this alongside the login.
+        "mt5_active_server": server,
+    }, strict=True)
     return {"activated": True, "mode": mode}
 
 

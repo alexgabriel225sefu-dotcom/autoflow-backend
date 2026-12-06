@@ -107,7 +107,7 @@ try:
     print("\n2. Sync auth")
 
     def ea_sync(secret, position="NONE", acks=(), n_candles=210, symbol="EURUSD"):
-        body = (f"SECRET={secret}\nINSTALL=test-install\nLOGIN=123456\nSYMBOL={symbol}\nBID=1.08500\nASK=1.08512\n"
+        body = (f"SECRET={secret}\nINSTALL=test-install\nLOGIN=123456\nSERVER=demo-server-1\nSYMBOL={symbol}\nBID=1.08500\nASK=1.08512\n"
                 f"BALANCE=10000.00\nEQUITY=10005.20\nMODE=DEMO\nPOSITION={position}\n")
         for a in acks:
             body += f"ACK={a}\n"
