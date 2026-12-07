@@ -648,6 +648,25 @@ def account(user_id, **kw):
     return _read(user_id, "balance", lambda b: b.get_balance(), **kw)
 
 
+def capabilities(user_id, **kw):
+    """Which optional broker-adapter methods the account's CURRENTLY
+    ACTIVE broker (cTrader or MT5, via the same _open()/_mt5_requested
+    resolution every other read here uses) actually implements —
+    amend_sltp, get_closed_deal_pnl, min_units, get_quote,
+    get_positions_pnl, close_position_by_id.
+
+    Pure introspection, not a promise the next call will succeed (a
+    present method can still fail at runtime the same way any broker
+    call can) — see apex.brokers.capabilities for why this exists: so
+    the UI can show "unavailable on your broker" instead of a feature
+    that silently does nothing, which is exactly how amend_sltp went
+    unnoticed on MT5 for as long as it did.
+    """
+    from apex.brokers.capabilities import capabilities_of
+    return _read(user_id, "capabilities",
+                 lambda b: sorted(capabilities_of(b)), **kw)
+
+
 # Bounded so one request cannot ask for a year of minute bars and hold a
 # worker open while cTrader streams it. 1000 is well past anything the
 # condition library needs: the longest default period is 200.

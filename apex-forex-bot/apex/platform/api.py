@@ -918,6 +918,17 @@ def _dispatch(method, route, headers, body, query=None):
             p.user_id, symbol=q.get("symbol"), timeframe=q.get("timeframe"),
             risk_percent=q.get("riskPercent")))
 
+    if route == "broker/capabilities" and method == "GET":
+        # Which optional broker features (amend_sltp/trailing-stop,
+        # get_closed_deal_pnl, min_units, get_quote, get_positions_pnl,
+        # close_position_by_id) the account's currently active broker
+        # actually implements — read-only introspection, no broker
+        # budget spent (this never asks the broker anything, only the
+        # adapter object), so it is safe to call on every page load the
+        # same way `accounts` is.
+        p = _authenticate(headers)
+        return _ok(_read.capabilities(p.user_id))
+
     if route in ("positions", "orders") and method == "GET":
         p = _authenticate(headers)
         fn = _read.positions if route == "positions" else _read.orders
