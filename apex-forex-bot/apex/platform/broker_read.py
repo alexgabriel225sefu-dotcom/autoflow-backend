@@ -853,6 +853,111 @@ def min_lot(user_id, *, symbol, timeframe, risk_percent, **kw):
     return _read(user_id, "minLot", _call, **kw)
 
 
+def risk_preview(user_id, *, symbol, timeframe, account, risk_percent,
+                 max_daily_loss_percent, max_open_positions,
+                 stop_source="default", stop_loss_pips=None, note=None, **kw):
+    """Pre-Start risk preview for the Setup wizard — read-only, never an
+    order. Validation of these arguments is the CALLER's job (see
+    apex.platform.automation_setup.risk_preview); this function only reads.
+
+    Sizes against the account's real current balance (read fresh, not a
+    typed-in figure) for ONE symbol — the first/traded one, per the existing
+    "this release trades the first symbol" rule — the same ATR-based stop
+    estimate `estimate_min_lot` already uses when `stop_source` is
+    "default", or the client's own `stop_loss_pips` when it is "client".
+
+    `worstCaseExposureUsd`/`Pct` is this one trade's own risk multiplied by
+    `max_open_positions` — a disclosed UPPER BOUND ("if every allowed open
+    position were sized like this one"), not a claim that they would be;
+    this release does not open positions on more than the one traded
+    symbol, so in practice fewer or none would ever stack this way. Compared
+    against `maxDailyLossUsd` (the full day's cap at the chosen percent,
+    before anything has happened that day) so the wizard can show whether
+    the worst case the sizing allows would itself exceed what the client
+    told it they could lose in a day.
+
+    `expected_mode=account` ties the read to the environment the client is
+    actually about to set this rule up for — a demo preview must never
+    silently price against a connected live account, or the reverse.
+    """
+    if stop_source not in ("default", "client"):
+        raise ValueError(f"stop_source must be 'default' or 'client', got {stop_source!r}")
+    if stop_source == "client" and not (isinstance(stop_loss_pips, (int, float))
+                                        and stop_loss_pips > 0):
+        raise ValueError("stop_loss_pips is required and must be positive "
+                         "when stop_source is 'client'")
+    # Same normalization/validation every other candle-based read here
+    # applies (uppercase symbol, lowercase timeframe, both checked against
+    # the platform's own tradeable-instrument and timeframe sets) — not
+    # duplicated ad hoc.
+    symbol, timeframe, _n = validate_candle_query(symbol, timeframe, 60)
+
+    def _call(b):
+        balance = float(b.get_balance())
+        bars = _shape(b.get_candles(symbol, timeframe, 60))
+        if not bars:
+            raise RuntimeError("not enough bars to estimate a stop")
+        atr = None
+        if len(bars) >= 16:
+            from apex import indicators as _ind
+            series = _ind.atr(bars, 14)
+            atr = next((v for v in reversed(series or []) if v), None)
+        price = bars[-1]["close"]
+        mn = None
+        try:
+            mn = b.min_units(symbol)
+        except Exception:                                    # noqa: BLE001
+            mn = None
+        if stop_source == "client":
+            stop_pips = float(stop_loss_pips)
+        else:
+            if not atr:
+                raise RuntimeError("could not estimate the minimum-size risk")
+            distance = max(ATR_STOP_MULTIPLE * atr, 20.0 * forex.pip_size(symbol, price))
+            stop_pips = forex.to_pips(distance, symbol, price)
+        atr_pips = (round(forex.to_pips(atr, symbol, price), 1)
+                    if atr else None)
+        floor = max(forex.min_units(symbol), float(mn or 0))
+        risk_fraction = risk_percent / 100.0
+        wanted = forex.calc_units(balance, risk_fraction, stop_pips, symbol, price)
+        units = forex.round_units(max(wanted, floor), symbol)
+        risk_usd, risk_pct_actual = forex.entry_risk(
+            units, symbol, price, stop_pips, balance)
+        target_usd = balance * risk_fraction
+        daily_cap_usd = forex.daily_loss_headroom_usd(
+            balance, max_daily_loss_percent, 0.0)
+        worst_case_usd = risk_usd * max_open_positions
+        worst_case_pct = (risk_pct_actual * max_open_positions
+                          if risk_pct_actual is not None else None)
+        return {
+            "symbol": symbol, "timeframe": timeframe, "account": account,
+            "balance": round(balance, 2),
+            "stopSource": stop_source, "stopLossPips": round(stop_pips, 2),
+            "atrPips": atr_pips,
+            "units": units, "unitLabel": forex.unit_label(symbol),
+            "minUnits": floor,
+            "minLotSource": "broker" if mn else "estimate",
+            "minLotExceedsTarget": floor > wanted,
+            "riskPerTradeUsd": round(risk_usd, 2),
+            "riskPerTradePct": (round(risk_pct_actual, 2)
+                                if risk_pct_actual is not None else None),
+            "targetRiskUsd": round(target_usd, 2),
+            "targetRiskPct": round(risk_fraction * 100, 2),
+            "maxOpenPositions": max_open_positions,
+            "worstCaseExposureUsd": round(worst_case_usd, 2),
+            "worstCaseExposurePct": (round(worst_case_pct, 2)
+                                     if worst_case_pct is not None else None),
+            "maxDailyLossUsd": round(daily_cap_usd, 2),
+            "maxDailyLossPct": max_daily_loss_percent,
+            # Tolerance matches forex.floor_risk_ok's own — ordinary lot-step
+            # rounding must not read as "exceeds the cap" on its own.
+            "worstCaseExceedsDailyCap": worst_case_usd > daily_cap_usd * 1.10,
+            "note": note,
+        }
+
+    return _read(user_id, "riskPreview", _call, expected_mode=account, **kw)
+
+
 def _shape(rows):
     """Only the fields a snapshot needs, as plain numbers.
 

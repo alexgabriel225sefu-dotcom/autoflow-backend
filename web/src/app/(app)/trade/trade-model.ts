@@ -1,6 +1,6 @@
 import type {
-  BrokerSymbol, CtraderStatus, Execution, MinLotRead, RuleDoc, StrategyPreset,
-  SymbolsRead,
+  BrokerSymbol, CtraderStatus, Execution, MinLotRead, RiskPreviewRead, RuleDoc,
+  StrategyPreset, SymbolsRead,
 } from "@/lib/api";
 import { BLANK, toDoc } from "@/components/app/rule-form";
 import { presetRuleBody } from "../rules/new/strategy/catalog";
@@ -274,6 +274,69 @@ export function stopNotice(
       `than a candle is usually reached by ordinary price movement, not because ` +
       `the setup was wrong. It is your choice; a wider stop means fewer, ` +
       `smaller positions for the same risk.`,
+  };
+}
+
+/**
+ * The read for the Review step's risk preview — the server's own number,
+ * sized against the account's REAL balance, unlike `riskAmounts()` above
+ * (which only has whatever the client typed into `accountSize`). Null
+ * until there is a real account chosen: the server needs to know which
+ * one's balance to read, and demo/live are priced differently.
+ */
+export function riskPreviewPath(
+  c: Pick<TradeChoice, "symbol" | "timeframe" | "account" | "riskPercent"
+    | "dailyLossPercent" | "maxOpenPositions" | "stopLossPips">,
+  stopSource: StopSource,
+): string | null {
+  const risk = num(c.riskPercent);
+  const day = num(c.dailyLossPercent);
+  const positions = num(c.maxOpenPositions);
+  if (!c.symbol || !c.timeframe || (c.account !== "demo" && c.account !== "live")
+      || risk === null || risk <= 0 || day === null || day <= 0
+      || positions === null || positions <= 0) return null;
+  const q = new URLSearchParams({
+    symbols: c.symbol, timeframe: c.timeframe, account: c.account,
+    riskPercent: String(risk), maxDailyLossPercent: String(day),
+    maxOpenPositions: String(Math.trunc(positions)), stopSource,
+  });
+  if (stopSource === "client") {
+    const stop = num(c.stopLossPips);
+    if (stop === null || stop <= 0) return null;
+    q.set("stopLossPips", String(stop));
+  }
+  return `automation/setup/risk-preview?${q.toString()}`;
+}
+
+/**
+ * The Review step's risk-preview panel, or null when there is nothing
+ * usable to show yet (not connected, a stale answer, or an unreadable
+ * balance). Deliberately returns plain data, not JSX, so it stays testable
+ * without a DOM.
+ */
+export function riskPreviewView(
+  r: RiskPreviewRead | null | undefined,
+  asked?: Pick<TradeChoice, "symbol" | "timeframe" | "account">,
+): { lines: string[]; note: string; warn: boolean } | null {
+  if (!r || r.status !== "ok" || !("riskPreview" in r) || !r.riskPreview) return null;
+  const p = r.riskPreview;
+  // Stale answer: the choice moved on while this was in flight.
+  if (asked && (p.symbol !== asked.symbol || p.timeframe !== asked.timeframe
+      || p.account !== asked.account)) return null;
+  const lines = [
+    `Per trade: about ${usd(p.riskPerTradeUsd)}` +
+      (p.riskPerTradePct !== null ? ` (${p.riskPerTradePct}% of balance)` : ""),
+    `Size: ${p.units} ${p.unitLabel}` +
+      (p.minLotExceedsTarget
+        ? ` — the broker's minimum order size for this instrument` : ""),
+    `If every allowed position (${p.maxOpenPositions}) were sized the same: ` +
+      `up to ${usd(p.worstCaseExposureUsd)}` +
+      (p.worstCaseExposurePct !== null ? ` (${p.worstCaseExposurePct}%)` : ""),
+    `Day's loss limit: ${usd(p.maxDailyLossUsd)} (${p.maxDailyLossPct}% of balance)`,
+  ];
+  return {
+    lines, note: p.note,
+    warn: p.minLotExceedsTarget || p.worstCaseExceedsDailyCap,
   };
 }
 

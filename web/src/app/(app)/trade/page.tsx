@@ -4,7 +4,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   api, type ApiError, type AutomationState, type CtraderStatus, type Me,
-  type MinLotRead, type RuleDoc, type RuleSummary, type SetupLibrary, type SetupResult,
+  type MinLotRead, type RiskPreviewRead, type RuleDoc, type RuleSummary,
+  type SetupLibrary, type SetupResult,
 } from "@/lib/api";
 import { invalidate, useRead } from "@/lib/use-api";
 import { useDebounced } from "@/lib/use-debounced";
@@ -20,7 +21,8 @@ import { StrategyStep } from "./strategy-step";
 import {
   DAILY_LOSS_CEILING, EMPTY_CHOICE, LIVE_RISK_CAP, RISK_PICKS, ROW_LIMIT,
   TIMEFRAME_CHOICES, accountAction, atrDefaults, minLotNotice, minLotPath, riskAmounts,
-  setupPayload, stepBlock, stopNotice, symbolView, type TradeChoice,
+  riskPreviewPath, riskPreviewView, setupPayload, stepBlock, stopNotice, symbolView,
+  type TradeChoice,
 } from "./trade-model";
 
 /**
@@ -82,6 +84,10 @@ export default function TradePage() {
     step >= 2 ? minLotPath(c) : null, 400));
   const lotNotice = minLot.result?.ok ? minLotNotice(minLot.result.data, c) : null;
   const stopWarn = minLot.result?.ok ? stopNotice(minLot.result.data, c) : null;
+  const riskPreview = useRead<RiskPreviewRead>(useDebounced(
+    step >= 4 ? riskPreviewPath(c, stopsEdited ? "client" : "default") : null, 400));
+  const riskPreviewPanel = riskPreview.result?.ok
+    ? riskPreviewView(riskPreview.result.data, c) : null;
   const defaults = !stopsEdited && minLot.result?.ok
     ? atrDefaults(minLot.result.data, c) : null;
   const defStop = defaults ? String(defaults.stop) : null;
@@ -497,6 +503,17 @@ export default function TradePage() {
               ?? "Past performance does not guarantee future results."}
           </p>
           {lotNotice ? <div className="notice notice-warn" role="status">{lotNotice.text}</div> : null}
+          {riskPreviewPanel ? (
+            <div className={riskPreviewPanel.warn ? "notice notice-warn" : "notice"}
+                 role="status" data-testid="risk-preview">
+              <ul className="plain-list">
+                {riskPreviewPanel.lines.map((line) => <li key={line}>{line}</li>)}
+              </ul>
+              <p className="muted" style={{ fontSize: ".78rem" }}>{riskPreviewPanel.note}</p>
+            </div>
+          ) : riskPreview.result && !riskPreview.result.ok ? (
+            <p className="muted trade-note">Could not read the risk preview right now.</p>
+          ) : null}
           {c.account === "live" && action.kind === "live_closed" ? (
             <div className="notice notice-warn" role="status">
               <strong>{action.label}.</strong> {action.reason}{" "}
