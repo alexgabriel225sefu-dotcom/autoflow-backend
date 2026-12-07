@@ -688,6 +688,29 @@ def demo_server(user_id):
     return None
 
 
+def _mt5_deal_row(d: dict, contract: float) -> dict:
+    """One DEAL='s parsed fields, shaped exactly like
+    CtraderBroker.get_closed_deal_pnl's return dict — shared by
+    get_deal_history (the journal backfill) and get_closed_deal_pnl (the
+    single-position lookup), so the two never drift into reporting
+    different numbers for the same close."""
+    closed_at = d.get("closedAt")
+    opened_at = d.get("openedAt")
+    duration = (closed_at - opened_at) if (opened_at and closed_at) else None
+    gross = d["net"]
+    net = gross + d.get("swap", 0.0) + d.get("commission", 0.0)
+    return {
+        "symbol": d["symbol"], "side": d["side"],
+        "units": round(d["lots"] * contract, 2),
+        "entryPrice": d.get("entry"), "exitPrice": d["exit"],
+        "netPnl": round(net, 2), "grossPnl": round(gross, 2),
+        "closedAt": closed_at, "openedAt": opened_at,
+        "durationS": duration, "positionId": str(d["positionId"]),
+        "strategyId": None, "swap": d.get("swap"),
+        "commissionUsd": d.get("commission"),
+    }
+
+
 def _merge_mt5_close_row(prev: dict, new: dict) -> dict:
     """Add one more partial close of the SAME position to its row.
 
@@ -1321,6 +1344,41 @@ class MT5Broker:
         bid, ask = self.get_bid_ask(instrument)
         return round((bid + ask) / 2, 6)
 
+    def get_quote(self, instrument=None):
+        """(bid, ask, received_at) — same shape as CtraderBroker.get_quote.
+
+        `received_at` is the last successful EA sync, the moment this
+        bid/ask actually arrived, not the moment this method was called —
+        otherwise two reads a minute apart on a stalled bridge would both
+        report "just now" for a quote that is really a minute stale."""
+        bid, ask = self.get_bid_ask(instrument)
+        return bid, ask, self._state().get("last_sync") or time.time()
+
+    def min_units(self, instrument=None):
+        """The broker's real minimum order size for `instrument`, in units —
+        same contract as CtraderBroker.min_units: returns None when the
+        real minimum cannot be confirmed, so callers fall back to
+        forex.min_units()'s generic per-class guess rather than treating
+        "unknown" as "no minimum".
+
+        Only ever known for the symbol the EA is actually attached to —
+        this bridge serves exactly one symbol at a time, see
+        _check_symbol — and only once the EA has reported it via SPEC=
+        (every EA since v2.10; a pre-2.10 EA that has never synced SPEC=
+        leaves `vol_min` unset). A request for any other symbol returns
+        None exactly like an unreachable cTrader lookup does.
+        """
+        try:
+            self._check_symbol(instrument)
+        except Exception as e:
+            print(f"[MT5:{self.user_id}] min_units({instrument}) unavailable: {e}")
+            return None
+        st = self._state()
+        vol_min = st.get("vol_min")
+        if not vol_min:
+            return None
+        return round(vol_min * _contract_size(st), 2) or None
+
     def get_candles(self, instrument=None, interval=None, limit=None, to_ts=None):
         self._fresh()
         self._check_symbol(instrument)
@@ -1470,21 +1528,8 @@ class MT5Broker:
             closed_at = d.get("closedAt")
             if closed_at is None or not (from_ts <= closed_at <= to_ts):
                 continue
-            pos_id = str(d["positionId"])
-            opened_at = d.get("openedAt")
-            duration = (closed_at - opened_at) if opened_at else None
-            gross = d["net"]
-            net = gross + d.get("swap", 0.0) + d.get("commission", 0.0)
-            row = {
-                "symbol": d["symbol"], "side": d["side"],
-                "units": round(d["lots"] * contract, 2),
-                "entryPrice": d.get("entry"), "exitPrice": d["exit"],
-                "netPnl": round(net, 2), "grossPnl": round(gross, 2),
-                "closedAt": closed_at, "openedAt": opened_at,
-                "durationS": duration, "positionId": pos_id,
-                "strategyId": None, "swap": d.get("swap"),
-                "commissionUsd": d.get("commission"),
-            }
+            row = _mt5_deal_row(d, contract)
+            pos_id = row["positionId"]
             # A position closed in several tranches reports one DEAL= line
             # per tranche, all sharing the same position id — merge them
             # instead of letting the later tranche overwrite the earlier
@@ -1492,6 +1537,40 @@ class MT5Broker:
             out[pos_id] = (_merge_mt5_close_row(out[pos_id], row)
                           if pos_id in out else row)
         return {"ok": True, "deals": out}
+
+    def get_closed_deal_pnl(self, position_id, lookback_ms=None):
+        """MT5 analogue of CtraderBroker.get_closed_deal_pnl — same return
+        shape (netPnl/grossPnl/swap/commissionUsd/exitPrice/entryPrice/
+        closedAt), sourced from the EA's own DEAL= history (already
+        carries swap and commission, see BuildDealHistory() in
+        ApexBridge.mq5) instead of a broker RPC. Never raises; returns
+        None so callers fall back to their own estimate, same contract as
+        the cTrader side.
+
+        `lookback_ms` narrows the match to deals closed within that many
+        milliseconds of now, mirroring the cTrader window; omitted, it
+        searches the EA's whole reported HistoryDays window (st["deals"]
+        is already bounded by that, server-side there is nothing wider
+        to accidentally match).
+        """
+        if cfg.PAPER_TRADING:
+            return None
+        try:
+            st = self._state()
+        except Exception as e:
+            print(f"[MT5:{self.user_id}] get_closed_deal_pnl lookup failed: {e}")
+            return None
+        contract = _contract_size(st)
+        cutoff = (time.time() - lookback_ms / 1000.0) if lookback_ms else None
+        best = None
+        for d in st["deals"]:
+            if str(d.get("positionId")) != str(position_id):
+                continue
+            if cutoff is not None and (d.get("closedAt") or 0) < cutoff:
+                continue
+            row = _mt5_deal_row(d, contract)
+            best = _merge_mt5_close_row(best, row) if best else row
+        return best
 
     def decision_result(self, intent_id):
         return read_decision(self.user_id, intent_id)[1]
@@ -1528,6 +1607,89 @@ class MT5Broker:
         return self.place_order("CLOSE", 0, instrument, client_order_id=client_order_id,
                                 intent_id=intent_id, expected_ticket=expected_ticket,
                                 expected_account=expected_account, automated=automated)
+
+    def amend_sltp(self, position_id, sl=None, tp=None, instrument=None):
+        """MT5 analogue of CtraderBroker.amend_sltp — same contract: BOTH
+        sl and tp are always written (an amend REPLACES the pair; passing
+        only one would clear the other, see CtraderBroker.amend_sltp's own
+        docstring for why every caller already passes both).
+
+        Fail-soft like the cTrader side: never raises into the loop, a
+        failure just leaves the existing stop attached.
+
+        UNLIKE cTrader's synchronous RPC, this can only ever confirm the
+        command reached the durable queue — not that the EA applied it.
+        Returning True here means "queued for the next sync", the same
+        honesty `place_order`'s QUEUED status already has; the eventual
+        MODIFIED/REJECTED ack resolves the same way an OPEN/CLOSE's does,
+        through reconcile()'s generic terminal-ack handling. A caller
+        needing proof of application has none today, same as it has none
+        for whether an OPEN actually filled before the next sync answers.
+        """
+        try:
+            ticket = str(int(position_id))
+        except (TypeError, ValueError):
+            print(f"[MT5:{self.user_id}] amend_sltp: invalid ticket {position_id!r}")
+            return False
+        try:
+            sl_v = float(sl) if sl is not None else 0.0
+            tp_v = float(tp) if tp is not None else 0.0
+        except (TypeError, ValueError):
+            print(f"[MT5:{self.user_id}] amend_sltp: invalid sl/tp sl={sl!r} tp={tp!r}")
+            return False
+        expires_at = int(time.time()) + COMMAND_TTL_S
+        try:
+            with _lock:
+                # NOT self._state() — see _enqueue_order's own note; this
+                # block already holds _lock and Lock is not reentrant.
+                st = _state_for(self.user_id)
+                login = st.get("login")
+                server = st.get("server")
+                generation = st.get("generation")
+                rec = user_store.load(self.user_id)
+                if (not generation or generation != rec.get("mt5_generation")
+                        or st.get("mode") != "demo" or not login or not server
+                        or time.time() - st["last_sync"] > STALE_AFTER):
+                    print(f"[MT5:{self.user_id}] amend_sltp refused: "
+                          f"account not in a fresh, bound DEMO state")
+                    return False
+                sym_for_ea = st.get("raw_symbol") or st.get("symbol") or ""
+                cmd_id = _new_command_id()
+                line = (f"{cmd_id}|MODIFY|{ticket}|{sl_v:.5f}|{tp_v:.5f}|"
+                        f"{login}|{server}|{expires_at}")
+                new_cmd = {"id": cmd_id, "line": line, "login": login,
+                           "server": server, "symbol": sym_for_ea,
+                           "engine_order": self.engine_account}
+                _register_scope(self.user_id, generation, new_cmd)
+
+                def _replace_modify(cur, _cmd=new_cmd, _ticket=ticket):
+                    # Only the LATEST desired sl/tp for a ticket matters —
+                    # a trailing stop that moves every tick would otherwise
+                    # pile up one durable command per tick, most of them
+                    # already stale by the time the EA could see them.
+                    # Superseding in place (rather than appending a second
+                    # entry) is safe here specifically because re-applying
+                    # an old sl/tp is a harmless no-op, not a duplicate
+                    # financial event the way a second OPEN would be — so
+                    # this does not need _stable_command_id's
+                    # never-return-an-unconfirmed-id machinery, only a
+                    # confirmed queue write.
+                    kept = [c for c in cur if not (
+                        c["line"].split("|")[1:3] == ["MODIFY", _ticket])]
+                    return kept + [_cmd]
+
+                new_list, ok = _cas_queue(self.user_id, _replace_modify, generation)
+                if not ok:
+                    print(f"[MT5:{self.user_id}] amend_sltp: could not confirm "
+                          f"the modify command was saved")
+                    return False
+                st["commands"] = new_list
+        except user_store.StoreUnavailable as e:
+            print(f"[MT5:{self.user_id}] amend_sltp failed: {e}")
+            return False
+        print(f"[MT5:{self.user_id}] queued SL/TP modify {cmd_id} ticket={ticket} "
+              f"sl={sl_v:.5f} tp={tp_v:.5f}")
+        return True
 
     def place_order(self, side, units, instrument=None, sl=None, tp=None,
                      client_order_id=None, *, intent_id=None, expected_ticket=None,

@@ -216,12 +216,13 @@ try:
           "bool IsCommandAccount(string login, string server)" in ea_src)
     check("it checks the account's OWN current server",
           "server == AccountInfoString(ACCOUNT_SERVER)" in ea_src)
-    check("both execution sites (OPEN and CLOSE) call it with the server",
-          ea_src.count("IsCommandAccount(login, server)") == 2)
+    check("all three execution sites (OPEN, CLOSE, and MODIFY) call it "
+          "with the server",
+          ea_src.count("IsCommandAccount(login, server)") == 3)
     check("the EA reports its own server on every sync",
           'body += "SERVER=" + AccountInfoString(ACCOUNT_SERVER)' in ea_src)
     check("EA reports v2.16 — this round is wire-additive only",
-          '#property version   "2.16"' in ea_src)
+          '#property version   "2.17"' in ea_src)
 
     print("\n[2] the durable-queue append is idempotent on the command id")
     U2 = "r4-idempotent-append"

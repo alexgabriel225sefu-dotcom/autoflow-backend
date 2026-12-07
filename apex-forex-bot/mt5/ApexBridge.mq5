@@ -92,11 +92,22 @@
 //| later sync "winning". A pre-2.14 EA has no INSTALL= line at all   |
 //| and is refused too, with ERR=upgrade_required, rather than being  |
 //| silently treated as this terminal's own claim.                   |
+//|                                                                  |
+//| VERSION 2.17 (2026-12): a MODIFY command — the server can now ask |
+//| this EA to replace an open position's SL/TP by ticket, closing    |
+//| the gap where break-even and trailing-stop management (already   |
+//| live on cTrader) silently did nothing on MT5. Same binding and    |
+//| idempotency rules as OPEN/CLOSE: a MODIFY carries the ticket,     |
+//| login, server and an expiry, is refused if the ticket no longer   |
+//| matches an open position on this chart (AckRedeliverable, same as |
+//| CLOSE), and is executed at most once per command id. A pre-2.17   |
+//| server never sends MODIFY, so this is purely additive — nothing   |
+//| about OPEN/CLOSE handling changed.                                |
 //+------------------------------------------------------------------+
 #property copyright "Apex4Traders"
 #property link      "https://apex4traders.com"
-// v2.16 requires a volatile SESSION nonce for the server lease.
-#property version   "2.16"
+// v2.17 adds the MODIFY command (SL/TP amend by ticket).
+#property version   "2.17"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -822,11 +833,13 @@ void HandleCommand(string cmd)
    }
 
    // v2.14's SERVER field adds one to each shape's field count:
-   // id|OPEN|side|lots|sl|tp|symbol|login|server|expiresAt (n==10) and
-   // id|CLOSE|ticket|login|server|expiresAt (n==6).
+   // id|OPEN|side|lots|sl|tp|symbol|login|server|expiresAt (n==10),
+   // id|CLOSE|ticket|login|server|expiresAt (n==6), and (v2.17)
+   // id|MODIFY|ticket|sl|tp|login|server|expiresAt (n==8).
    bool open = (action == "OPEN" && n == 10);
    bool close = (action == "CLOSE" && n == 6);
-   if(!open && !close)
+   bool modify = (action == "MODIFY" && n == 8);
+   if(!open && !close && !modify)
    {
       AckCommand(id, "MT5_ACCOUNT_REFUSED");
       return;
@@ -868,7 +881,7 @@ void HandleCommand(string cmd)
       else
          ok = trade.Sell(lots, _Symbol, 0.0, sl, tp, "ApexBot");
    }
-   else
+   else if(close)
    {
       ulong ticket = (ulong)StringToInteger(p[2]);
       if(ticket == 0 || !PositionSelectByTicket(ticket) ||
@@ -885,6 +898,28 @@ void HandleCommand(string cmd)
       }
       ok = trade.PositionClose(ticket);
    }
+   else // modify — replace SL/TP on an open position by ticket. Same
+        // binding and "wrong chart, try another" rules as CLOSE: a
+        // ticket that no longer matches an open position here is not
+        // this chart's to act on, not a terminal failure.
+   {
+      ulong ticket = (ulong)StringToInteger(p[2]);
+      if(ticket == 0 || !PositionSelectByTicket(ticket) ||
+         PositionGetString(POSITION_SYMBOL) != _Symbol)
+      {
+         AckRedeliverable(id, "WRONG_POSITION");
+         return;
+      }
+      if(!ReserveCommand(id)) return;
+      if(!IsCommandAccount(login, server))
+      {
+         AckCommand(id, "MT5_ACCOUNT_REFUSED");
+         return;
+      }
+      double sl = StringToDouble(p[3]);
+      double tp = StringToDouble(p[4]);
+      ok = trade.PositionModify(ticket, sl, tp);
+   }
    uint code = trade.ResultRetcode();
    bool done = ok && (code == TRADE_RETCODE_DONE || code == TRADE_RETCODE_DONE_PARTIAL);
    if(code == TRADE_RETCODE_TIMEOUT || code == TRADE_RETCODE_PLACED)
@@ -894,8 +929,14 @@ void HandleCommand(string cmd)
       g_acks += "ACK=" + id + "|UNCERTAIN|0\n";
       return;
    }
-   string status = done ? (open ? "FILLED" : "CLOSED") : "REJECTED";
-   if(done && code == TRADE_RETCODE_DONE_PARTIAL) status = "PARTIAL";
+   string status;
+   if(modify)
+      status = done ? "MODIFIED" : "REJECTED";
+   else
+   {
+      status = done ? (open ? "FILLED" : "CLOSED") : "REJECTED";
+      if(done && code == TRADE_RETCODE_DONE_PARTIAL) status = "PARTIAL";
+   }
    AckCommand(id, status, trade.ResultPrice(), trade.ResultDeal());
    Print("ApexBridge: ", action, " ", id, " ", status, " (", code, ")");
 }
