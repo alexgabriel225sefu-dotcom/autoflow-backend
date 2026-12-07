@@ -107,7 +107,33 @@ def _currency_legs(symbol):
     return []
 
 
-def _news_exit_due(cfg, symbol):
+def _mt5_news_events(cfg, broker):
+    """The calendar events to guard against for THIS user, or None to mean
+    "use the module's own Forex Factory feed, unchanged" — the one piece of
+    logic shared by the entry guard and _news_exit_due below so they can
+    never disagree about which source is authoritative for a given user.
+
+    Only ever returns non-None (an actual list, possibly empty) when the
+    user opted into news_mt5_calendar AND the attached MT5 EA has reported
+    one; any other combination — cTrader, the toggle off, an old EA, no
+    calendar data for this symbol yet — defers to Forex Factory. Never
+    raises: broker.get_news_events() already fails soft to None, and a
+    broker without the method at all (cTrader) is simply skipped.
+    """
+    if not getattr(cfg, "NEWS_MT5_CALENDAR", False):
+        return None
+    if getattr(cfg, "BROKER_KIND", "ctrader") != "mt5":
+        return None
+    get_events = getattr(broker, "get_news_events", None)
+    if not callable(get_events):
+        return None
+    try:
+        return get_events()
+    except Exception:
+        return None
+
+
+def _news_exit_due(cfg, symbol, broker=None):
     """The high-impact release this OPEN position would be carried into, or None.
 
     The news guard only ever answered the entry question — "may I open into
@@ -122,8 +148,13 @@ def _news_exit_due(cfg, symbol):
       NEWS_FILTER    the client's own toggle. Somebody who turned the news
                      guard off has said what they want, and this is the same
                      guard acting one step later.
-      NEWS_EXIT_MIN  the operator's lead time, in minutes. 0 disables it
-                     entirely without a deploy.
+      NEWS_EXIT_MIN  the client's (or operator's default) lead time, in
+                     minutes. 0 disables it entirely without a deploy.
+
+    `broker`, when given, lets an MT5 user with news_mt5_calendar on read
+    their own EA's calendar instead of Forex Factory — see
+    _mt5_news_events(). Omit it (the default) to always use Forex Factory,
+    which is exactly the prior behaviour for every existing caller.
 
     Fail-open on absolutely everything else — a dead calendar, a symbol that
     parses to no currency, any exception at all. Spuriously flattening a live
@@ -138,7 +169,8 @@ def _news_exit_due(cfg, symbol):
         legs = _currency_legs(symbol)
         if not legs:
             return None
-        return news.next_high_impact(legs, lead)
+        events = _mt5_news_events(cfg, broker) if broker is not None else None
+        return news.next_high_impact(legs, lead, events=events)
     except Exception:
         return None
 
@@ -1389,14 +1421,28 @@ def _make_broker(user, user_id=None, ctid=None):
         TRAILING_STOP    = bool(user.get("trailing", True)),      # move SL behind price — ON by default
         BREAKEVEN_AT_R   = _setting_number(user, "breakeven_r", 1.0),   # move SL to entry at +1R
         NEWS_FILTER      = bool(user.get("news_filter", True)),
+        # Per-user override of the entry guard's ±window, in minutes —
+        # "how long before/after a high-impact release do I stand aside".
+        # Falls back to the operator's NEWS_WINDOW_MIN (news.window_min())
+        # when the client hasn't set one, same as every other knob here.
+        NEWS_LEAD_MIN    = _setting_number(user, "news_lead_min", news.window_min()),
         # How many minutes before a high-impact release an ALREADY-OPEN
-        # position is closed. Same warning as the EV block below: a key missing
-        # from this object is unreachable from inside the loop, so
-        # NEWS_EXIT_MIN in the environment would silently do nothing.
-        NEWS_EXIT_MIN    = float(getattr(_appcfg, "NEWS_EXIT_MIN", 15)),
+        # position is closed. Was operator-only (an env var); now a
+        # per-user override, named from the client's point of view (what
+        # pulls them OUT ahead of a release), with the operator's value as
+        # the default when unset. Same warning as the EV block below: a key
+        # missing from this object is unreachable from inside the loop.
+        NEWS_EXIT_MIN    = _setting_number(
+            user, "news_trail_min", getattr(_appcfg, "NEWS_EXIT_MIN", 15)),
         # Without this key the loop reads the module default and
         # NEWS_EXIT_SKIP_MANUAL in the environment does nothing.
         NEWS_EXIT_SKIP_MANUAL = getattr(_appcfg, "NEWS_EXIT_SKIP_MANUAL", False),
+        # MT5 users only: read the attached EA's own broker calendar
+        # (MT5Broker.get_news_events()) instead of the free Forex Factory
+        # feed. Falls back to Forex Factory whenever the EA hasn't reported
+        # one yet (old EA, or no calendar data for this symbol) — never
+        # fails open just because this toggle is on.
+        NEWS_MT5_CALENDAR = bool(user.get("news_mt5_calendar", False)),
         SESSION_FILTER   = list(user.get("session_filter") or []),  # [] = all sessions
         MAX_TRADES_DAY   = _setting_number(user, "max_trades_day", 10, integer=True),
         # Caps scaled with RISK_PER_TRADE above (2.5x risk) so the bot still
@@ -3969,7 +4015,7 @@ def _loop(user_id, alert_fn, gen=None):
                 # is due and this costs one cached lookup per open trade.
                 _news_due = []
                 for _np in _news_targets:
-                    _nev = _news_exit_due(cfg, _np.get("symbol") or symbol)
+                    _nev = _news_exit_due(cfg, _np.get("symbol") or symbol, broker)
                     if _nev:
                         _news_due.append((_np, _nev))
                 _news_user = user_store.load(user_id) if _news_due else None
@@ -4633,9 +4679,17 @@ def _loop(user_id, alert_fn, gen=None):
                 # every high-impact release. A 15-pip stop on 1m bars is exactly
                 # what NFP/CPI/FOMC destroys, so this guard was doing nothing
                 # precisely where it mattered most.
-                ev = news.high_impact_window(_currency_legs(symbol))
+                _news_events = _mt5_news_events(cfg, broker)
+                ev = news.high_impact_window(
+                    _currency_legs(symbol),
+                    window=getattr(cfg, "NEWS_LEAD_MIN", None),
+                    events=_news_events)
                 # LIVE only: a guard that cannot see the calendar is not a
-                # guard. Demo keeps the fail-open behaviour above.
+                # guard. Demo keeps the fail-open behaviour above. Checked
+                # against Forex Factory regardless of news_mt5_calendar —
+                # "never fail open on live" means a live account with its
+                # own EA calendar still will not enter if the operator's
+                # own feed is unreachable, not just when both agree.
                 _news_block = news.live_entry_block(live=_is_live_cfg(cfg))
                 if _news_block and not ev:
                     entry_ok = False

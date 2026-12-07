@@ -106,8 +106,10 @@
 //+------------------------------------------------------------------+
 #property copyright "Apex4Traders"
 #property link      "https://apex4traders.com"
-// v2.17 adds the MODIFY command (SL/TP amend by ticket).
-#property version   "2.17"
+// v2.17 added the MODIFY command (SL/TP amend by ticket, PR #243).
+// v2.18 adds BuildNewsEvents()/NEWS= below (wire-additive, this PR) on top
+// of that base — both carried forward together.
+#property version   "2.18"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -119,6 +121,8 @@ input int    SyncSeconds = 10;                                // Sync interval (
 input int    CandleCount = 210;                               // Candles sent to the bot
 input ENUM_TIMEFRAMES Timeframe = PERIOD_M5;                  // Must match bot TIMEFRAME
 input int    HistoryDays = 30;                                // Closed-trade history window sent each sync
+input int    NewsWindowHours = 4;                             // ±hours of high-impact calendar events reported
+input int    NewsMaxEvents   = 20;                            // Cap on NEWS= events per sync (bounded payload)
 
 CTrade  trade;
 string  g_acks = "";        // ACK lines queued for the next sync
@@ -310,6 +314,7 @@ void OnTimer()
            (string)_Digits + "\n";
    body += "TIMEFRAME=" + (string)(PeriodSeconds(Timeframe) / 60) + "\n";
    body += "LEVERAGE=" + (string)AccountInfoInteger(ACCOUNT_LEVERAGE) + "\n";
+   body += BuildNewsEvents();
 
    if(PositionSelect(_Symbol))
    {
@@ -657,6 +662,66 @@ string BuildDealHistory()
       }
    }
    return out;
+}
+
+//+------------------------------------------------------------------+
+//| High-impact calendar events for this symbol's two currency legs, |
+//| within ±NewsWindowHours, as one NEWS= line — see mt5_bridge.py's |
+//| parser and apex.news.from_mt5_events(). Purely additive: an      |
+//| older server that has never heard of NEWS= simply ignores an     |
+//| unrecognised field, exactly like every prior wire addition here. |
+//| Pending merge note: this and the MODIFY command (PR #243, EA     |
+//| v2.17) were developed on separate branches from the same v2.16   |
+//| base. Whichever merges second must bump #property version to    |
+//| "2.18" and carry BOTH additions — do not let one silently        |
+//| overwrite the other's wire field.                                |
+//+------------------------------------------------------------------+
+string BuildNewsEvents()
+{
+   // Best-effort currency-leg extraction from _Symbol — mirrors the
+   // server's own _currency_legs(), simplified to the one case that
+   // covers every pair this platform trades: a plain 6-letter FX
+   // symbol with no suffix. Anything else (an exotic broker suffix, a
+   // non-FX instrument) sends NO NEWS= line for this tick rather than
+   // guess a currency pair wrong — the same fail-open-to-"EA hasn't
+   // reported this" behaviour the server already expects from an
+   // older EA that has never sent this field at all.
+   string sym = _Symbol;
+   if(StringLen(sym) != 6) return("");
+   string leg1 = StringSubstr(sym, 0, 3);
+   string leg2 = StringSubstr(sym, 3, 3);
+
+   datetime now  = TimeCurrent();
+   datetime from = now - NewsWindowHours * 3600;
+   datetime to   = now + NewsWindowHours * 3600;
+
+   MqlCalendarValue values[];
+   // <= 0 covers both "no high-impact events in the window" (0, a real
+   // answer — still sends "NEWS=" below so the server knows this EA
+   // DID check) and "the terminal has no calendar data at all for this
+   // broker" (-1 on error). Those two cases are deliberately told apart
+   // server-side by whether this whole function is called every tick,
+   // not by this return value — see mt5_bridge.py's NEWS= parsing.
+   int total = CalendarValueHistory(values, from, to);
+   if(total < 0) return("");
+
+   string out2 = "";
+   int sent = 0;
+   for(int i = 0; i < total && sent < NewsMaxEvents; i++)
+   {
+      MqlCalendarEvent ev;
+      if(!CalendarEventById(values[i].event_id, ev)) continue;
+      if(ev.importance != CALENDAR_IMPORTANCE_HIGH) continue;
+      MqlCalendarCountry country;
+      if(!CalendarCountryById(ev.country_id, country)) continue;
+      string ccy = country.currency;
+      if(ccy != leg1 && ccy != leg2) continue;
+      double mins = (double)(values[i].time - now) / 60.0;
+      if(sent > 0) out2 += ";";
+      out2 += ccy + "|high|" + DoubleToString(mins, 1);
+      sent++;
+   }
+   return("NEWS=" + out2 + "\n");
 }
 
 //+------------------------------------------------------------------+
