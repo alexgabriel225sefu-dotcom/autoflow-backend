@@ -222,7 +222,7 @@ try:
     check("the EA reports its own server on every sync",
           'body += "SERVER=" + AccountInfoString(ACCOUNT_SERVER)' in ea_src)
     check("EA reports v2.16 — this round is wire-additive only",
-          '#property version   "2.18"' in ea_src)
+          '#property version   "2.19"' in ea_src)
 
     print("\n[2] the durable-queue append is idempotent on the command id")
     U2 = "r4-idempotent-append"

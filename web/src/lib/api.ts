@@ -456,6 +456,11 @@ export type Mt5Status = {
   mode: "demo" | "live" | "contest" | null;
   isCurrentBroker: boolean;
   canActivate: boolean;
+  /** The EA chart's own timeframe in minutes (its TIMEFRAME input), not the
+   *  strategy's chosen one. Null before any sync has reported it. A
+   *  mismatch against the chosen strategy's timeframe is refused outright
+   *  by MT5Broker.get_candles, so this is for warning before that happens. */
+  eaTimeframeMinutes: number | null;
 };
 
 /**

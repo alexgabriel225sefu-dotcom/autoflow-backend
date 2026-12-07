@@ -137,10 +137,11 @@ check("received_at is the sync time, not now", received_at <= before, (received_
 
 print("\n[8] BrokerCapability: MT5Broker reports exactly what it now implements")
 mt5_caps = capabilities_of(broker)
-for name in ("amend_sltp", "get_closed_deal_pnl", "min_units", "get_quote"):
+for name in ("amend_sltp", "get_closed_deal_pnl", "min_units", "get_quote",
+             "get_positions_pnl"):
     check(f"MT5Broker reports {name}", name in mt5_caps, mt5_caps)
 mt5_missing = missing_capabilities(broker)
-for name in ("get_positions_pnl", "close_position_by_id"):
+for name in ("close_position_by_id",):
     check(f"MT5Broker still reports {name} as missing (not this round's work)",
           name in mt5_missing, mt5_missing)
 
@@ -158,7 +159,7 @@ ea = (Path(__file__).resolve().parents[1] / "mt5" / "ApexBridge.mq5").read_text(
 print("\n[9] EA source carries the MODIFY command and the version bump "
       "(compiled .ex5 verification is NOT possible in this environment — "
       "no MetaEditor/MetaTrader available; flagged as a manual step)")
-check("version bumped to 2.18", '#property version   "2.18"' in ea)
+check("version bumped to 2.19", '#property version   "2.19"' in ea)
 check("HandleCommand recognizes MODIFY", 'action == "MODIFY"' in ea)
 check("MODIFY dispatches PositionModify", "trade.PositionModify(ticket, sl, tp)" in ea)
 check("a successful modify acks MODIFIED", '"MODIFIED"' in ea)

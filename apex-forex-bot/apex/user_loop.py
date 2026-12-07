@@ -1343,7 +1343,12 @@ def _make_broker(user, user_id=None, ctid=None):
     record_id = user.get("ctrader_account_id")
     record_missing = record_id is None or record_id == ""
     ct_account = "" if record_missing else record_id
-    if user_id and (not ct_token or record_missing):
+    # An MT5-active user (and no explicit ctid override — same guard the MT5
+    # branch below uses) never ends up on the cTrader branch, so this lookup
+    # was pure waste: an OAuth-connection fetch for a broker this call will
+    # not use, on every tick, for every MT5 client. Found in Codex's review.
+    mt5_active = user.get("broker_kind") == "mt5" and ctid is None
+    if user_id and not mt5_active and (not ct_token or record_missing):
         from apex.platform import ctrader_link as _link
         _conn = _link.get_ctrader_connection(user_id, ctid=ctid)
         if _conn:

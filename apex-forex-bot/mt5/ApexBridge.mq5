@@ -107,9 +107,10 @@
 #property copyright "Apex4Traders"
 #property link      "https://apex4traders.com"
 // v2.17 added the MODIFY command (SL/TP amend by ticket, PR #243).
-// v2.18 adds BuildNewsEvents()/NEWS= below (wire-additive, this PR) on top
-// of that base — both carried forward together.
-#property version   "2.18"
+// v2.18 added BuildNewsEvents()/NEWS= (PR #244).
+// v2.19 adds `profit` (POSITION_PROFIT) to the POSITION= line below — all
+// three wire additions carried forward together.
+#property version   "2.19"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -319,16 +320,24 @@ void OnTimer()
    if(PositionSelect(_Symbol))
    {
       string side = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? "BUY" : "SELL";
-      // ticket|side|lots|entry|sl|tp — v1 servers read only the first three
-      // fields after SECRET/SYMBOL and ignore the rest; sl/tp of 0 means
-      // "none set", same as an absent stop in the platform's own position
-      // rows (a stop that was never set is not reported as a number).
+      // ticket|side|lots|entry|sl|tp|profit — v1 servers read only the
+      // first three fields after SECRET/SYMBOL and ignore the rest; sl/tp
+      // of 0 means "none set", same as an absent stop in the platform's
+      // own position rows (a stop that was never set is not reported as a
+      // number). `profit` (added here) is POSITION_PROFIT — MT5's own
+      // unrealised P&L, already net of swap and commission, read fresh
+      // every sync so it never drifts the way a locally recomputed
+      // estimate from entry/current price does. Purely wire-additive: a
+      // pre-this-change server reads the first six fields exactly as
+      // before and never sees the seventh. Landed in v2.19, alongside the
+      // 2.17 (MODIFY) and 2.18 (NEWS=) additions above.
       body += "POSITION=" + (string)PositionGetInteger(POSITION_TICKET) + "|" +
               side + "|" +
               DoubleToString(PositionGetDouble(POSITION_VOLUME), 2) + "|" +
               DoubleToString(PositionGetDouble(POSITION_PRICE_OPEN), _Digits) + "|" +
               DoubleToString(PositionGetDouble(POSITION_SL), _Digits) + "|" +
-              DoubleToString(PositionGetDouble(POSITION_TP), _Digits) + "\n";
+              DoubleToString(PositionGetDouble(POSITION_TP), _Digits) + "|" +
+              DoubleToString(PositionGetDouble(POSITION_PROFIT), 2) + "\n";
    }
    else body += "POSITION=NONE\n";
 

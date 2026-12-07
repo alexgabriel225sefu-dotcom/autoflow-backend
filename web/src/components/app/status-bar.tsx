@@ -15,7 +15,7 @@ import {
   Ban, CircleDashed, CircleHelp, Clock, FlaskConical, Link2, Moon, Pause, Play,
   Plug, Radio, ShieldAlert, ShieldCheck, Square, type LucideIcon,
 } from "lucide-react";
-import type { AutomationState, CtraderStatus, Me } from "@/lib/api";
+import type { AutomationState, CtraderStatus, Me, Mt5Status } from "@/lib/api";
 import type { ApiResult } from "@/lib/api";
 
 type Tone = "long" | "short" | "accent" | "neutral";
@@ -55,13 +55,20 @@ function Unknown({ label, title }: { label: string; title: string }) {
 }
 
 export function StatusBar({
-  me, ct, auto,
+  me, ct, mt5, auto,
 }: {
   me: ApiResult<Me> | null;
   ct: ApiResult<CtraderStatus> | null;
+  mt5?: ApiResult<Mt5Status> | null;
   auto: ApiResult<AutomationState> | null;
 }) {
   const account = ct?.ok ? ct.data : null;
+  const mt5Data = mt5?.ok ? mt5.data : null;
+  // MT5 being the active broker is a fact the EA bridge reports, not a guess
+  // from account counts — this strip used to show the cTrader account (or
+  // "Not connected") even while a client's rule and every order were going
+  // through MT5, because it never asked mt5/status at all.
+  const mt5Active = mt5Data?.isCurrentBroker === true;
   // A result that arrived and said no is a third state, distinct from both
   // "we have an answer" and "we are still asking".
   const ctFailed = ct != null && !ct.ok;
@@ -81,8 +88,23 @@ export function StatusBar({
   return (
     <div className="statusbar" role="status" aria-label="Platform status">
       {/* Account. "Not connected" is a fact from the API, never a placeholder
-          shown while we wait. */}
-      {account === null ? (
+          shown while we wait. MT5, when it's the active broker, takes this
+          slot instead of cTrader — a client trading through MT5 should never
+          see a cTrader account number (or "Not connected") here while MT5 is
+          actually what their orders go through. */}
+      {mt5Active ? (
+        <Chip
+          href="/connect/mt5"
+          tone={mt5Data?.mode === "live" ? "short" : "long"}
+          live={mt5Data?.mode === "live"}
+          icon={mt5Data?.mode === "live" ? Radio : FlaskConical}
+          label={mt5Data?.mode === "live" ? "Live account" : "MT5 account"}
+          value={mt5Data?.connected ? "Connected" : "EA offline"}
+          title={mt5Data?.connected
+            ? undefined
+            : "The EA bridge has not synced recently — balance and positions may be stale"}
+        />
+      ) : account === null ? (
         ctFailed ? (
           <Unknown label="Account"
                    title="The platform could not read your broker link just now — this is not a statement that nothing is connected" />
