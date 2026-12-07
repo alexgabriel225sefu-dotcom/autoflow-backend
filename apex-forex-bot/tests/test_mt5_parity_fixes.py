@@ -158,7 +158,7 @@ ea = (Path(__file__).resolve().parents[1] / "mt5" / "ApexBridge.mq5").read_text(
 print("\n[9] EA source carries the MODIFY command and the version bump "
       "(compiled .ex5 verification is NOT possible in this environment — "
       "no MetaEditor/MetaTrader available; flagged as a manual step)")
-check("version bumped to 2.17", '#property version   "2.17"' in ea)
+check("version bumped to 2.18", '#property version   "2.18"' in ea)
 check("HandleCommand recognizes MODIFY", 'action == "MODIFY"' in ea)
 check("MODIFY dispatches PositionModify", "trade.PositionModify(ticket, sl, tp)" in ea)
 check("a successful modify acks MODIFIED", '"MODIFIED"' in ea)

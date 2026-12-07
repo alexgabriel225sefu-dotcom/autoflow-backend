@@ -88,6 +88,6 @@ ea = (Path(__file__).resolve().parents[1] / "mt5" / "ApexBridge.mq5").read_text(
 init = ea.split("int OnInit()", 1)[1].split("void OnDeinit", 1)[0]
 assert 'g_sessionId = NewSessionId();' in init and 'if(g_sessionId == "")' in init
 assert 'body += "SESSION=" + g_sessionId' in ea
-assert '#property version   "2.17"' in ea
+assert '#property version   "2.18"' in ea
 
 print("MT5 atomic session admission, takeover and in-flight fencing passed")

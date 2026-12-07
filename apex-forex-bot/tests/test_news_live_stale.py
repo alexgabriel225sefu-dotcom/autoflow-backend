@@ -82,7 +82,7 @@ try:
     print("\n3. The loop asks it for live entries, inside the news guard")
     with open(os.path.join(ROOT, "apex", "user_loop.py"), encoding="utf-8") as fh:
         SRC = fh.read()
-    i_guard = SRC.find("ev = news.high_impact_window(_currency_legs(symbol))")
+    i_guard = SRC.find("ev = news.high_impact_window(")
     i_live = SRC.find("news.live_entry_block(live=_is_live_cfg(cfg))")
     check("the loop calls live_entry_block", i_live > 0)
     check("...next to the news guard", i_guard > 0 and abs(i_live - i_guard) < 2500,

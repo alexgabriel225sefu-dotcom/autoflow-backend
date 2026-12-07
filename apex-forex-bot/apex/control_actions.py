@@ -35,6 +35,11 @@ _SETTABLE = {
     # decides whether the bot stands aside for releases — a client can want
     # the pause without the messages, or the messages without the pause.
     "news_alerts",
+    # Per-user overrides of the news guard's timing (minutes), and whether
+    # an MT5 client's own EA calendar is used instead of Forex Factory. See
+    # apex.user_loop._make_broker's NEWS_LEAD_MIN/NEWS_EXIT_MIN/
+    # NEWS_MT5_CALENDAR and apex.news.from_mt5_events.
+    "news_lead_min", "news_trail_min", "news_mt5_calendar",
     "atr_stops", "htf", "confirm", "maxpos", "copilot",
     # The three-way automation level (signals / approval / full). `copilot`
     # stays settable for anything that still speaks the old two-way boolean —
@@ -86,12 +91,14 @@ def _is_secret(field) -> bool:
 # which parse strings — they are typed here anyway so what is stored matches
 # what was meant.
 _BOOL_KEYS = {"autopilot", "paper", "trailing", "news_filter", "news_alerts",
-              "atr_stops", "htf", "copilot"}   # "paper" typed here only for legacy callers;
+              "atr_stops", "htf", "copilot", "news_mt5_calendar"}
+                                  # "paper" typed here only for legacy callers;
                                   # it is not in _SETTABLE, so MCP cannot set it
 _LIST_KEYS = {"autopilot_universe", "watchlist", "session_filter"}
 _INT_KEYS = {"min_confidence", "max_trades_day", "maxpos", "loss_streak"}
 _FLOAT_KEYS = {"risk", "sl_pips", "tp_pips", "leverage", "max_dd_pct",
-               "max_daily_loss_pct", "breakeven_r", "max_total_risk"}
+               "max_daily_loss_pct", "breakeven_r", "max_total_risk",
+               "news_lead_min", "news_trail_min"}
 # Keys whose VALUE is checked, not just its type. Passing these through untyped
 # is not harmless: every consumer downstream substitutes a default for a value
 # it does not recognise, so a rejected write here is the difference between the

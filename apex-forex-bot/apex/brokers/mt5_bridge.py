@@ -48,6 +48,9 @@ WIRE FORMAT (v2.14, 2026-12 — see mt5/ApexBridge.mq5's own version note):
     SPEC=contractSize|volMin|volStep|volMax|digits   SymbolInfo* for _Symbol
     TIMEFRAME=5                          minutes per candle the EA samples
     LEVERAGE=100                         AccountInfoInteger(ACCOUNT_LEVERAGE)
+    NEWS=currency|impact|minsToEvent;... high-impact-only, ±4h window, from a
+                                          2.18+ EA's own CalendarEvent* read —
+                                          see get_news_events()/news.from_mt5_events()
     POSITION=ticket|BUY|0.12|1.08400|sl|tp     or POSITION=NONE
     DEAL=posId|EURUSD|BUY|0.12|entry|exit|net|openTs|closeTs|swap|comm
                                          (repeated, one per recently closed
@@ -199,6 +202,14 @@ def _fresh_user_state() -> dict:
         # docstring in the EA: it resends its full history window each
         # time, so there is nothing here to merge or deduplicate.
         "deals": [],
+        # The EA's own high-impact calendar window from a 2.18+ EA's NEWS=
+        # line, or None until one arrives (old EA, or no CalendarEvent* data
+        # for this broker/symbol yet) — see news.from_mt5_events(). None is
+        # load-bearing: it is how MT5Broker.get_news_events() tells "this EA
+        # has never reported a calendar" (fall back to the free Forex
+        # Factory feed) apart from "it reported, and nothing is near" ([]),
+        # which is itself a valid, usable answer.
+        "news": None,
         "last_sync": 0.0,
         "commands": [],      # [{"id", "line"}]
         "acks": {},          # id -> (status, price)
@@ -1048,6 +1059,32 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
             except ValueError:
                 pass
 
+        # NEWS=ccy|impact|minsToEvent;ccy2|impact2|mins2;... — a 2.18+ EA's
+        # own high-impact-only, ±4h calendar read. Presence vs absence is
+        # the signal MT5Broker.get_news_events() needs: a pre-2.18 EA never
+        # sends this key at all (fields.get returns None, st["news"] stays
+        # whatever st.copy() carried, i.e. None on a fresh state), while a
+        # 2.18+ EA that genuinely found nothing sends the key with an empty
+        # value — "checked, nothing near" is itself a usable answer, not a
+        # reason to fall back to Forex Factory.
+        news_raw = fields.get("NEWS")
+        if news_raw is not None:
+            events = []
+            for news_rec in news_raw.split(";"):
+                news_rec = news_rec.strip()
+                if not news_rec:
+                    continue
+                p = news_rec.split("|")
+                if len(p) != 3:
+                    continue
+                try:
+                    events.append({"currency": p[0].strip().upper(),
+                                   "impact": p[1].strip().lower() or "high",
+                                   "mins_to_event": float(p[2])})
+                except (ValueError, TypeError):
+                    continue
+            st["news"] = events
+
         acknowledged = _parse_acks(acks)
         now = int(time.time())
         active_login = rec.get("mt5_active_login")
@@ -1378,6 +1415,33 @@ class MT5Broker:
         if not vol_min:
             return None
         return round(vol_min * _contract_size(st), 2) or None
+
+    def get_news_events(self):
+        """The EA's own current high-impact-calendar read, already
+        normalized to news.py's canonical event shape (via
+        news.from_mt5_events()), or None when this EA has never reported
+        one — a pre-2.18 EA, or no MqlCalendarEvent data for this broker
+        yet. None is load-bearing: the caller (the per-user news_mt5_calendar
+        guard in user_loop.py) falls back to the free Forex Factory feed
+        only on None, never on an empty list — a genuinely empty calendar
+        read is a real answer, not a reason to fall back.
+
+        Does not call self._fresh() / self._check_symbol(): a stale or
+        symbol-mismatched sync is a reason to distrust price/position reads,
+        not the calendar, which is account-wide rather than per-symbol and
+        is still useful to the guard even a few ticks old — the news guard
+        already tolerates exactly this kind of staleness from the Forex
+        Factory feed (fetched at most every 30 minutes)."""
+        try:
+            st = self._state()
+        except Exception as e:
+            print(f"[MT5:{self.user_id}] get_news_events unavailable: {e}")
+            return None
+        raw = st.get("news")
+        if raw is None:
+            return None
+        from apex import news
+        return news.from_mt5_events(raw, reference_ts=st.get("last_sync") or None)
 
     def get_candles(self, instrument=None, interval=None, limit=None, to_ts=None):
         self._fresh()
