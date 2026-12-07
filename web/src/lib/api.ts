@@ -885,12 +885,22 @@ export type PerformanceRead =
  *  the daily and equity series the server built from them. Amounts carry no
  *  currency (`currency` is null: it is not read). `unavailable` is never to be
  *  shown as "no trades". */
+/** Plain-language explanation of one closed trade — why it opened, what it
+ *  risked, and why it closed. Never a profit/performance claim: it describes
+ *  what happened and why, not how well it turned out. Any field can be null
+ *  on a trade the engine did not open, or one logged before this shipped. */
+export type TradeExplanation = {
+  headline: string; entry: string; exit: string | null; closeReasonCode: string | null;
+  risk: string | null; stops: string | null; reasoning: string | null;
+  signal: Record<string, unknown> | null;
+};
 export type TradeRow = {
   positionId: string | null; symbol: string | null; side: string | null; units: number | null;
   openedAt: number | null; closedAt: number; durationS: number | null;
   entry: number | null; exit: number | null; net: number | null;
   gross: number | null; swap: number | null; commission: number | null;
   strategyId: string | null; strategy: string | null;
+  explanation: TradeExplanation;
   slPips: number | null; tpPips: number | null; slPrice: number | null; tpPrice: number | null;
 };
 export type TradesRead =
