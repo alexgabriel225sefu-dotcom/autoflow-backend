@@ -102,6 +102,11 @@ export default function ConnectMt5Page() {
     }
   }
 
+  function eaTimeframeLabel(minutes: number) {
+    const known: Record<number, string> = { 15: "15m", 60: "1h", 240: "4h", 1440: "1d" };
+    return known[minutes] ?? `${minutes}m`;
+  }
+
   function syncedText(sec: number | null) {
     if (sec == null) return "never";
     if (sec < 5) return "just now";
@@ -171,8 +176,23 @@ export default function ConnectMt5Page() {
           ) : (
             <>
               <p>
-                <span className={data.connected ? "pill pill-ok" : "pill pill-warn"}>
-                  {data.connected ? "Connected" : "EA offline"}
+                {/* The EA holds a 90-second session lease
+                    (mt5_bridge.SESSION_LEASE_SECONDS) — restarting it (a
+                    terminal relaunch, a VPS reboot, re-attaching the
+                    script) always produces a short gap where the bridge
+                    reports disconnected while the new session re-claims
+                    the lease. That gap read as "EA offline" exactly like a
+                    bridge that has been dead for hours, which is the wrong
+                    message right after a restart: nothing is actually
+                    wrong, it just takes a few seconds. Only the recent-sync
+                    case gets the softer wording; a long-stale sync still
+                    reads as offline. */}
+                <span className={data.connected ? "pill pill-ok"
+                  : data.lastSyncAgoSec != null && data.lastSyncAgoSec < 90 ? "pill pill-accent"
+                  : "pill pill-warn"}>
+                  {data.connected ? "Connected"
+                    : data.lastSyncAgoSec != null && data.lastSyncAgoSec < 90
+                      ? "Reconnecting…" : "EA offline"}
                 </span>{" "}
                 {data.mode ? (
                   <span className="pill pill-accent">{data.mode.toUpperCase()}</span>
@@ -182,10 +202,53 @@ export default function ConnectMt5Page() {
                 {data.isCurrentBroker
                   ? "MT5 is your active broker."
                   : "MT5 is linked, but cTrader is still your active broker."}
+                {/* A linked-but-inactive account used to require scrolling
+                    down to Step 3 to find Activate at all — and Step 3 only
+                    renders while the onboarding steps are shown, which a
+                    returning client who already has a secret may not
+                    re-read. Surface the action right next to the status
+                    itself, independent of whether a secret is currently on
+                    screen; it's a no-op (disabled) until canActivate. */}
+                {!data.isCurrentBroker ? (
+                  <>
+                    {" "}
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => void activate()}
+                      disabled={busy !== null || !canActivate}
+                      title={canActivate ? undefined : "Needs a verified demo-mode sync from the EA first"}
+                    >
+                      {busy === "activate" ? "Activating…" : "Activate MT5"}
+                    </button>
+                  </>
+                ) : null}
               </p>
               <p className="muted" style={{ marginTop: ".4rem" }}>
                 Last synced {syncedText(data.lastSyncAgoSec)}.
+                {!data.connected && data.lastSyncAgoSec != null && data.lastSyncAgoSec < 90
+                  ? " Restarting the EA can take up to 90 seconds to reconnect — this is expected, not an error."
+                  : ""}
+                {data.eaTimeframeMinutes != null
+                  ? ` Chart timeframe: ${eaTimeframeLabel(data.eaTimeframeMinutes)}.`
+                  : ""}
               </p>
+              {/* The EA's TIMEFRAME input defaults to M5
+                  (mt5/ApexBridge.mq5), independent of whatever timeframe a
+                  client's strategy picks in the Trade wizard — nothing
+                  used to tell them the two can disagree, and
+                  MT5Broker.get_candles refuses outright when they do.
+                  Surfacing it here, not just on the Trade page, catches a
+                  client who installs the EA before ever opening the
+                  wizard. */}
+              {data.eaTimeframeMinutes === 5 ? (
+                <p className="muted" style={{ marginTop: ".4rem", fontSize: ".82rem" }}>
+                  Your EA chart is on the default M5 timeframe. If the
+                  strategy you run through Trade uses a different one,
+                  update the chart (or the EA&rsquo;s TIMEFRAME input) to match —
+                  otherwise it cannot read candles for that strategy.
+                </p>
+              ) : null}
             </>
           )
         ) : null}

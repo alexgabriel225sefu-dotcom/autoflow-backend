@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type {
-  CtraderStatus, Execution, MinLot, MinLotRead, RiskPreview, RiskPreviewRead, StrategyPreset,
+  CtraderStatus, Execution, MinLot, MinLotRead, Mt5Status, RiskPreview, RiskPreviewRead,
+  StrategyPreset,
 } from "@/lib/api";
 import {
-  atrDefaults, EMPTY_CHOICE, minLotNotice, minLotPath, missingChoices, riskAmounts,
-  riskPreviewPath, riskPreviewView, ROW_LIMIT, stopNotice,
+  accountAction, atrDefaults, EMPTY_CHOICE, minLotNotice, minLotPath, missingChoices,
+  mt5TimeframeWarning, riskAmounts, riskPreviewPath, riskPreviewView, ROW_LIMIT, stopNotice,
   setupPayload, startState, SYMBOLS, symbolView, tradeBody, type TradeChoice,
 } from "./trade-model";
 
@@ -468,5 +469,57 @@ describe("saying where the stop came from", () => {
     expect(setupPayload(chosen, { stopSource: "client" }).stopSource).toBe("client");
     const rest = Object.fromEntries(Object.entries(dflt).filter(([key]) => key !== "stopSource"));
     expect(rest).toEqual(plain);
+  });
+});
+
+describe("accountAction, when MT5 is the active broker", () => {
+  const mt5 = (over: Partial<Mt5Status> = {}): Mt5Status => ({
+    status: "ok", provider: "mt5", linked: true, connected: true,
+    lastSyncAgoSec: 2, mode: "demo", isCurrentBroker: true, canActivate: false,
+    eaTimeframeMinutes: null, ...over,
+  });
+
+  it("never looks at cTrader's account list — demo starts straight from MT5", () => {
+    const result = accountAction("demo", {
+      status: { connected: false, accounts: [], selected: null, liveAllowed: false },
+      execution: exec({ canAutomate: false }),
+      mt5: mt5(),
+    });
+    expect(result.kind).toBe("demo");
+  });
+
+  it("says the EA is offline rather than asking to connect cTrader", () => {
+    const result = accountAction("demo", {
+      status: null, execution: null, mt5: mt5({ connected: false }),
+    });
+    expect(result.label).toBe("EA offline");
+    expect(result.kind === "live_closed" ? result.href : null).toBe("/connect/mt5");
+  });
+
+  it("a plain cTrader user (no MT5 active) is unaffected by the mt5 field", () => {
+    const result = accountAction("demo", {
+      status: status({}), execution: exec({ canAutomate: false }),
+      mt5: mt5({ isCurrentBroker: false }),
+    });
+    expect(result.kind).toBe("demo");
+    expect(result.kind === "demo" ? result.accountId : null).toBe("7");
+  });
+});
+
+describe("mt5TimeframeWarning", () => {
+  it("is null before any EA sync has reported a timeframe", () => {
+    expect(mt5TimeframeWarning("1h", null)).toBeNull();
+  });
+  it("is null when the chosen timeframe matches the EA's chart", () => {
+    expect(mt5TimeframeWarning("1h", 60)).toBeNull();
+  });
+  it("warns, naming both timeframes, on a mismatch", () => {
+    const warning = mt5TimeframeWarning("15m", 5);
+    expect(warning).toContain("15m");
+    expect(warning).not.toBeNull();
+  });
+  it("falls back to a plain minute label for a timeframe outside the known set", () => {
+    const warning = mt5TimeframeWarning("1h", 30);
+    expect(warning).toContain("30m");
   });
 });

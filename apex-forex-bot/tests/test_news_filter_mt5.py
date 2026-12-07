@@ -224,7 +224,7 @@ check("it is called from the sync body", "body += BuildNewsEvents();" in ea)
 check("it filters to high-impact only",
       "ev.importance != CALENDAR_IMPORTANCE_HIGH" in ea)
 check("the version is 2.18 — this merge reconciling with PR #243's 2.17",
-      '#property version   "2.18"' in ea)
+      '#property version   "2.19"' in ea)
 check("the MODIFY command from PR #243 is still present",
       "MODIFY" in ea)
 

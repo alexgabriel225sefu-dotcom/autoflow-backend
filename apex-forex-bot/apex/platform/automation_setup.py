@@ -336,7 +336,31 @@ def _bind(user_id, intent):
     Selecting records a choice. It does not start a loop. A live account is
     still subject to `ctrader_link.live_allowed`, which refuses the select
     when the flag is off — this function does not override that.
+
+    MT5-ACTIVE USERS NEVER REACH THE CTRADER LOOKUP BELOW
+
+    This used to call `ctrader_link.public_status` unconditionally, which
+    raises NOT_CONNECTED for any user with no cTrader account linked at
+    all — exactly the normal case for an MT5-only client. The wizard's
+    Start button would then refuse every MT5 user outright. The rule must
+    bind to the account the loop will actually trade through
+    (`user_loop._make_broker` reads `broker_kind`, not what this function
+    returns, to decide the broker — but the rule's own `accountId` field,
+    and the "no matching account"/"live not open" checks below, must agree
+    with it). `intent == "live"` is unreachable for MT5 here: `submit()`
+    refuses a live body before calling this function at all, since MT5 has
+    no live-activation path (`mt5_link.activate` only ever verifies DEMO).
     """
+    from apex import user_store as _ustore
+    from apex.platform import mt5_link as _mt5
+    if _mt5.broker_kind(user_id) == "mt5":
+        login = (_ustore.load(str(user_id)).get("mt5_active_login") or "")
+        if not login:
+            raise _auto.AutomationRefused(
+                "NOT_CONNECTED",
+                "MT5 is your active broker, but no account login has been "
+                "verified yet — resync the EA and activate MT5 again.")
+        return str(login)
     from apex.platform import ctrader_link as _link
     st = _link.public_status(user_id) or {}
     if not st.get("connected"):

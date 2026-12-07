@@ -221,7 +221,7 @@ def public_status(user_id: str) -> dict:
         return {"status": "ok", "provider": PROVIDER, "linked": False,
                 "connected": False, "lastSyncAgoSec": None, "mode": None,
                 "isCurrentBroker": broker_kind(user_id) == "mt5",
-                "canActivate": False}
+                "canActivate": False, "eaTimeframeMinutes": None}
     st = mt5_bridge._by_user.get(user_id)
     last_sync = st["last_sync"] if st else 0.0
     ago = (time.time() - last_sync) if last_sync else None
@@ -238,4 +238,11 @@ def public_status(user_id: str) -> dict:
         # click it and discover why it failed. Only "demo" is activatable —
         # live/contest are refused server-side now, not just in the UI.
         "canActivate": (bool(mt5_bridge.demo_login(user_id)) and not automation_running),
+        # The EA chart's own timeframe (M5 default, set by the EA's own
+        # TIMEFRAME input), not the strategy's chosen one. A mismatch here
+        # (e.g. a 15m strategy against an EA still attached to its M5
+        # default) is not a cosmetic detail — MT5Broker.get_candles refuses
+        # outright on it (see its own comment), so showing it early, next
+        # to the account, is a warning instead of a failed Start.
+        "eaTimeframeMinutes": mt5_bridge.timeframe_minutes(user_id),
     }

@@ -175,7 +175,8 @@ try:
     check("get_price is the midpoint", abs(bc.get_price() - 1.085060) < 1e-6, bc.get_price())
     check("position_reported (v1 EA shape)",
           bc.position_reported() == {"ticket": None, "side": "BUY", "lots": 0.10,
-                                     "entry": 1.08400, "sl": None, "tp": None})
+                                     "entry": 1.08400, "sl": None, "tp": None,
+                                     "profit": None})
     check("is_connected is true right after a sync", bc.is_connected())
     candles = bc.get_candles(limit=5)
     check("get_candles returns the trailing window", len(candles) == 5, len(candles))
@@ -189,7 +190,7 @@ try:
     pos = bc.position_reported()
     check("v2 ticket/sl/tp parsed",
           pos == {"ticket": "555", "side": "SELL", "lots": 0.20, "entry": 1.09000,
-                  "sl": 1.09500, "tp": 1.08000}, pos)
+                  "sl": 1.09500, "tp": 1.08000, "profit": None}, pos)
     positions = bc.get_all_positions()
     check("get_all_positions has exactly the open position", len(positions) == 1, positions)
     check("units are lots * 100_000", positions[0]["units"] == 20_000.0, positions[0])

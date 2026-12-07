@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 
 const reads: { path: string | null; interval: number }[] = [];
 let dealsFailure = false;
+let mt5Active = false;
 
 vi.mock("@/lib/api", () => ({
   api: vi.fn(async () => ({ ok: true, data: { status: "FILLED", sentence: "Position closed." } })),
@@ -11,9 +12,20 @@ vi.mock("@/lib/api", () => ({
 vi.mock("@/lib/use-api", () => ({
   useRead: (path: string | null, interval = 0) => {
     reads.push({ path, interval });
+    if (path === "mt5/status") return {
+      result: { ok: true, data: {
+        status: "ok", provider: "mt5", linked: mt5Active, connected: mt5Active,
+        lastSyncAgoSec: mt5Active ? 2 : null, mode: mt5Active ? "demo" : null,
+        isCurrentBroker: mt5Active, canActivate: false, eaTimeframeMinutes: null,
+      } }, loading: false, lastSync: Date.now(), reload: vi.fn(),
+    };
+    if (path === "ctrader/status") return {
+      result: { ok: true, data: { connected: false, accounts: [], selected: null } },
+      loading: false, lastSync: Date.now(), reload: vi.fn(),
+    };
     if (path === "positions") return {
       result: { ok: true, data: {
-        connected: true, status: "ok", accountId: 501, mode: "demo",
+        connected: true, status: "ok", accountId: mt5Active ? "mt5" : 501, mode: "demo",
         positions: [{
           symbol: "EURUSD", side: "BUY", units: 1000, entryPrice: 1.1,
           currentPrice: 1.101, stopLoss: null, takeProfit: null,
@@ -87,5 +99,25 @@ describe("positions read", () => {
     expect(screen.getByText("DEALS_UNAVAILABLE")).toBeDefined();
     expect(screen.getByText("the broker did not return deal history")).toBeDefined();
     dealsFailure = false;
+  });
+
+  it("reads the active broker's own positions path when MT5 is active, "
+     + "even with zero cTrader accounts linked", () => {
+    reads.length = 0;
+    dealsFailure = false;
+    mt5Active = true;
+    render(<PositionsPage />);
+    // The bug this replaces: the page used to branch on cTrader account
+    // COUNT, so an MT5-active client with no cTrader accounts fell through
+    // to the generic "positions" path anyway by accident — same path, but
+    // for the wrong reason, and a client who still had a stale cTrader
+    // account on file would have been shown THAT broker's data instead.
+    // Asserting the read happened at all, plus the MT5 title, proves this
+    // page now chose it because MT5 is active, not by cTrader-account-count
+    // coincidence.
+    expect(reads.some((r) => r.path === "mt5/status")).toBe(true);
+    expect(reads.some((r) => r.path === "positions" && r.interval === 20_000)).toBe(true);
+    expect(screen.getByText(/MT5 · Demo/)).toBeDefined();
+    mt5Active = false;
   });
 });

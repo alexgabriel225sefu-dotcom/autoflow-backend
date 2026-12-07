@@ -1,5 +1,5 @@
 import type {
-  BrokerSymbol, CtraderStatus, Execution, MinLotRead, RiskPreviewRead, RuleDoc,
+  BrokerSymbol, CtraderStatus, Execution, MinLotRead, Mt5Status, RiskPreviewRead, RuleDoc,
   StrategyPreset, SymbolsRead,
 } from "@/lib/api";
 import { BLANK, toDoc } from "@/components/app/rule-form";
@@ -114,6 +114,34 @@ export type CustomMethod = {
 };
 
 export const TIMEFRAME_CHOICES = ["15m", "1h", "4h", "1d"] as const;
+
+/** Minutes per timeframe choice, the same mapping the MT5 bridge's own
+ *  `_interval_minutes` uses server-side — kept here so the wizard can warn
+ *  about a mismatch with the EA's chart before Start, instead of only
+ *  finding out from a refused candle read after it. */
+const TIMEFRAME_MINUTES: Record<string, number> = {
+  "15m": 15, "1h": 60, "4h": 240, "1d": 1440,
+};
+
+/**
+ * The warning to show when the chosen timeframe does not match the MT5 EA
+ * chart's own timeframe, or null when they agree or there's nothing to
+ * compare yet (no EA sync, or not an MT5 account at all).
+ */
+export function mt5TimeframeWarning(
+  timeframe: string, eaTimeframeMinutes: number | null | undefined,
+): string | null {
+  if (eaTimeframeMinutes == null) return null;
+  const chosen = TIMEFRAME_MINUTES[timeframe];
+  if (chosen == null || chosen === eaTimeframeMinutes) return null;
+  const eaLabel = Object.entries(TIMEFRAME_MINUTES)
+    .find(([, m]) => m === eaTimeframeMinutes)?.[0]
+    ?? `${eaTimeframeMinutes}m`;
+  return `Your MT5 chart is set to ${eaLabel}, but this strategy runs on `
+    + `${timeframe}. Change the EA's TIMEFRAME input to ${timeframe} (or `
+    + `attach it to a ${timeframe} chart) — candles will not read `
+    + `otherwise.`;
+}
 
 /** Risk per trade, as quick picks. Anything else is typed. */
 export const RISK_PICKS = ["0.25", "0.5", "1"] as const;
@@ -497,8 +525,27 @@ export function setupPayload(
  */
 export function accountAction(
   intent: TradeChoice["account"],
-  input: { status: CtraderStatus | null; execution: Execution | null },
+  input: { status: CtraderStatus | null; execution: Execution | null; mt5?: Mt5Status | null },
 ): StartState {
+  // MT5, when it's this user's active broker, is checked FIRST and
+  // exclusively — never cTrader's account list. A client whose rule and
+  // every order go through MT5 must never be told to "Connect cTrader" (or
+  // shown a stale cTrader account number) just because this wizard asked
+  // the wrong broker's status. Live is not reachable here: MT5 has no
+  // live-activation path on this deployment (`mt5_link.activate` only ever
+  // verifies DEMO), so an MT5-active user choosing "live" falls through to
+  // the ordinary live_closed branch below, same message as any other
+  // account — this file does not special-case that refusal.
+  if (input.mt5?.isCurrentBroker && intent === "demo") {
+    if (!input.mt5.connected) {
+      return { kind: "live_closed", label: "EA offline", href: "/connect/mt5",
+               reason: "MT5 is your active broker, but the EA bridge hasn't "
+                 + "synced recently. Make sure MetaTrader is running with "
+                 + "Algo Trading enabled, then come back here." };
+    }
+    return { kind: "demo", label: "Start on demo", reason: null,
+             accountId: input.mt5.mode === "live" ? "MT5" : "MT5 demo" };
+  }
   if (intent === "demo") {
     const demo = input.status?.accounts?.find((a) => a.mode === "demo");
     if (!input.status?.connected || !demo) {

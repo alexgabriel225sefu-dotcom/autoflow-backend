@@ -93,6 +93,7 @@ so mt5_link.activate() and place_order() both refuse (MODE_UNVERIFIED /
 MT5_ACCOUNT_REFUSED) until it upgrades, rather than binding a command to
 the login alone.
 """
+import math
 import re
 import hashlib
 import json
@@ -675,6 +676,16 @@ def account_mode(user_id: str):
     return st["mode"] if st else None
 
 
+def timeframe_minutes(user_id):
+    """The EA chart's own timeframe in minutes, as last synced, or None
+    before any sync has reported one. Lets a caller warn when a client's
+    chosen strategy timeframe does not match what the EA is actually
+    attached to (get_candles above refuses the mismatch outright; this is
+    the same fact, surfaced early enough to warn instead of fail)."""
+    st = _by_user.get(str(user_id))
+    return st.get("timeframe_min") if st else None
+
+
 def demo_login(user_id):
     state = _by_user.get(str(user_id))
     if (state and state.get("generation") == user_store.load(user_id).get("mt5_generation")
@@ -999,16 +1010,22 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                 side, lots_s, entry_s = p[1], p[2], p[3]
                 sl = float(p[4]) if len(p) > 4 and p[4] else 0.0
                 tp = float(p[5]) if len(p) > 5 and p[5] else 0.0
+                # POSITION_PROFIT — MT5's own unrealised P&L, already net of
+                # swap and commission. Absent on a pre-this-field EA
+                # (len(p) <= 6); None there, never guessed as zero — see
+                # MT5Broker.get_positions_pnl().
+                profit = float(p[6]) if len(p) > 6 and p[6] else None
             else:
                 ticket = None
                 side = p[0] if p else ""
                 lots_s = p[1] if len(p) > 1 else "0"
                 entry_s = p[2] if len(p) > 2 else "0"
                 sl = tp = 0.0
+                profit = None
             st["position"] = {
                 "ticket": ticket, "side": side,
                 "lots": float(lots_s or 0), "entry": float(entry_s or 0),
-                "sl": sl or None, "tp": tp or None,
+                "sl": sl or None, "tp": tp or None, "profit": profit,
             }
         if candles:
             st["candles"] = candles
@@ -1506,6 +1523,27 @@ class MT5Broker:
             "positionId": pos.get("ticket"),
         }]
 
+    def get_positions_pnl(self):
+        """MT5's own per-position unrealized P&L (already net of swap and
+        commission, since POSITION_PROFIT nets them), read from the EA's own
+        POSITION= line — mirrors CtraderBroker.get_positions_pnl's contract:
+        {positionId(str): net_pnl_float}, and omits a position whose profit
+        this EA build hasn't reported yet (a pre-2.19 EA) rather than
+        guessing it as zero.
+        """
+        if cfg.PAPER_TRADING:
+            return {}
+        self._fresh()
+        st = self._state()
+        pos = st["position"]
+        if not pos:
+            return {}
+        ticket = pos.get("ticket")
+        profit = pos.get("profit")
+        if ticket is None or profit is None:
+            return {}
+        return {str(ticket): float(profit)}
+
     def get_open_position(self, instrument=None):
         """The open position for `instrument`, or None when flat there.
 
@@ -1835,7 +1873,19 @@ class MT5Broker:
                 line = f"{cmd_id}|CLOSE|{ticket}|{login}|{server}|{expires_at}"
             else:
                 vol_min = st.get("vol_min")
-                lots = max(0.01, round(units / _contract_size(st), 2))
+                # Floor, never round-to-nearest: the risk this size carries
+                # was already computed and approved (floor_risk_ok/_at in
+                # apex/forex.py) against the UNROUNDED units figure, so any
+                # rounding that goes UP, even by half a cent of lot size,
+                # can push the real order past the risk that was approved
+                # for it. A 1% target on a $1,701 balance with a 10-pip stop
+                # computed 0.197 lots (~$17 of risk); round()-to-nearest
+                # gave 0.2 lots, which that stop and pip value puts at about
+                # $20 of risk — 18% over target on every single trade this
+                # sizing produced, silently. Flooring to the 0.01-lot grid
+                # this platform already sizes in means the broker-executed
+                # risk is always at or under the target, never over it.
+                lots = max(0.01, math.floor(units / _contract_size(st) * 100) / 100)
                 # Reject rather than let the EA round UP past what was
                 # approved. The EA's own NormalizeLots() clamps up to the
                 # broker's REAL minimum, which can be well above the 0.01
