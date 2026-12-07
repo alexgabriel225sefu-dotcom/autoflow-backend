@@ -79,12 +79,23 @@ function Detail({ t }: { t: TradeRow }) {
     ["Gross", money(t.gross)], ["Swap", money(t.swap)], ["Commission", money(t.commission)],
     ["Net", money(t.net)], ["Strategy", t.strategy ?? "not opened by the platform"],
   ];
+  const ex = t.explanation;
   return (
-    <dl className="grid grid-3" data-testid="trade-detail">
-      {rows.map(([k, v]) => (
-        <div className="stat" key={k}><dt className="stat-k">{k}</dt><dd className="stat-v">{v}</dd></div>
-      ))}
-    </dl>
+    <>
+      <dl className="grid grid-3" data-testid="trade-detail">
+        {rows.map(([k, v]) => (
+          <div className="stat" key={k}><dt className="stat-k">{k}</dt><dd className="stat-v">{v}</dd></div>
+        ))}
+      </dl>
+      {ex?.headline ? (
+        <div data-testid="trade-explanation" style={{ marginTop: "var(--sp-2)" }}>
+          <p>{ex.headline}</p>
+          {ex.risk ? <p className="muted" style={{ fontSize: ".85rem" }}>{ex.risk}</p> : null}
+          {ex.stops ? <p className="muted" style={{ fontSize: ".85rem" }}>{ex.stops}</p> : null}
+          {ex.reasoning ? <p className="muted" style={{ fontSize: ".85rem" }}>{ex.reasoning}</p> : null}
+        </div>
+      ) : null}
+    </>
   );
 }
 
