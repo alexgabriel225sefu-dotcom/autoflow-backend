@@ -6,7 +6,7 @@ import { ErrorNotice, ReadPanel, Spinner, StatusPill } from "@/components/app/st
 import { DataTable, Num, Side, When } from "@/components/app/table";
 import { CurrencyTicker } from "@/components/app/currency-ticker";
 import { PositionDetail } from "@/components/app/position-detail";
-import type { ClosedTrade, CtraderStatus, DealsRead, Position, PositionsRead } from "@/lib/api";
+import type { ClosedTrade, CtraderStatus, DealsRead, Mt5Status, Position, PositionsRead } from "@/lib/api";
 
 /** cTrader has used both second and millisecond epochs across read paths.
  * Reject dates outside the lifetime of the product instead of showing a
@@ -142,7 +142,17 @@ function PositionBook({ path, title }: { path: string; title?: string }) {
 }
 
 export default function PositionsPage() {
+  const mt5 = useRead<Mt5Status>("mt5/status", 60_000);
   const ct = useRead<CtraderStatus>("ctrader/status", 60_000);
+  // MT5 is the active broker whenever it reports so — always check this
+  // first, regardless of how many cTrader accounts are linked. A client who
+  // switched to MT5 can still have stale/historical cTrader links, and this
+  // page must follow the broker that's actually trading, not whichever
+  // provider happens to have the most accounts on file.
+  if (mt5.result?.ok && mt5.result.data.isCurrentBroker) {
+    const m = mt5.result.data;
+    return <PositionBook path="positions" title={`MT5 · ${m.mode === "live" ? "Live" : m.mode === "demo" ? "Demo" : "Account"}`} />;
+  }
   const accounts = ct.result?.ok && Array.isArray(ct.result.data.accounts)
     ? ct.result.data.accounts : [];
   if (accounts.length) {

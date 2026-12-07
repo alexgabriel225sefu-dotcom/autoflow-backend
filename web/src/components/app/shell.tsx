@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { ClipboardList, LogOut, MoreHorizontal, OctagonAlert, User, X } from "lucide-react";
 import { BrandLockup, BrandMark } from "@/components/brand/logo";
 import { createClient } from "@/lib/supabase/client";
-import { type AutomationState, type CtraderStatus, type Me, type NotificationPage } from "@/lib/api";
+import { type AutomationState, type CtraderStatus, type Me, type Mt5Status, type NotificationPage } from "@/lib/api";
 import { useRead } from "@/lib/use-api";
 import { isActive, NAV, PRIMARY, titleFor } from "./nav";
 import { StatusBar } from "./status-bar";
@@ -38,6 +38,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   // each spend a request on one account record. `accounts` is the same
   // payload and stays in the invalidation list.
   const ct = useRead<CtraderStatus>("ctrader/status", 60_000);
+  const mt5 = useRead<Mt5Status>("mt5/status", 60_000);
   const auto = useRead<AutomationState>("automation", 30_000);
   const notes = useRead<NotificationPage>("notifications?limit=1", 60_000);
 
@@ -157,7 +158,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               phone, so the top bar does not carry a second copy of it. */}
         </header>
 
-        <StatusBar me={me.result} ct={ct.result} auto={auto.result} />
+        <StatusBar me={me.result} ct={ct.result} mt5={mt5.result} auto={auto.result} />
 
         {me.result?.ok && me.result.data.user.emailVerified === false ? (
           <div className="notice notice-warn" role="status">

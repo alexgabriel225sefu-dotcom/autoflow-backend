@@ -36,6 +36,7 @@ import math
 import time
 
 from apex import forex
+from apex.platform import explain as _explain
 from apex.platform import performance_read as _pr
 from apex.platform import pnl_series
 
@@ -82,6 +83,17 @@ def _trade(deal, journal_by_pos):
     sl_pips, tp_pips = _num(j.get("slPips")), _num(j.get("tpPips"))
     sl, tp = _levels(deal.get("side"), deal.get("entry"), sl_pips, tp_pips,
                      deal.get("symbol"))
+    strategy_label = _pr._label(sid) if sid else None
+    # Explain from the JOURNAL's own decision fields (regime, confidence,
+    # entry reasoning/risk, close reason) plus the two values the broker's
+    # deal is more authoritative about than the journal (side, and the
+    # already-resolved strategy label/pips above) — never from netPnl/gross,
+    # which explain_trade() deliberately never reads.
+    explanation = _explain.explain_trade({
+        **j, "side": deal.get("side") or j.get("side"),
+        "strategy": strategy_label, "strategyId": sid,
+        "slPips": sl_pips, "tpPips": tp_pips,
+    })
     return {
         "positionId": pid,
         "symbol": deal.get("symbol"),
@@ -97,7 +109,8 @@ def _trade(deal, journal_by_pos):
         "swap": deal.get("swap"),
         "commission": deal.get("commission"),
         "strategyId": sid,
-        "strategy": _pr._label(sid) if sid else None,
+        "strategy": strategy_label,
+        "explanation": explanation,
         "slPips": sl_pips, "tpPips": tp_pips,
         "slPrice": sl, "tpPrice": tp,
     }

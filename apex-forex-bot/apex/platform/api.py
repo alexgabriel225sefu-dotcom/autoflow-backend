@@ -918,6 +918,17 @@ def _dispatch(method, route, headers, body, query=None):
             p.user_id, symbol=q.get("symbol"), timeframe=q.get("timeframe"),
             risk_percent=q.get("riskPercent")))
 
+    if route == "broker/capabilities" and method == "GET":
+        # Which optional broker features (amend_sltp/trailing-stop,
+        # get_closed_deal_pnl, min_units, get_quote, get_positions_pnl,
+        # close_position_by_id) the account's currently active broker
+        # actually implements — read-only introspection, no broker
+        # budget spent (this never asks the broker anything, only the
+        # adapter object), so it is safe to call on every page load the
+        # same way `accounts` is.
+        p = _authenticate(headers)
+        return _ok(_read.capabilities(p.user_id))
+
     if route in ("positions", "orders") and method == "GET":
         p = _authenticate(headers)
         fn = _read.positions if route == "positions" else _read.orders
@@ -1008,6 +1019,36 @@ def _dispatch(method, route, headers, body, query=None):
         # validates risk and starts only when the account and the live gate
         # allow it. A closed gate answers 200 with executed false — it is a
         # state, not a malformed body — and does not call start.
+        if action == "setup/risk-preview" and method == "GET":
+            # A read-only preview of what a Setup-wizard rule WOULD risk —
+            # per-trade risk, worst-case simultaneous exposure, the daily
+            # loss cap, and the estimated size, against the account's real
+            # balance. Never places an order and stores nothing.
+            p = _authenticate(headers)
+            _spend_broker_read(p.user_id)
+            q = query or {}
+            syms = [s.strip() for s in str(q.get("symbols") or "").split(",") if s.strip()]
+            stop_source = q.get("stopSource") or "default"
+            setup_body = {
+                "symbols": syms, "timeframe": q.get("timeframe"),
+                "account": q.get("account"),
+                "riskPercent": _num(q.get("riskPercent"), "riskPercent"),
+                "maxDailyLossPercent": _num(q.get("maxDailyLossPercent"),
+                                            "maxDailyLossPercent"),
+                "maxOpenPositions": (int(_num(q.get("maxOpenPositions"),
+                                              "maxOpenPositions"))
+                                     if q.get("maxOpenPositions") is not None
+                                     else None),
+                "stopSource": stop_source,
+                "stopLossPips": _num(q.get("stopLossPips"), "stopLossPips"),
+            }
+            from apex.platform import automation_setup as _setup
+            try:
+                return _ok(_setup.risk_preview(p.user_id, setup_body))
+            except _setup.SetupInvalid as e:
+                return _err(400, "SETUP_INVALID",
+                            "the risk preview was refused",
+                            problems=e.problems)
         if action == "setup" and method == "GET":
             p = _authenticate(headers)
             from apex.platform import automation_setup as _setup

@@ -43,7 +43,7 @@ import { PipelineFlow } from "@/components/app/pipeline-flow";
 import { LivingBackdrop } from "@/components/app/living-backdrop";
 import { MarketPanel } from "@/components/chart/market-panel";
 import type {
-  AutomationState, CtraderStatus, JournalPage, Me, OrdersRead,
+  AutomationState, CtraderStatus, JournalPage, Me, Mt5Status, OrdersRead,
   Position, PositionsRead, RuleSummary,
 } from "@/lib/api";
 
@@ -82,6 +82,7 @@ export default function Dashboard() {
   const show = (id: WidgetId) => !hidden.has(id);
   const me = useRead<Me>("me", 120_000);
   const ct = useRead<CtraderStatus>("ctrader/status", 60_000);
+  const mt5 = useRead<Mt5Status>("mt5/status", 60_000);
   const auto = useRead<AutomationState>("automation", 30_000);
   const pos = useRead<PositionsRead>("positions", 45_000);
   const ord = useRead<OrdersRead>("orders", 60_000);
@@ -99,6 +100,13 @@ export default function Dashboard() {
   const [controlResult, setControlResult] = useState<ControlResult | null>(null);
 
   const account = ct.result?.ok ? ct.result.data : null;
+  const mt5Status = mt5.result?.ok ? mt5.result.data : null;
+  // MT5 being this user's active broker is a fact the EA bridge reports, not
+  // a guess from the cTrader link — a client who switched to MT5 can still
+  // have a stale cTrader connection on file, and this dashboard must follow
+  // the broker automation actually trades through, not whichever one has an
+  // account number to show.
+  const mt5Active = mt5Status?.isCurrentBroker === true;
   const selected = account?.selected ?? null;
   const running = auto.result?.ok ? auto.result.data : null;
   const licence = me.result?.ok ? me.result.data.licence.state : undefined;
@@ -122,14 +130,18 @@ export default function Dashboard() {
         closed: running?.marketClosed, message: running?.marketMessage,
       });
   const licPlain = plainLicence(licence);
-  const isDemo = selected?.mode === "demo";
+  // MT5 has no live-activation path on this deployment (mt5_link.activate
+  // only ever verifies DEMO), so an MT5-active user is always treated as the
+  // demo case here — there is no separate "selected account" to be demo or
+  // live, only the one login the EA bridge activated.
+  const isDemo = mt5Active ? mt5Status?.mode !== "live" : selected?.mode === "demo";
   // A live account the SERVER has cleared, and cleared for live specifically.
   // Both halves matter: `canAutomate` alone could be a verdict about the demo
   // account the client just switched away from, because the picker and `me`
   // refresh on different clocks.
   const liveCleared = gateCleared(execution);
   const demoAccount = account?.accounts.find((a) => a.mode === "demo") ?? null;
-  const startDemoWhileLiveClosed = Boolean(demoAccount) && !isDemo && !liveCleared;
+  const startDemoWhileLiveClosed = !mt5Active && Boolean(demoAccount) && !isDemo && !liveCleared;
   const liveCopy = liveNotice(execution);
   const runningThis = running?.state === "running" || running?.state === "paused";
 
@@ -140,8 +152,12 @@ export default function Dashboard() {
   const overview: Tile[] = [
     {
       label: "Broker",
-      value: selected ? `#${selected.ctid}` : account && !account.connected ? "Not connected" : account ? "None chosen" : null,
-      note: selected ? (selected.mode === "demo" ? "Demo account" : "Live account") : null,
+      value: mt5Active
+        ? (mt5Status?.connected ? "MT5" : "MT5 (EA offline)")
+        : selected ? `#${selected.ctid}` : account && !account.connected ? "Not connected" : account ? "None chosen" : null,
+      note: mt5Active
+        ? (mt5Status?.mode === "live" ? "Live account" : "Demo account")
+        : selected ? (selected.mode === "demo" ? "Demo account" : "Live account") : null,
     },
     {
       label: "State",
@@ -308,8 +324,8 @@ export default function Dashboard() {
                 connect anything. */}
             <PlanNotice execution={execution} />
 
-            {account === null ? <Spinner label="Checking your broker link" />
-              : !account.connected ? (
+            {!mt5Active && account === null ? <Spinner label="Checking your broker link" />
+              : !mt5Active && !account!.connected ? (
                 <div className="notice">
                   <p style={{ fontWeight: 600 }}>cTrader account not connected</p>
                   <p className="muted" style={{ fontSize: ".82rem" }}>
@@ -322,7 +338,27 @@ export default function Dashboard() {
                 </div>
               ) : (
                 <>
-                  {account.needsReconnect ? (
+                  {/* MT5, when it's the active broker, replaces the cTrader
+                      account picker entirely — there is no account to choose
+                      here, the loop trades through whichever login the EA
+                      bridge activated (apex/platform/mt5_link.activate). The
+                      automation controls below (Start/Pause/Resume/Stop) are
+                      broker-agnostic and still apply unchanged. */}
+                  {mt5Active ? (
+                    <div className="notice" role="status">
+                      <p style={{ fontWeight: 600 }}>
+                        MT5{mt5Status?.mode ? ` · ${mt5Status.mode === "live" ? "LIVE" : mt5Status.mode.toUpperCase()}` : ""}
+                      </p>
+                      <p className="muted" style={{ fontSize: ".82rem" }}>
+                        {mt5Status?.connected
+                          ? "Orders are placed through the EA bridge attached to your MetaTrader terminal."
+                          : "The EA bridge has not synced recently — make sure MetaTrader is running with Algo Trading enabled."}
+                      </p>
+                      <Link className="btn btn-ghost btn-sm" href="/connect/mt5">Manage the MT5 connection</Link>
+                    </div>
+                  ) : (
+                  <>
+                  {account!.needsReconnect ? (
                     <div className="notice notice-warn" role="alert">
                       <p style={{ fontWeight: 600 }}>Reconnect cTrader</p>
                       <p className="muted">The broker rejected the saved authorisation. Reconnect before reading account data.</p>
@@ -337,20 +373,22 @@ export default function Dashboard() {
                       onChange={(e) => { if (e.target.value) void select(e.target.value); }}
                     >
                       <option value="" disabled>Choose an account</option>
-                      {account.accounts.map((a) => (
+                      {account!.accounts.map((a) => (
                         <option
                           key={String(a.ctid)}
                           value={String(a.ctid)}
                           /* A live account is never selectable here. The
                              backend refuses it too; this only avoids
                              offering it. */
-                          disabled={a.mode === "live" && !account.liveAllowed}
+                          disabled={a.mode === "live" && !account!.liveAllowed}
                         >
                           #{a.ctid} — {a.mode === "live" ? "live (not available)" : "demo"}
                         </option>
                       ))}
                     </select>
                   </label>
+                  </>
+                  )}
 
                   {/* The server's own words. Silence here is what made the
                       account unselectable without saying so: the picker
@@ -388,11 +426,11 @@ export default function Dashboard() {
                     </div>
                   </div>
 
-                  {!selected ? (
+                  {!selected && !mt5Active ? (
                     <p className="muted" style={{ fontSize: ".82rem", marginTop: "var(--sp-2)" }}>
                       Choose an account above before starting.
                     </p>
-                  ) : !isDemo && !liveCleared && !demoAccount ? (
+                  ) : !mt5Active && !isDemo && !liveCleared && !demoAccount ? (
                     <div className="notice notice-warn" role="alert">
                       {/* WHY THIS IS NOT JUST `!isDemo` ANY MORE.
                           A hardcoded refusal was right while no deployment

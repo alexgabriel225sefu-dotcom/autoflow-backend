@@ -127,3 +127,108 @@ def explain(decision):
                      "ruleDocId": d.get("ruleDocId"),
                      "ruleDocVersion": d.get("ruleDocVersion")},
     }
+
+
+# code -> plain sentence, for a CLOSED TRADE's journal row. Parallel to
+# _CODES above, but this table is about why a position was EXITED, not why
+# an order was refused — see each user_loop.py call site that sets
+# `closeReason` on the record it hands to `_log_trade`.
+_CLOSE_CODES = {
+    "TAKE_PROFIT": "Closed at its take-profit target.",
+    "STOP_LOSS": "Closed at its stop-loss level.",
+    "PROTECTIVE_STOP": "Closed by a protective stop at market price.",
+    "WEEKEND_FLATTEN": "Closed ahead of the weekend, to avoid holding the "
+                        "position over Saturday/Sunday.",
+    "NEWS_EXIT": "Closed ahead of a high-impact news release.",
+    "STRATEGY_EXIT": "Closed on the strategy's own exit signal.",
+    "SAFETY_CLOSE": "Closed immediately because the broker could not "
+                     "confirm the stop-loss.",
+    "BROKER_CLOSE": "Closed at the broker; the exact trigger was not "
+                     "recorded here.",
+    "MANUAL": "Closed by the client.",
+    "EMERGENCY_STOP": "Closed by an emergency stop.",
+}
+
+
+def explain_trade(row):
+    """Plain-language explanation of one closed-trade journal row: why it
+    opened, what it was asked to risk, and why it closed.
+
+    Pure; never raises on a malformed input. Degrades gracefully on an
+    older row that predates this feature and is missing some or all of
+    these fields — there is no backfill, so a trade logged before this
+    shipped reads with fewer parts, never a guessed one. See
+    user_loop._log_trade for where each field comes from.
+
+    NEVER states a profit or performance claim: this describes WHAT the
+    platform did and WHY, never HOW WELL it turned out. netPnl/grossPnl
+    are deliberately never read here — ask the journal row itself for
+    the result; ask this for the reasoning.
+    """
+    r = row if isinstance(row, dict) else {}
+
+    strategy = r.get("strategy") or r.get("strategyId")
+    side = str(r.get("side") or "").upper()
+    direction = "long" if side == "BUY" else ("short" if side == "SELL" else None)
+
+    if strategy and direction:
+        entry = f"Opened {direction} by the {strategy} strategy"
+    elif strategy:
+        entry = f"Opened by the {strategy} strategy"
+    elif direction:
+        entry = f"Opened {direction}"
+    else:
+        entry = "Opened"
+    regime = r.get("regime")
+    if regime:
+        entry += f", in a {regime} regime"
+    entry += "."
+
+    code = r.get("closeReason")
+    exit_sentence = _CLOSE_CODES.get(code) if code else None
+    if not exit_sentence:
+        free = str(r.get("closeReasoning") or "").strip()
+        if free:
+            exit_sentence = free if free.endswith((".", "!", "?")) else free + "."
+
+    headline = entry + (f" {exit_sentence}" if exit_sentence else "")
+
+    risk = None
+    risk_usd, risk_pct = r.get("entryRiskUsd"), r.get("entryRiskPct")
+    if isinstance(risk_usd, (int, float)) and not isinstance(risk_usd, bool):
+        risk = f"Risked ${risk_usd:.2f}"
+        if isinstance(risk_pct, (int, float)) and not isinstance(risk_pct, bool):
+            risk += f" ({risk_pct:g}% of balance)"
+        risk += " at entry."
+
+    stops = None
+    sl_pips, tp_pips = r.get("slPips"), r.get("tpPips")
+    bits = []
+    if isinstance(sl_pips, (int, float)) and not isinstance(sl_pips, bool):
+        bits.append(f"stop {sl_pips:g} pips")
+    if isinstance(tp_pips, (int, float)) and not isinstance(tp_pips, bool):
+        bits.append(f"target {tp_pips:g} pips")
+    if bits:
+        stops = "Set " + " / ".join(bits) + " at entry."
+
+    # Key indicator values at entry, as plain data rather than prose — a
+    # reader (or another feature) that wants the numbers gets them without
+    # this module guessing how to phrase five different metrics at once.
+    signal = {}
+    for key in ("confidence", "regime", "atr", "probability", "evR"):
+        v = r.get(key)
+        if v is not None:
+            signal[key] = v
+
+    reasoning = str(r.get("entryReasoning") or "").strip() or None
+
+    return {
+        "headline": headline,
+        "entry": entry,
+        "exit": exit_sentence,
+        "closeReasonCode": code,
+        "risk": risk,
+        "stops": stops,
+        "reasoning": reasoning,
+        "signal": signal or None,
+    }

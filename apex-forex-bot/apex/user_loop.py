@@ -107,7 +107,33 @@ def _currency_legs(symbol):
     return []
 
 
-def _news_exit_due(cfg, symbol):
+def _mt5_news_events(cfg, broker):
+    """The calendar events to guard against for THIS user, or None to mean
+    "use the module's own Forex Factory feed, unchanged" — the one piece of
+    logic shared by the entry guard and _news_exit_due below so they can
+    never disagree about which source is authoritative for a given user.
+
+    Only ever returns non-None (an actual list, possibly empty) when the
+    user opted into news_mt5_calendar AND the attached MT5 EA has reported
+    one; any other combination — cTrader, the toggle off, an old EA, no
+    calendar data for this symbol yet — defers to Forex Factory. Never
+    raises: broker.get_news_events() already fails soft to None, and a
+    broker without the method at all (cTrader) is simply skipped.
+    """
+    if not getattr(cfg, "NEWS_MT5_CALENDAR", False):
+        return None
+    if getattr(cfg, "BROKER_KIND", "ctrader") != "mt5":
+        return None
+    get_events = getattr(broker, "get_news_events", None)
+    if not callable(get_events):
+        return None
+    try:
+        return get_events()
+    except Exception:
+        return None
+
+
+def _news_exit_due(cfg, symbol, broker=None):
     """The high-impact release this OPEN position would be carried into, or None.
 
     The news guard only ever answered the entry question — "may I open into
@@ -122,8 +148,13 @@ def _news_exit_due(cfg, symbol):
       NEWS_FILTER    the client's own toggle. Somebody who turned the news
                      guard off has said what they want, and this is the same
                      guard acting one step later.
-      NEWS_EXIT_MIN  the operator's lead time, in minutes. 0 disables it
-                     entirely without a deploy.
+      NEWS_EXIT_MIN  the client's (or operator's default) lead time, in
+                     minutes. 0 disables it entirely without a deploy.
+
+    `broker`, when given, lets an MT5 user with news_mt5_calendar on read
+    their own EA's calendar instead of Forex Factory — see
+    _mt5_news_events(). Omit it (the default) to always use Forex Factory,
+    which is exactly the prior behaviour for every existing caller.
 
     Fail-open on absolutely everything else — a dead calendar, a symbol that
     parses to no currency, any exception at all. Spuriously flattening a live
@@ -138,7 +169,8 @@ def _news_exit_due(cfg, symbol):
         legs = _currency_legs(symbol)
         if not legs:
             return None
-        return news.next_high_impact(legs, lead)
+        events = _mt5_news_events(cfg, broker) if broker is not None else None
+        return news.next_high_impact(legs, lead, events=events)
     except Exception:
         return None
 
@@ -670,6 +702,13 @@ _ENTRY_META_KEYS = (
     # Carried on the position so it is still known at CLOSE time, hours later
     # and possibly after a restart or an Auto-Pilot rotation to another mode.
     "entryStrategyId", "entryStrategyVersion",
+    # The signal's own reasoning text and the risk/size it was given — so a
+    # closed trade's journal row can say WHY it opened, not just that it
+    # did. Without these here too, _entry_meta()/_load_entry_meta() silently
+    # strip them on every restart or live position re-read, exactly the
+    # defect this tuple's docstring already warns about for every other
+    # entry* field — see explain_trade() in apex/platform/explain.py.
+    "entryReasoning", "entryRiskUsd", "entryRiskPct",
     # Whether "this trade can no longer lose" has already been announced.
     # Without this the flag dies with the position dict on the next broker
     # re-read and the message fires again on every tick once the stop is
@@ -1173,6 +1212,21 @@ def _log_trade(user_id, record, pos=None):
         # changed last week is indistinguishable from the one that traded.
         "strategyId":      src.get("entryStrategyId"),
         "strategyVersion": src.get("entryStrategyVersion"),
+        # ── explain_trade() inputs (apex/platform/explain.py) ──
+        # Why the engine opened this trade, and what it was asked to risk —
+        # the decision snapshot's own text/numbers, not derived from the
+        # outcome. Absent on a trade logged before this shipped (no
+        # backfill), and explain_trade() degrades gracefully for that.
+        "entryReasoning": src.get("entryReasoning"),
+        "entryRiskUsd":   src.get("entryRiskUsd"),
+        "entryRiskPct":   src.get("entryRiskPct"),
+        # Why it CLOSED — a short code from the call site that decided the
+        # close (see explain.py's _CLOSE_CODES), plus whatever free-text
+        # `record["reasoning"]` that call site also wrote for the live
+        # dashboard feed. `record`, not `src`: this describes THIS close
+        # event, never something to inherit from the position snapshot.
+        "closeReason":    record.get("closeReason"),
+        "closeReasoning": record.get("reasoning"),
         # Demo and live results mixed together make a report useless exactly
         # when it matters. Recorded per trade because the account can switch:
         # reading the CURRENT mode at report time would relabel every past
@@ -1289,7 +1343,12 @@ def _make_broker(user, user_id=None, ctid=None):
     record_id = user.get("ctrader_account_id")
     record_missing = record_id is None or record_id == ""
     ct_account = "" if record_missing else record_id
-    if user_id and (not ct_token or record_missing):
+    # An MT5-active user (and no explicit ctid override — same guard the MT5
+    # branch below uses) never ends up on the cTrader branch, so this lookup
+    # was pure waste: an OAuth-connection fetch for a broker this call will
+    # not use, on every tick, for every MT5 client. Found in Codex's review.
+    mt5_active = user.get("broker_kind") == "mt5" and ctid is None
+    if user_id and not mt5_active and (not ct_token or record_missing):
         from apex.platform import ctrader_link as _link
         _conn = _link.get_ctrader_connection(user_id, ctid=ctid)
         if _conn:
@@ -1389,14 +1448,28 @@ def _make_broker(user, user_id=None, ctid=None):
         TRAILING_STOP    = bool(user.get("trailing", True)),      # move SL behind price — ON by default
         BREAKEVEN_AT_R   = _setting_number(user, "breakeven_r", 1.0),   # move SL to entry at +1R
         NEWS_FILTER      = bool(user.get("news_filter", True)),
+        # Per-user override of the entry guard's ±window, in minutes —
+        # "how long before/after a high-impact release do I stand aside".
+        # Falls back to the operator's NEWS_WINDOW_MIN (news.window_min())
+        # when the client hasn't set one, same as every other knob here.
+        NEWS_LEAD_MIN    = _setting_number(user, "news_lead_min", news.window_min()),
         # How many minutes before a high-impact release an ALREADY-OPEN
-        # position is closed. Same warning as the EV block below: a key missing
-        # from this object is unreachable from inside the loop, so
-        # NEWS_EXIT_MIN in the environment would silently do nothing.
-        NEWS_EXIT_MIN    = float(getattr(_appcfg, "NEWS_EXIT_MIN", 15)),
+        # position is closed. Was operator-only (an env var); now a
+        # per-user override, named from the client's point of view (what
+        # pulls them OUT ahead of a release), with the operator's value as
+        # the default when unset. Same warning as the EV block below: a key
+        # missing from this object is unreachable from inside the loop.
+        NEWS_EXIT_MIN    = _setting_number(
+            user, "news_trail_min", getattr(_appcfg, "NEWS_EXIT_MIN", 15)),
         # Without this key the loop reads the module default and
         # NEWS_EXIT_SKIP_MANUAL in the environment does nothing.
         NEWS_EXIT_SKIP_MANUAL = getattr(_appcfg, "NEWS_EXIT_SKIP_MANUAL", False),
+        # MT5 users only: read the attached EA's own broker calendar
+        # (MT5Broker.get_news_events()) instead of the free Forex Factory
+        # feed. Falls back to Forex Factory whenever the EA hasn't reported
+        # one yet (old EA, or no calendar data for this symbol) — never
+        # fails open just because this toggle is on.
+        NEWS_MT5_CALENDAR = bool(user.get("news_mt5_calendar", False)),
         SESSION_FILTER   = list(user.get("session_filter") or []),  # [] = all sessions
         MAX_TRADES_DAY   = _setting_number(user, "max_trades_day", 10, integer=True),
         # Caps scaled with RISK_PER_TRADE above (2.5x risk) so the bot still
@@ -2351,7 +2424,7 @@ def _loop(user_id, alert_fn, gen=None):
                           "balance": round(paper_balance, 2),
                           "openedAt": _snap.get("openedAt"),
                           "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                          "reasoning": reasoning}
+                          "reasoning": reasoning, "closeReason": "BROKER_CLOSE"}
                 # _snap is the persisted open-position snapshot, which carries
                 # the entry decision fields — so a trade closed during a
                 # restart still lands in the journal labelled.
@@ -2769,7 +2842,12 @@ def _loop(user_id, alert_fn, gen=None):
                            "side": det.get("side"),
                            "positionId": det.get("positionId"),
                            "grossPnl": gross_pnl, "costUsd": cost_usd, "netPnl": est_pnl,
-                           "balance": round(paper_balance, 2), "time": now2}
+                           "balance": round(paper_balance, 2), "time": now2,
+                           # The broker reports that this closed; not WHICH of
+                           # its SL/TP triggered it (just that one did) — see
+                           # explain.py's BROKER_CLOSE code.
+                           "reasoning": "closed at broker (target/stop)",
+                           "closeReason": "BROKER_CLOSE"}
                     # These are the SL/TP hits — the single most informative
                     # label the calibrator can get, and the one path that was
                     # journalling them unlabelled because the position object
@@ -2778,7 +2856,7 @@ def _loop(user_id, alert_fn, gen=None):
                     _meta = entry_meta_by_sym.get(cs)
                     _log_trade(user_id, rec,
                                {**_meta, "symbol": det.get("symbol", cs)} if _meta else None)
-                    dash["trades"].insert(0, {**rec, "reasoning": "closed at broker (target/stop)"})
+                    dash["trades"].insert(0, dict(rec))
                     dash["trades"] = dash["trades"][:50]
                     if est_pnl is not None and est_pnl < 0:
                         loss_streak += 1
@@ -3291,7 +3369,8 @@ def _loop(user_id, alert_fn, gen=None):
                               "entryPrice": prev_pos.get("entryPrice"),
                               "netPnl": pnl_est, "balance": round(paper_balance, 2),
                               "grossPnl": gross_pnl, "costUsd": cost_usd,
-                              "openedAt": prev_pos.get("openedAt"), "time": now_str}
+                              "openedAt": prev_pos.get("openedAt"), "time": now_str,
+                              "closeReason": "BROKER_CLOSE"}
                     # Journal FIRST, then apply the side effects only if it was
                     # a new close. The restart recovery can already have booked
                     # this same close moments earlier; the risk ladder and the
@@ -3401,7 +3480,8 @@ def _loop(user_id, alert_fn, gen=None):
                                   "grossPnl": round(gross, 2), "costUsd": round(cost_usd, 2),
                                   "netPnl": round(net, 2), "balance": round(paper_balance, 2),
                                   "openedAt": open_pos.get("openedAt"), "time": now_str,
-                                  "reasoning": "protective stop — closed at market"}
+                                  "reasoning": "protective stop — closed at market",
+                                  "closeReason": "PROTECTIVE_STOP"}
                         _log_trade(user_id, result, open_pos)
                         if cfg.PAPER_TRADING:
                             user_store.update(user_id, {"paper_balance": round(paper_balance, 2)})
@@ -3605,7 +3685,10 @@ def _loop(user_id, alert_fn, gen=None):
                               "grossPnl": round(gross, 2), "costUsd": round(cost_usd, 2),
                               "netPnl": round(net, 2), "balance": round(paper_balance, 2),
                               "reason": hit, "openedAt": open_pos.get("openedAt"),
-                              "time": now_str}
+                              "time": now_str,
+                              # `hit` is already exactly "STOP_LOSS" or
+                              # "TAKE_PROFIT" — see explain.py's _CLOSE_CODES.
+                              "closeReason": hit}
                     _log_trade(user_id, result, open_pos)
                     # Persist so the simulated balance survives a restart.
                     user_store.update(user_id, {"paper_balance": round(paper_balance, 2)})
@@ -3866,7 +3949,8 @@ def _loop(user_id, alert_fn, gen=None):
                               "grossPnl": round(gross, 2), "costUsd": round(cost_usd, 2),
                               "netPnl": round(net, 2), "balance": round(paper_balance, 2),
                               "openedAt": open_pos.get("openedAt"), "time": now_str,
-                              "reasoning": "Closed before the weekend — avoiding gap risk over Sat/Sun."}
+                              "reasoning": "Closed before the weekend — avoiding gap risk over Sat/Sun.",
+                              "closeReason": "WEEKEND_FLATTEN"}
                     # The PERSISTED snapshot, not the position dict. Anything read back
                     # from broker.get_all_positions() carries symbol, side, entryPrice,
                     # stopLoss and units — a broker does not record WHY a trade was
@@ -3969,7 +4053,7 @@ def _loop(user_id, alert_fn, gen=None):
                 # is due and this costs one cached lookup per open trade.
                 _news_due = []
                 for _np in _news_targets:
-                    _nev = _news_exit_due(cfg, _np.get("symbol") or symbol)
+                    _nev = _news_exit_due(cfg, _np.get("symbol") or symbol, broker)
                     if _nev:
                         _news_due.append((_np, _nev))
                 _news_user = user_store.load(user_id) if _news_due else None
@@ -4061,7 +4145,8 @@ def _loop(user_id, alert_fn, gen=None):
                                   f"Closed ahead of {_nev.get('currency', '')} "
                                   f"{_nev.get('title', 'a high-impact release')} "
                                   f"(~{_nev.get('mins', 0)} min away) — a stop is "
-                                  f"not reliable through a release.")}
+                                  f"not reliable through a release."),
+                              "closeReason": "NEWS_EXIT"}
                     # The PERSISTED snapshot, not the position from the broker's list.
                     # `_np` came from get_all_positions(), which reports what is open and
                     # never why it was taken, so passing it labels nothing and the row is
@@ -4633,9 +4718,17 @@ def _loop(user_id, alert_fn, gen=None):
                 # every high-impact release. A 15-pip stop on 1m bars is exactly
                 # what NFP/CPI/FOMC destroys, so this guard was doing nothing
                 # precisely where it mattered most.
-                ev = news.high_impact_window(_currency_legs(symbol))
+                _news_events = _mt5_news_events(cfg, broker)
+                ev = news.high_impact_window(
+                    _currency_legs(symbol),
+                    window=getattr(cfg, "NEWS_LEAD_MIN", None),
+                    events=_news_events)
                 # LIVE only: a guard that cannot see the calendar is not a
-                # guard. Demo keeps the fail-open behaviour above.
+                # guard. Demo keeps the fail-open behaviour above. Checked
+                # against Forex Factory regardless of news_mt5_calendar —
+                # "never fail open on live" means a live account with its
+                # own EA calendar still will not enter if the operator's
+                # own feed is unreachable, not just when both agree.
                 _news_block = news.live_entry_block(live=_is_live_cfg(cfg))
                 if _news_block and not ev:
                     entry_ok = False
@@ -5385,7 +5478,8 @@ def _loop(user_id, alert_fn, gen=None):
                                       "costUsd": round(cost_usd, 2), "netPnl": round(net, 2),
                                       "balance": round(paper_balance, 2), "time": now_str,
                                       "reasoning": "broker rejected the stop-loss attach — "
-                                                   "position closed immediately for safety"}
+                                                   "position closed immediately for safety",
+                                      "closeReason": "SAFETY_CLOSE"}
                             _log_trade(user_id, result, open_pos)
                             if cfg.PAPER_TRADING:
                                 user_store.update(user_id, {"paper_balance": round(paper_balance, 2)})
@@ -5449,6 +5543,19 @@ def _loop(user_id, alert_fn, gen=None):
                                     # read taken under an earlier mode.
                                     "entryStrategyId": signal.get("strategy_id"),
                                     "entryStrategyVersion": signal.get("strategy_version"),
+                                    # Why the engine took this trade, and what
+                                    # it was asked to risk — the pieces
+                                    # explain_trade() turns into a plain-
+                                    # language entry sentence once the trade
+                                    # closes. Same ORDER_AUTHORIZED values
+                                    # (_risk_usd/_risk_pct) already logged to
+                                    # trade_events above; carried here too
+                                    # because that log is a separate,
+                                    # unqueryable-by-position timeline, and the
+                                    # journal is what the trades API reads.
+                                    "entryReasoning": str(signal.get("reasoning") or "")[:400] or None,
+                                    "entryRiskUsd": _risk_usd,
+                                    "entryRiskPct": _risk_pct,
                                 })
                                 # The same facts, appended to the decision log
                                 # as an immutable event. The snapshot above is
@@ -5608,7 +5715,8 @@ def _loop(user_id, alert_fn, gen=None):
                               "grossPnl": round(gross, 2), "costUsd": round(cost_usd, 2),
                               "netPnl": round(net, 2), "balance": round(paper_balance, 2),
                               "openedAt": open_pos.get("openedAt"), "time": now_str,
-                              "reasoning": signal.get("reasoning", "")}
+                              "reasoning": signal.get("reasoning", ""),
+                              "closeReason": "STRATEGY_EXIT"}
                     _log_trade(user_id, result, open_pos)
                     if cfg.PAPER_TRADING:
                         # Persist so the simulated balance survives a restart.
@@ -6722,7 +6830,8 @@ def force_close(user_id, origin="manual", emergency=False, *, intent_id=None, mt
                   "entryPrice": open_pos.get("entryPrice"),
                   "grossPnl": round(gross, 2), "costUsd": round(cost_usd, 2),
                   "netPnl": round(net, 2), "balance": new_bal,
-                  "openedAt": open_pos.get("openedAt"), "time": now_str}
+                  "openedAt": open_pos.get("openedAt"), "time": now_str,
+                  "closeReason": "EMERGENCY_STOP" if emergency else "MANUAL"}
         _log_trade(user_id, result, open_pos)
         if cfg.PAPER_TRADING:
             # Persist so the simulated balance survives a restart.

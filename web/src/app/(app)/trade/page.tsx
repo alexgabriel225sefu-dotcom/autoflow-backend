@@ -4,7 +4,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   api, type ApiError, type AutomationState, type CtraderStatus, type Me,
-  type MinLotRead, type RuleDoc, type RuleSummary, type SetupLibrary, type SetupResult,
+  type MinLotRead, type Mt5Status, type RiskPreviewRead, type RuleDoc, type RuleSummary,
+  type SetupLibrary, type SetupResult,
 } from "@/lib/api";
 import { invalidate, useRead } from "@/lib/use-api";
 import { useDebounced } from "@/lib/use-debounced";
@@ -19,8 +20,9 @@ import { groupByFamily } from "../rules/new/strategy/catalog";
 import { StrategyStep } from "./strategy-step";
 import {
   DAILY_LOSS_CEILING, EMPTY_CHOICE, LIVE_RISK_CAP, RISK_PICKS, ROW_LIMIT,
-  TIMEFRAME_CHOICES, accountAction, atrDefaults, minLotNotice, minLotPath, riskAmounts,
-  setupPayload, stepBlock, stopNotice, symbolView, type TradeChoice,
+  TIMEFRAME_CHOICES, accountAction, atrDefaults, minLotNotice, minLotPath, mt5TimeframeWarning,
+  riskAmounts, riskPreviewPath, riskPreviewView, setupPayload, stepBlock, stopNotice, symbolView,
+  type TradeChoice,
 } from "./trade-model";
 
 /**
@@ -38,6 +40,7 @@ const pct = (v: string) => (v.trim() === "" ? "" : `${v.trim()}%`);
 export default function TradePage() {
   const lib = useRead<SetupLibrary>("automation/setup");
   const accounts = useRead<CtraderStatus>("ctrader/status");
+  const mt5 = useRead<Mt5Status>("mt5/status", 30_000);
   const me = useRead<Me>("me");
   const auto = useRead<AutomationState>("automation", 30_000);
   const broker = useRead<SymbolsReadish>("symbols");
@@ -69,11 +72,18 @@ export default function TradePage() {
   };
 
   const status = accounts.result?.ok ? accounts.result.data : null;
+  const mt5Status = mt5.result?.ok ? mt5.result.data : null;
+  const mt5Active = mt5Status?.isCurrentBroker === true;
   const execution = me.result?.ok ? me.result.data.execution : null;
-  const action = accountAction(c.account, { status, execution });
+  const action = accountAction(c.account, { status, execution, mt5: mt5Status });
   // Hidden only when the server says live is closed; while that is unknown the
   // choice stays, so a failed read never removes an option that may be real.
-  const liveOffered = execution?.liveExecutionEnabled !== false;
+  // MT5 never offers live either way — this deployment's MT5 activation path
+  // never verifies anything but a demo account, so there is no live MT5
+  // state for this wizard to ever show as a real option.
+  const liveOffered = execution?.liveExecutionEnabled !== false && !mt5Active;
+  const tfWarning = mt5Active
+    ? mt5TimeframeWarning(c.timeframe, mt5Status?.eaTimeframeMinutes) : null;
   const amounts = riskAmounts({
     accountSize: c.capitalAllocated, riskPercent: c.riskPercent,
     dailyLossPercent: c.dailyLossPercent,
@@ -82,6 +92,10 @@ export default function TradePage() {
     step >= 2 ? minLotPath(c) : null, 400));
   const lotNotice = minLot.result?.ok ? minLotNotice(minLot.result.data, c) : null;
   const stopWarn = minLot.result?.ok ? stopNotice(minLot.result.data, c) : null;
+  const riskPreview = useRead<RiskPreviewRead>(useDebounced(
+    step >= 4 ? riskPreviewPath(c, stopsEdited ? "client" : "default") : null, 400));
+  const riskPreviewPanel = riskPreview.result?.ok
+    ? riskPreviewView(riskPreview.result.data, c) : null;
   const defaults = !stopsEdited && minLot.result?.ok
     ? atrDefaults(minLot.result.data, c) : null;
   const defStop = defaults ? String(defaults.stop) : null;
@@ -137,14 +151,22 @@ export default function TradePage() {
 
   // With live closed there is nothing to choose: take the demo account as soon
   // as the account step is reached, so Continue is not waiting on a click that
-  // has only one possible answer.
+  // has only one possible answer. MT5-active reaches the same state from
+  // `mt5Status` alone — it never needs cTrader's `status` to have loaded.
   useEffect(() => {
-    if (step >= 3 && !liveOffered && c.account !== "demo" && status) chooseAccount("demo");
+    if (step >= 3 && !liveOffered && c.account !== "demo" && (status || mt5Active)) chooseAccount("demo");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [step, liveOffered, c.account, status]);
+  }, [step, liveOffered, c.account, status, mt5Active]);
 
   function chooseAccount(intent: "demo" | "live") {
     set("account", intent);
+    // MT5 is bound by `broker_kind` server-side (automation_setup._bind), not
+    // by a cTrader account selection — there is no cTrader "pick" call to
+    // make here, and making one would overwrite the account the rule should
+    // actually run against with whatever cTrader account happens to be on
+    // file, often just the default demo, unrelated to the MT5 login this
+    // rule is really bound to.
+    if (mt5Active) return;
     if (intent !== "demo" || !status) return;
     const demo = status.accounts.find((a) => a.mode === "demo");
     if (demo && String(status.selected?.ctid) !== String(demo.ctid)) void pick(demo.ctid);
@@ -192,10 +214,10 @@ export default function TradePage() {
               : `Start on demo account #${action.accountId}?`}
             onConfirm={go}
             busyLabel="Starting…"
-            disabled={!!stepBlock(2, c) || !!running || !c.symbol}
+            disabled={!!stepBlock(2, c) || !!running || !c.symbol || !!tfWarning}
             disabledReason={running
               ? "Automation is already running. Stop it from the dashboard before starting another."
-              : stepBlock(2, c) ?? undefined}
+              : tfWarning ?? stepBlock(2, c) ?? undefined}
             danger={action.kind === "live"}
           />
         ) : action.kind === "live_closed" ? (
@@ -308,6 +330,7 @@ export default function TradePage() {
               options={TIMEFRAME_CHOICES.map((t) => ({ value: t, label: t }))}
             />
           </div>
+          {tfWarning ? <div className="notice notice-warn" role="status">{tfWarning}</div> : null}
         </section>
       ) : null}
 
@@ -427,6 +450,23 @@ export default function TradePage() {
       {step === 3 ? (
         <section className="card" aria-labelledby="t-account">
           <div className="card-head"><h2 id="t-account"><span className="step-no">4</span> Account</h2></div>
+          {mt5Active ? (
+            <>
+              {!mt5.result ? <Spinner label="Reading your MT5 bridge" /> : null}
+              {mt5.result && !mt5.result.ok ? <ErrorNotice error={mt5.result} onRetry={mt5.reload} /> : null}
+              {mt5Status ? (
+                <p className="trade-note" role="status">
+                  MT5 is your active broker. This runs on the account your EA
+                  bridge is attached to{mt5Status.mode ? ` (${mt5Status.mode === "live" ? "LIVE" : mt5Status.mode.toUpperCase()})` : ""}.
+                  {!mt5Status.connected
+                    ? " The EA bridge has not synced recently — make sure MetaTrader is running with Algo Trading enabled."
+                    : ""}
+                  {" "}<Link href="/connect/mt5">Manage the MT5 connection</Link>.
+                </p>
+              ) : null}
+            </>
+          ) : (
+            <>
           {accounts.result && !accounts.result.ok ? <ErrorNotice error={accounts.result} onRetry={accounts.reload} /> : null}
           {!accounts.result ? <Spinner label="Reading your accounts" /> : null}
           {status && !status.connected ? (
@@ -470,6 +510,8 @@ export default function TradePage() {
           {c.account === "demo" && action.kind === "demo" ? (
             <p className="muted trade-note">Demo account #{action.accountId}. No live order is sent.</p>
           ) : null}
+            </>
+          )}
         </section>
       ) : null}
 
@@ -497,6 +539,18 @@ export default function TradePage() {
               ?? "Past performance does not guarantee future results."}
           </p>
           {lotNotice ? <div className="notice notice-warn" role="status">{lotNotice.text}</div> : null}
+          {riskPreviewPanel ? (
+            <div className={riskPreviewPanel.warn ? "notice notice-warn" : "notice"}
+                 role="status" data-testid="risk-preview">
+              <ul className="plain-list">
+                {riskPreviewPanel.lines.map((line) => <li key={line}>{line}</li>)}
+              </ul>
+              <p className="muted" style={{ fontSize: ".78rem" }}>{riskPreviewPanel.note}</p>
+            </div>
+          ) : riskPreview.result && !riskPreview.result.ok ? (
+            <p className="muted trade-note">Could not read the risk preview right now.</p>
+          ) : null}
+          {tfWarning ? <div className="notice notice-warn" role="status">{tfWarning}</div> : null}
           {c.account === "live" && action.kind === "live_closed" ? (
             <div className="notice notice-warn" role="status">
               <strong>{action.label}.</strong> {action.reason}{" "}

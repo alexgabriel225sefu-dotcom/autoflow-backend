@@ -167,7 +167,7 @@ with (patch.object(user_store, "_USE_REDIS", True),
         raise AssertionError("stale replacement did not fail closed")
 
 ea = (Path(__file__).resolve().parents[1] / "mt5" / "ApexBridge.mq5").read_text()
-assert '#property version   "2.16"' in ea
+assert '#property version   "2.19"' in ea
 assert "FILE_READ | FILE_BIN | FILE_COMMON" in ea
 assert "FILE_WRITE | FILE_BIN | FILE_COMMON" in ea
 assert "if(GlobalVariableSet(GV_INSTALL_ID, id) == 0)" in ea

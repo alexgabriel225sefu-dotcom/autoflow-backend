@@ -456,6 +456,11 @@ export type Mt5Status = {
   mode: "demo" | "live" | "contest" | null;
   isCurrentBroker: boolean;
   canActivate: boolean;
+  /** The EA chart's own timeframe in minutes (its TIMEFRAME input), not the
+   *  strategy's chosen one. Null before any sync has reported it. A
+   *  mismatch against the chosen strategy's timeframe is refused outright
+   *  by MT5Broker.get_candles, so this is for warning before that happens. */
+  eaTimeframeMinutes: number | null;
 };
 
 /**
@@ -630,6 +635,33 @@ export type MinLotRead = {
   minLot?: MinLot;
   reason?: string;
 };
+/** GET automation/setup/risk-preview. A read-only preview of what a Setup
+ *  rule WOULD risk, sized against the account's real current balance — not
+ *  a prediction of results, and never an order. `minLotSource` is "broker"
+ *  when the connected broker reported its own minimum order size, or
+ *  "estimate" when it could not (a known gap on some MT5 installs) and a
+ *  generic class-based guess was used instead. `worstCaseExposureUsd`/`Pct`
+ *  is this one trade's risk times `maxOpenPositions` — a disclosed upper
+ *  bound, not a claim that many positions will stack this way. */
+export type RiskPreview = {
+  symbol: string; timeframe: string; account: "demo" | "live";
+  balance: number;
+  stopSource: "default" | "client"; stopLossPips: number;
+  atrPips: number | null;
+  units: number; unitLabel: string;
+  minUnits: number; minLotSource: "broker" | "estimate";
+  minLotExceedsTarget: boolean;
+  riskPerTradeUsd: number; riskPerTradePct: number | null;
+  targetRiskUsd: number; targetRiskPct: number;
+  maxOpenPositions: number;
+  worstCaseExposureUsd: number; worstCaseExposurePct: number | null;
+  maxDailyLossUsd: number; maxDailyLossPct: number;
+  worstCaseExceedsDailyCap: boolean;
+  note: string;
+};
+export type RiskPreviewRead =
+  | { connected: boolean; status: "ok"; accountId?: string | number; mode?: string; riskPreview: RiskPreview }
+  | { connected: boolean; status: string; accountId?: string | number; mode?: string; reason?: string };
 export type RuleDoc = RuleSummary & Record<string, unknown>;
 
 /**
@@ -885,12 +917,22 @@ export type PerformanceRead =
  *  the daily and equity series the server built from them. Amounts carry no
  *  currency (`currency` is null: it is not read). `unavailable` is never to be
  *  shown as "no trades". */
+/** Plain-language explanation of one closed trade — why it opened, what it
+ *  risked, and why it closed. Never a profit/performance claim: it describes
+ *  what happened and why, not how well it turned out. Any field can be null
+ *  on a trade the engine did not open, or one logged before this shipped. */
+export type TradeExplanation = {
+  headline: string; entry: string; exit: string | null; closeReasonCode: string | null;
+  risk: string | null; stops: string | null; reasoning: string | null;
+  signal: Record<string, unknown> | null;
+};
 export type TradeRow = {
   positionId: string | null; symbol: string | null; side: string | null; units: number | null;
   openedAt: number | null; closedAt: number; durationS: number | null;
   entry: number | null; exit: number | null; net: number | null;
   gross: number | null; swap: number | null; commission: number | null;
   strategyId: string | null; strategy: string | null;
+  explanation: TradeExplanation;
   slPips: number | null; tpPips: number | null; slPrice: number | null; tpPrice: number | null;
 };
 export type TradesRead =

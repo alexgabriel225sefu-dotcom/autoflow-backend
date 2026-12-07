@@ -48,6 +48,9 @@ WIRE FORMAT (v2.14, 2026-12 — see mt5/ApexBridge.mq5's own version note):
     SPEC=contractSize|volMin|volStep|volMax|digits   SymbolInfo* for _Symbol
     TIMEFRAME=5                          minutes per candle the EA samples
     LEVERAGE=100                         AccountInfoInteger(ACCOUNT_LEVERAGE)
+    NEWS=currency|impact|minsToEvent;... high-impact-only, ±4h window, from a
+                                          2.18+ EA's own CalendarEvent* read —
+                                          see get_news_events()/news.from_mt5_events()
     POSITION=ticket|BUY|0.12|1.08400|sl|tp     or POSITION=NONE
     DEAL=posId|EURUSD|BUY|0.12|entry|exit|net|openTs|closeTs|swap|comm
                                          (repeated, one per recently closed
@@ -90,6 +93,7 @@ so mt5_link.activate() and place_order() both refuse (MODE_UNVERIFIED /
 MT5_ACCOUNT_REFUSED) until it upgrades, rather than binding a command to
 the login alone.
 """
+import math
 import re
 import hashlib
 import json
@@ -199,6 +203,14 @@ def _fresh_user_state() -> dict:
         # docstring in the EA: it resends its full history window each
         # time, so there is nothing here to merge or deduplicate.
         "deals": [],
+        # The EA's own high-impact calendar window from a 2.18+ EA's NEWS=
+        # line, or None until one arrives (old EA, or no CalendarEvent* data
+        # for this broker/symbol yet) — see news.from_mt5_events(). None is
+        # load-bearing: it is how MT5Broker.get_news_events() tells "this EA
+        # has never reported a calendar" (fall back to the free Forex
+        # Factory feed) apart from "it reported, and nothing is near" ([]),
+        # which is itself a valid, usable answer.
+        "news": None,
         "last_sync": 0.0,
         "commands": [],      # [{"id", "line"}]
         "acks": {},          # id -> (status, price)
@@ -664,6 +676,16 @@ def account_mode(user_id: str):
     return st["mode"] if st else None
 
 
+def timeframe_minutes(user_id):
+    """The EA chart's own timeframe in minutes, as last synced, or None
+    before any sync has reported one. Lets a caller warn when a client's
+    chosen strategy timeframe does not match what the EA is actually
+    attached to (get_candles above refuses the mismatch outright; this is
+    the same fact, surfaced early enough to warn instead of fail)."""
+    st = _by_user.get(str(user_id))
+    return st.get("timeframe_min") if st else None
+
+
 def demo_login(user_id):
     state = _by_user.get(str(user_id))
     if (state and state.get("generation") == user_store.load(user_id).get("mt5_generation")
@@ -686,6 +708,29 @@ def demo_server(user_id):
             and time.time() - state["last_sync"] <= STALE_AFTER):
         return state.get("server")
     return None
+
+
+def _mt5_deal_row(d: dict, contract: float) -> dict:
+    """One DEAL='s parsed fields, shaped exactly like
+    CtraderBroker.get_closed_deal_pnl's return dict — shared by
+    get_deal_history (the journal backfill) and get_closed_deal_pnl (the
+    single-position lookup), so the two never drift into reporting
+    different numbers for the same close."""
+    closed_at = d.get("closedAt")
+    opened_at = d.get("openedAt")
+    duration = (closed_at - opened_at) if (opened_at and closed_at) else None
+    gross = d["net"]
+    net = gross + d.get("swap", 0.0) + d.get("commission", 0.0)
+    return {
+        "symbol": d["symbol"], "side": d["side"],
+        "units": round(d["lots"] * contract, 2),
+        "entryPrice": d.get("entry"), "exitPrice": d["exit"],
+        "netPnl": round(net, 2), "grossPnl": round(gross, 2),
+        "closedAt": closed_at, "openedAt": opened_at,
+        "durationS": duration, "positionId": str(d["positionId"]),
+        "strategyId": None, "swap": d.get("swap"),
+        "commissionUsd": d.get("commission"),
+    }
 
 
 def _merge_mt5_close_row(prev: dict, new: dict) -> dict:
@@ -965,16 +1010,22 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                 side, lots_s, entry_s = p[1], p[2], p[3]
                 sl = float(p[4]) if len(p) > 4 and p[4] else 0.0
                 tp = float(p[5]) if len(p) > 5 and p[5] else 0.0
+                # POSITION_PROFIT — MT5's own unrealised P&L, already net of
+                # swap and commission. Absent on a pre-this-field EA
+                # (len(p) <= 6); None there, never guessed as zero — see
+                # MT5Broker.get_positions_pnl().
+                profit = float(p[6]) if len(p) > 6 and p[6] else None
             else:
                 ticket = None
                 side = p[0] if p else ""
                 lots_s = p[1] if len(p) > 1 else "0"
                 entry_s = p[2] if len(p) > 2 else "0"
                 sl = tp = 0.0
+                profit = None
             st["position"] = {
                 "ticket": ticket, "side": side,
                 "lots": float(lots_s or 0), "entry": float(entry_s or 0),
-                "sl": sl or None, "tp": tp or None,
+                "sl": sl or None, "tp": tp or None, "profit": profit,
             }
         if candles:
             st["candles"] = candles
@@ -1024,6 +1075,32 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                 st["leverage"] = got if got > 0 else None
             except ValueError:
                 pass
+
+        # NEWS=ccy|impact|minsToEvent;ccy2|impact2|mins2;... — a 2.18+ EA's
+        # own high-impact-only, ±4h calendar read. Presence vs absence is
+        # the signal MT5Broker.get_news_events() needs: a pre-2.18 EA never
+        # sends this key at all (fields.get returns None, st["news"] stays
+        # whatever st.copy() carried, i.e. None on a fresh state), while a
+        # 2.18+ EA that genuinely found nothing sends the key with an empty
+        # value — "checked, nothing near" is itself a usable answer, not a
+        # reason to fall back to Forex Factory.
+        news_raw = fields.get("NEWS")
+        if news_raw is not None:
+            events = []
+            for news_rec in news_raw.split(";"):
+                news_rec = news_rec.strip()
+                if not news_rec:
+                    continue
+                p = news_rec.split("|")
+                if len(p) != 3:
+                    continue
+                try:
+                    events.append({"currency": p[0].strip().upper(),
+                                   "impact": p[1].strip().lower() or "high",
+                                   "mins_to_event": float(p[2])})
+                except (ValueError, TypeError):
+                    continue
+            st["news"] = events
 
         acknowledged = _parse_acks(acks)
         now = int(time.time())
@@ -1321,6 +1398,68 @@ class MT5Broker:
         bid, ask = self.get_bid_ask(instrument)
         return round((bid + ask) / 2, 6)
 
+    def get_quote(self, instrument=None):
+        """(bid, ask, received_at) — same shape as CtraderBroker.get_quote.
+
+        `received_at` is the last successful EA sync, the moment this
+        bid/ask actually arrived, not the moment this method was called —
+        otherwise two reads a minute apart on a stalled bridge would both
+        report "just now" for a quote that is really a minute stale."""
+        bid, ask = self.get_bid_ask(instrument)
+        return bid, ask, self._state().get("last_sync") or time.time()
+
+    def min_units(self, instrument=None):
+        """The broker's real minimum order size for `instrument`, in units —
+        same contract as CtraderBroker.min_units: returns None when the
+        real minimum cannot be confirmed, so callers fall back to
+        forex.min_units()'s generic per-class guess rather than treating
+        "unknown" as "no minimum".
+
+        Only ever known for the symbol the EA is actually attached to —
+        this bridge serves exactly one symbol at a time, see
+        _check_symbol — and only once the EA has reported it via SPEC=
+        (every EA since v2.10; a pre-2.10 EA that has never synced SPEC=
+        leaves `vol_min` unset). A request for any other symbol returns
+        None exactly like an unreachable cTrader lookup does.
+        """
+        try:
+            self._check_symbol(instrument)
+        except Exception as e:
+            print(f"[MT5:{self.user_id}] min_units({instrument}) unavailable: {e}")
+            return None
+        st = self._state()
+        vol_min = st.get("vol_min")
+        if not vol_min:
+            return None
+        return round(vol_min * _contract_size(st), 2) or None
+
+    def get_news_events(self):
+        """The EA's own current high-impact-calendar read, already
+        normalized to news.py's canonical event shape (via
+        news.from_mt5_events()), or None when this EA has never reported
+        one — a pre-2.18 EA, or no MqlCalendarEvent data for this broker
+        yet. None is load-bearing: the caller (the per-user news_mt5_calendar
+        guard in user_loop.py) falls back to the free Forex Factory feed
+        only on None, never on an empty list — a genuinely empty calendar
+        read is a real answer, not a reason to fall back.
+
+        Does not call self._fresh() / self._check_symbol(): a stale or
+        symbol-mismatched sync is a reason to distrust price/position reads,
+        not the calendar, which is account-wide rather than per-symbol and
+        is still useful to the guard even a few ticks old — the news guard
+        already tolerates exactly this kind of staleness from the Forex
+        Factory feed (fetched at most every 30 minutes)."""
+        try:
+            st = self._state()
+        except Exception as e:
+            print(f"[MT5:{self.user_id}] get_news_events unavailable: {e}")
+            return None
+        raw = st.get("news")
+        if raw is None:
+            return None
+        from apex import news
+        return news.from_mt5_events(raw, reference_ts=st.get("last_sync") or None)
+
     def get_candles(self, instrument=None, interval=None, limit=None, to_ts=None):
         self._fresh()
         self._check_symbol(instrument)
@@ -1383,6 +1522,27 @@ class MT5Broker:
             "stopLoss": pos.get("sl"), "takeProfit": pos.get("tp"),
             "positionId": pos.get("ticket"),
         }]
+
+    def get_positions_pnl(self):
+        """MT5's own per-position unrealized P&L (already net of swap and
+        commission, since POSITION_PROFIT nets them), read from the EA's own
+        POSITION= line — mirrors CtraderBroker.get_positions_pnl's contract:
+        {positionId(str): net_pnl_float}, and omits a position whose profit
+        this EA build hasn't reported yet (a pre-2.19 EA) rather than
+        guessing it as zero.
+        """
+        if cfg.PAPER_TRADING:
+            return {}
+        self._fresh()
+        st = self._state()
+        pos = st["position"]
+        if not pos:
+            return {}
+        ticket = pos.get("ticket")
+        profit = pos.get("profit")
+        if ticket is None or profit is None:
+            return {}
+        return {str(ticket): float(profit)}
 
     def get_open_position(self, instrument=None):
         """The open position for `instrument`, or None when flat there.
@@ -1470,21 +1630,8 @@ class MT5Broker:
             closed_at = d.get("closedAt")
             if closed_at is None or not (from_ts <= closed_at <= to_ts):
                 continue
-            pos_id = str(d["positionId"])
-            opened_at = d.get("openedAt")
-            duration = (closed_at - opened_at) if opened_at else None
-            gross = d["net"]
-            net = gross + d.get("swap", 0.0) + d.get("commission", 0.0)
-            row = {
-                "symbol": d["symbol"], "side": d["side"],
-                "units": round(d["lots"] * contract, 2),
-                "entryPrice": d.get("entry"), "exitPrice": d["exit"],
-                "netPnl": round(net, 2), "grossPnl": round(gross, 2),
-                "closedAt": closed_at, "openedAt": opened_at,
-                "durationS": duration, "positionId": pos_id,
-                "strategyId": None, "swap": d.get("swap"),
-                "commissionUsd": d.get("commission"),
-            }
+            row = _mt5_deal_row(d, contract)
+            pos_id = row["positionId"]
             # A position closed in several tranches reports one DEAL= line
             # per tranche, all sharing the same position id — merge them
             # instead of letting the later tranche overwrite the earlier
@@ -1492,6 +1639,40 @@ class MT5Broker:
             out[pos_id] = (_merge_mt5_close_row(out[pos_id], row)
                           if pos_id in out else row)
         return {"ok": True, "deals": out}
+
+    def get_closed_deal_pnl(self, position_id, lookback_ms=None):
+        """MT5 analogue of CtraderBroker.get_closed_deal_pnl — same return
+        shape (netPnl/grossPnl/swap/commissionUsd/exitPrice/entryPrice/
+        closedAt), sourced from the EA's own DEAL= history (already
+        carries swap and commission, see BuildDealHistory() in
+        ApexBridge.mq5) instead of a broker RPC. Never raises; returns
+        None so callers fall back to their own estimate, same contract as
+        the cTrader side.
+
+        `lookback_ms` narrows the match to deals closed within that many
+        milliseconds of now, mirroring the cTrader window; omitted, it
+        searches the EA's whole reported HistoryDays window (st["deals"]
+        is already bounded by that, server-side there is nothing wider
+        to accidentally match).
+        """
+        if cfg.PAPER_TRADING:
+            return None
+        try:
+            st = self._state()
+        except Exception as e:
+            print(f"[MT5:{self.user_id}] get_closed_deal_pnl lookup failed: {e}")
+            return None
+        contract = _contract_size(st)
+        cutoff = (time.time() - lookback_ms / 1000.0) if lookback_ms else None
+        best = None
+        for d in st["deals"]:
+            if str(d.get("positionId")) != str(position_id):
+                continue
+            if cutoff is not None and (d.get("closedAt") or 0) < cutoff:
+                continue
+            row = _mt5_deal_row(d, contract)
+            best = _merge_mt5_close_row(best, row) if best else row
+        return best
 
     def decision_result(self, intent_id):
         return read_decision(self.user_id, intent_id)[1]
@@ -1528,6 +1709,89 @@ class MT5Broker:
         return self.place_order("CLOSE", 0, instrument, client_order_id=client_order_id,
                                 intent_id=intent_id, expected_ticket=expected_ticket,
                                 expected_account=expected_account, automated=automated)
+
+    def amend_sltp(self, position_id, sl=None, tp=None, instrument=None):
+        """MT5 analogue of CtraderBroker.amend_sltp — same contract: BOTH
+        sl and tp are always written (an amend REPLACES the pair; passing
+        only one would clear the other, see CtraderBroker.amend_sltp's own
+        docstring for why every caller already passes both).
+
+        Fail-soft like the cTrader side: never raises into the loop, a
+        failure just leaves the existing stop attached.
+
+        UNLIKE cTrader's synchronous RPC, this can only ever confirm the
+        command reached the durable queue — not that the EA applied it.
+        Returning True here means "queued for the next sync", the same
+        honesty `place_order`'s QUEUED status already has; the eventual
+        MODIFIED/REJECTED ack resolves the same way an OPEN/CLOSE's does,
+        through reconcile()'s generic terminal-ack handling. A caller
+        needing proof of application has none today, same as it has none
+        for whether an OPEN actually filled before the next sync answers.
+        """
+        try:
+            ticket = str(int(position_id))
+        except (TypeError, ValueError):
+            print(f"[MT5:{self.user_id}] amend_sltp: invalid ticket {position_id!r}")
+            return False
+        try:
+            sl_v = float(sl) if sl is not None else 0.0
+            tp_v = float(tp) if tp is not None else 0.0
+        except (TypeError, ValueError):
+            print(f"[MT5:{self.user_id}] amend_sltp: invalid sl/tp sl={sl!r} tp={tp!r}")
+            return False
+        expires_at = int(time.time()) + COMMAND_TTL_S
+        try:
+            with _lock:
+                # NOT self._state() — see _enqueue_order's own note; this
+                # block already holds _lock and Lock is not reentrant.
+                st = _state_for(self.user_id)
+                login = st.get("login")
+                server = st.get("server")
+                generation = st.get("generation")
+                rec = user_store.load(self.user_id)
+                if (not generation or generation != rec.get("mt5_generation")
+                        or st.get("mode") != "demo" or not login or not server
+                        or time.time() - st["last_sync"] > STALE_AFTER):
+                    print(f"[MT5:{self.user_id}] amend_sltp refused: "
+                          f"account not in a fresh, bound DEMO state")
+                    return False
+                sym_for_ea = st.get("raw_symbol") or st.get("symbol") or ""
+                cmd_id = _new_command_id()
+                line = (f"{cmd_id}|MODIFY|{ticket}|{sl_v:.5f}|{tp_v:.5f}|"
+                        f"{login}|{server}|{expires_at}")
+                new_cmd = {"id": cmd_id, "line": line, "login": login,
+                           "server": server, "symbol": sym_for_ea,
+                           "engine_order": self.engine_account}
+                _register_scope(self.user_id, generation, new_cmd)
+
+                def _replace_modify(cur, _cmd=new_cmd, _ticket=ticket):
+                    # Only the LATEST desired sl/tp for a ticket matters —
+                    # a trailing stop that moves every tick would otherwise
+                    # pile up one durable command per tick, most of them
+                    # already stale by the time the EA could see them.
+                    # Superseding in place (rather than appending a second
+                    # entry) is safe here specifically because re-applying
+                    # an old sl/tp is a harmless no-op, not a duplicate
+                    # financial event the way a second OPEN would be — so
+                    # this does not need _stable_command_id's
+                    # never-return-an-unconfirmed-id machinery, only a
+                    # confirmed queue write.
+                    kept = [c for c in cur if not (
+                        c["line"].split("|")[1:3] == ["MODIFY", _ticket])]
+                    return kept + [_cmd]
+
+                new_list, ok = _cas_queue(self.user_id, _replace_modify, generation)
+                if not ok:
+                    print(f"[MT5:{self.user_id}] amend_sltp: could not confirm "
+                          f"the modify command was saved")
+                    return False
+                st["commands"] = new_list
+        except user_store.StoreUnavailable as e:
+            print(f"[MT5:{self.user_id}] amend_sltp failed: {e}")
+            return False
+        print(f"[MT5:{self.user_id}] queued SL/TP modify {cmd_id} ticket={ticket} "
+              f"sl={sl_v:.5f} tp={tp_v:.5f}")
+        return True
 
     def place_order(self, side, units, instrument=None, sl=None, tp=None,
                      client_order_id=None, *, intent_id=None, expected_ticket=None,
@@ -1609,7 +1873,19 @@ class MT5Broker:
                 line = f"{cmd_id}|CLOSE|{ticket}|{login}|{server}|{expires_at}"
             else:
                 vol_min = st.get("vol_min")
-                lots = max(0.01, round(units / _contract_size(st), 2))
+                # Floor, never round-to-nearest: the risk this size carries
+                # was already computed and approved (floor_risk_ok/_at in
+                # apex/forex.py) against the UNROUNDED units figure, so any
+                # rounding that goes UP, even by half a cent of lot size,
+                # can push the real order past the risk that was approved
+                # for it. A 1% target on a $1,701 balance with a 10-pip stop
+                # computed 0.197 lots (~$17 of risk); round()-to-nearest
+                # gave 0.2 lots, which that stop and pip value puts at about
+                # $20 of risk — 18% over target on every single trade this
+                # sizing produced, silently. Flooring to the 0.01-lot grid
+                # this platform already sizes in means the broker-executed
+                # risk is always at or under the target, never over it.
+                lots = max(0.01, math.floor(units / _contract_size(st) * 100) / 100)
                 # Reject rather than let the EA round UP past what was
                 # approved. The EA's own NormalizeLots() clamps up to the
                 # broker's REAL minimum, which can be well above the 0.01

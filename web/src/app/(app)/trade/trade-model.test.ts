@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
-import type { CtraderStatus, Execution, MinLot, MinLotRead, StrategyPreset } from "@/lib/api";
+import type {
+  CtraderStatus, Execution, MinLot, MinLotRead, Mt5Status, RiskPreview, RiskPreviewRead,
+  StrategyPreset,
+} from "@/lib/api";
 import {
-  atrDefaults, EMPTY_CHOICE, minLotNotice, minLotPath, missingChoices, riskAmounts, ROW_LIMIT, stopNotice,
+  accountAction, atrDefaults, EMPTY_CHOICE, minLotNotice, minLotPath, missingChoices,
+  mt5TimeframeWarning, riskAmounts, riskPreviewPath, riskPreviewView, ROW_LIMIT, stopNotice,
   setupPayload, startState, SYMBOLS, symbolView, tradeBody, type TradeChoice,
 } from "./trade-model";
 
@@ -296,6 +300,74 @@ describe("the broker's minimum size against the chosen risk", () => {
   });
 });
 
+describe("the server-side risk preview (Review step)", () => {
+  const BASE: TradeChoice = {
+    ...EMPTY_CHOICE, symbol: "EURUSD", timeframe: "1h", account: "demo",
+    riskPercent: "1", dailyLossPercent: "2", maxOpenPositions: "2", stopLossPips: "25",
+  };
+  const preview = (over: Partial<RiskPreview> = {}): RiskPreview => ({
+    symbol: "EURUSD", timeframe: "1h", account: "demo", balance: 10000,
+    stopSource: "default", stopLossPips: 25, atrPips: 10,
+    units: 4000, unitLabel: "units", minUnits: 1000, minLotSource: "broker",
+    minLotExceedsTarget: false, riskPerTradeUsd: 100, riskPerTradePct: 1,
+    targetRiskUsd: 100, targetRiskPct: 1, maxOpenPositions: 2,
+    worstCaseExposureUsd: 200, worstCaseExposurePct: 2,
+    maxDailyLossUsd: 200, maxDailyLossPct: 2, worstCaseExceedsDailyCap: false,
+    note: "These are estimates, not a prediction of trading results.",
+    ...over,
+  });
+  const read = (over: Partial<RiskPreview> = {}): RiskPreviewRead =>
+    ({ connected: true, status: "ok", riskPreview: preview(over) });
+
+  it("asks only once an account is chosen, with the wizard's own numbers", () => {
+    expect(riskPreviewPath(BASE, "default")).toBe(
+      "automation/setup/risk-preview?symbols=EURUSD&timeframe=1h&account=demo&" +
+      "riskPercent=1&maxDailyLossPercent=2&maxOpenPositions=2&stopSource=default");
+    expect(riskPreviewPath({ ...BASE, account: "" }, "default")).toBeNull();
+    expect(riskPreviewPath({ ...BASE, riskPercent: "0" }, "default")).toBeNull();
+    expect(riskPreviewPath({ ...BASE, dailyLossPercent: "" }, "default")).toBeNull();
+    expect(riskPreviewPath({ ...BASE, maxOpenPositions: "0" }, "default")).toBeNull();
+  });
+
+  it("carries the client's own stop only when the stop source is theirs", () => {
+    expect(riskPreviewPath(BASE, "client")).toContain("stopSource=client");
+    expect(riskPreviewPath(BASE, "client")).toContain("stopLossPips=25");
+    expect(riskPreviewPath({ ...BASE, stopLossPips: "" }, "client")).toBeNull();
+  });
+
+  it("shows per-trade risk, size, worst-case exposure and the daily cap", () => {
+    const v = riskPreviewView(read(), BASE)!;
+    expect(v.lines.join(" ")).toContain("$100.00");
+    expect(v.lines.join(" ")).toContain("1% of balance");
+    expect(v.lines.join(" ")).toContain("4000 units");
+    expect(v.lines.join(" ")).toContain("$200.00");
+    expect(v.lines.join(" ")).toContain("$200.00");
+    expect(v.note).toMatch(/estimate/i);
+    expect(v.warn).toBe(false);
+  });
+
+  it("never claims a profit or a performance result", () => {
+    const text = riskPreviewView(read())!.lines.join(" ") + riskPreviewView(read())!.note;
+    expect(text).not.toMatch(/profit(?!-)|win rate|successful/i);
+  });
+
+  it("warns when the broker minimum forces a bigger size, or the worst case "
+     + "would exceed the daily cap — never silently", () => {
+    expect(riskPreviewView(read({ minLotExceedsTarget: true }))!.warn).toBe(true);
+    expect(riskPreviewView(read({ worstCaseExceedsDailyCap: true }))!.warn).toBe(true);
+  });
+
+  it("is never shown for an answer that belongs to a choice since changed", () => {
+    expect(riskPreviewView(read(), { ...BASE, symbol: "GBPUSD" })).toBeNull();
+    expect(riskPreviewView(read(), { ...BASE, account: "live" })).toBeNull();
+  });
+
+  it("never reassures when the broker could not be read", () => {
+    expect(riskPreviewView({ connected: true, status: "unavailable", reason: "x" })).toBeNull();
+    expect(riskPreviewView(null)).toBeNull();
+  });
+});
+
 describe("a stop smaller than one typical candle", () => {
   const C = { symbol: "XAUUSD", timeframe: "1h", stopLossPips: "30" };
   const rd = (atrPips?: number, over: Partial<MinLot> = {}): MinLotRead => ({
@@ -397,5 +469,57 @@ describe("saying where the stop came from", () => {
     expect(setupPayload(chosen, { stopSource: "client" }).stopSource).toBe("client");
     const rest = Object.fromEntries(Object.entries(dflt).filter(([key]) => key !== "stopSource"));
     expect(rest).toEqual(plain);
+  });
+});
+
+describe("accountAction, when MT5 is the active broker", () => {
+  const mt5 = (over: Partial<Mt5Status> = {}): Mt5Status => ({
+    status: "ok", provider: "mt5", linked: true, connected: true,
+    lastSyncAgoSec: 2, mode: "demo", isCurrentBroker: true, canActivate: false,
+    eaTimeframeMinutes: null, ...over,
+  });
+
+  it("never looks at cTrader's account list — demo starts straight from MT5", () => {
+    const result = accountAction("demo", {
+      status: { connected: false, accounts: [], selected: null, liveAllowed: false },
+      execution: exec({ canAutomate: false }),
+      mt5: mt5(),
+    });
+    expect(result.kind).toBe("demo");
+  });
+
+  it("says the EA is offline rather than asking to connect cTrader", () => {
+    const result = accountAction("demo", {
+      status: null, execution: null, mt5: mt5({ connected: false }),
+    });
+    expect(result.label).toBe("EA offline");
+    expect(result.kind === "live_closed" ? result.href : null).toBe("/connect/mt5");
+  });
+
+  it("a plain cTrader user (no MT5 active) is unaffected by the mt5 field", () => {
+    const result = accountAction("demo", {
+      status: status({}), execution: exec({ canAutomate: false }),
+      mt5: mt5({ isCurrentBroker: false }),
+    });
+    expect(result.kind).toBe("demo");
+    expect(result.kind === "demo" ? result.accountId : null).toBe("7");
+  });
+});
+
+describe("mt5TimeframeWarning", () => {
+  it("is null before any EA sync has reported a timeframe", () => {
+    expect(mt5TimeframeWarning("1h", null)).toBeNull();
+  });
+  it("is null when the chosen timeframe matches the EA's chart", () => {
+    expect(mt5TimeframeWarning("1h", 60)).toBeNull();
+  });
+  it("warns, naming both timeframes, on a mismatch", () => {
+    const warning = mt5TimeframeWarning("15m", 5);
+    expect(warning).toContain("15m");
+    expect(warning).not.toBeNull();
+  });
+  it("falls back to a plain minute label for a timeframe outside the known set", () => {
+    const warning = mt5TimeframeWarning("1h", 30);
+    expect(warning).toContain("30m");
   });
 });

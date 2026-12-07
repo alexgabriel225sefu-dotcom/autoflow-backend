@@ -319,9 +319,53 @@ def live_entry_block(live):
             f"available again (high-impact windows cannot be seen)")
 
 
-def high_impact_window(currencies, window=None):
+def from_mt5_events(raw_events, reference_ts=None):
+    """Normalize an MT5 EA's own calendar read into this module's canonical
+    event shape, so high_impact_window()/next_high_impact() can consume it
+    exactly like the Forex Factory feed, via their `events=` override.
+
+    `raw_events` is MT5Broker.get_news_events()'s own shape (before that
+    method's normalization) — a list of {"currency", "impact",
+    "mins_to_event"} dicts, `mins_to_event` relative to the sync that
+    reported it (see mt5_bridge's NEWS= parsing). `reference_ts` anchors
+    that back to an absolute time; omit it only for a value that is already
+    "now"-relative — MT5Broker.get_news_events() always passes the sync's
+    own timestamp, which can be a tick or two in the past.
+
+    Never raises: a malformed record is skipped, not fatal. The EA's own
+    calendar is friendlier to a format slip than a public JSON feed (no
+    separate transport to fail), but it is still a wire line parsed by
+    secret alone, not type-checked, so this stays as defensive as the
+    public-feed parser above.
+    """
+    if not raw_events:
+        return []
+    ref = reference_ts if reference_ts is not None else time.time()
+    out = []
+    for e in raw_events:
+        try:
+            ccy = _norm_ccy(e.get("currency"))
+            if not ccy:
+                continue
+            impact = str(e.get("impact") or "high").strip().lower() or "high"
+            mins = float(e.get("mins_to_event"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        t = datetime.fromtimestamp(ref, tz=timezone.utc) + timedelta(minutes=mins)
+        out.append({"title": "MT5 calendar event", "currency": ccy,
+                     "impact": impact, "time": t.isoformat()})
+    return out
+
+
+def high_impact_window(currencies, window=None, events=None):
     """Nearest high-impact event within ±window minutes for any of `currencies`,
-    as {title, currency, mins, time}, else None. Fail-open on any error."""
+    as {title, currency, mins, time}, else None. Fail-open on any error.
+
+    `events`, when given (even an empty list), REPLACES the Forex Factory
+    feed as the source — the caller's own calendar (an MT5 EA's, via
+    from_mt5_events()) is authoritative when it has one. Omit it (None,
+    the default) to use the module's own cached feed, unchanged.
+    """
     try:
         if not enabled():
             return None
@@ -329,7 +373,7 @@ def high_impact_window(currencies, window=None):
         curset = {str(c).upper() for c in currencies}
         now = datetime.now(timezone.utc)
         best = None
-        for e in _load():
+        for e in (events if events is not None else _load()):
             if not _impact_high(e.get("impact")):
                 continue
             if e.get("currency") not in curset:
@@ -346,8 +390,11 @@ def high_impact_window(currencies, window=None):
         return None
 
 
-def next_high_impact(currencies, within_min):
+def next_high_impact(currencies, within_min, events=None):
     """The nearest high-impact release still AHEAD, within `within_min` minutes.
+
+    `events`, when given (even an empty list), REPLACES the Forex Factory
+    feed exactly as in high_impact_window() above — see its docstring.
 
     Deliberately one-sided, which is the whole difference from
     high_impact_window() above. That one is symmetric ±window and is right for
@@ -371,7 +418,7 @@ def next_high_impact(currencies, within_min):
         curset = {str(c).upper() for c in currencies}
         now = datetime.now(timezone.utc)
         best, best_mins = None, None
-        for e in _load():
+        for e in (events if events is not None else _load()):
             if not _impact_high(e.get("impact")):
                 continue
             if e.get("currency") not in curset:

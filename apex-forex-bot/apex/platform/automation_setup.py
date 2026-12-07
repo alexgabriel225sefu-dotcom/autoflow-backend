@@ -336,7 +336,31 @@ def _bind(user_id, intent):
     Selecting records a choice. It does not start a loop. A live account is
     still subject to `ctrader_link.live_allowed`, which refuses the select
     when the flag is off — this function does not override that.
+
+    MT5-ACTIVE USERS NEVER REACH THE CTRADER LOOKUP BELOW
+
+    This used to call `ctrader_link.public_status` unconditionally, which
+    raises NOT_CONNECTED for any user with no cTrader account linked at
+    all — exactly the normal case for an MT5-only client. The wizard's
+    Start button would then refuse every MT5 user outright. The rule must
+    bind to the account the loop will actually trade through
+    (`user_loop._make_broker` reads `broker_kind`, not what this function
+    returns, to decide the broker — but the rule's own `accountId` field,
+    and the "no matching account"/"live not open" checks below, must agree
+    with it). `intent == "live"` is unreachable for MT5 here: `submit()`
+    refuses a live body before calling this function at all, since MT5 has
+    no live-activation path (`mt5_link.activate` only ever verifies DEMO).
     """
+    from apex import user_store as _ustore
+    from apex.platform import mt5_link as _mt5
+    if _mt5.broker_kind(user_id) == "mt5":
+        login = (_ustore.load(str(user_id)).get("mt5_active_login") or "")
+        if not login:
+            raise _auto.AutomationRefused(
+                "NOT_CONNECTED",
+                "MT5 is your active broker, but no account login has been "
+                "verified yet — resync the EA and activate MT5 again.")
+        return str(login)
     from apex.platform import ctrader_link as _link
     st = _link.public_status(user_id) or {}
     if not st.get("connected"):
@@ -410,6 +434,103 @@ def preview(user_id):
     except Exception:                                        # noqa: BLE001
         out["live"] = live_view(None)
     return out
+
+
+RISK_PREVIEW_NOTE = (
+    "These are estimates to help you set up the rule, not a prediction of "
+    "trading results. The real size, risk and cost of a trade depend on the "
+    "market price, spread and your broker's rules at the moment it is "
+    "placed. This never places an order.")
+
+
+def _preview_validate(body):
+    """Problems with a risk-preview request. Empty means it may be read.
+
+    Deliberately smaller than `validate()` above: a preview has no strategy,
+    no sourceRuleId and no capitalAllocated — the balance it sizes against is
+    read from the broker, live, not typed in by the client (see
+    risk_preview's docstring for why that is the more honest number).
+    """
+    problems = []
+    if not isinstance(body, dict):
+        return ["body: must be an object"]
+
+    syms = body.get("symbols")
+    if not isinstance(syms, list) or not syms:
+        _add(problems, "symbols", "at least one instrument is required")
+    elif len(syms) > SYMBOLS_MAX:
+        _add(problems, "symbols", f"at most {SYMBOLS_MAX} instruments")
+    elif not all(isinstance(s, str) and s.strip() for s in syms):
+        _add(problems, "symbols", "every entry must be a non-empty string")
+    else:
+        bad = [s for s in syms if not _fx.is_tradeable(s)]
+        if bad:
+            _add(problems, "symbols",
+                 "this platform trades forex with a USD leg and metals — "
+                 + ", ".join(sorted(set(bad))) + " is outside that")
+
+    if body.get("timeframe") not in TIMEFRAMES:
+        _add(problems, "timeframe",
+             "must be one of " + ", ".join(TIMEFRAMES))
+
+    account = body.get("account")
+    if account not in ("demo", "live"):
+        _add(problems, "account", "must be demo or live")
+
+    risk_max = (float(_rg.PLATFORM["maxRiskPercentLive"])
+                if account == "live"
+                else float(_rg.PLATFORM["maxRiskPercentDemo"]))
+    _between(problems, "riskPercent", body.get("riskPercent"), RISK_MIN, risk_max)
+    _between(problems, "maxDailyLossPercent", body.get("maxDailyLossPercent"),
+             DAILY_MIN, float(_rg.PLATFORM["maxDailyLossPercent"]))
+    _between(problems, "maxOpenPositions", body.get("maxOpenPositions"),
+             POSITIONS_MIN, POSITIONS_MAX, whole=True)
+
+    src = body.get("stopSource", "default")
+    if src not in STOP_SOURCES:
+        _add(problems, "stopSource", "must be " + " or ".join(STOP_SOURCES))
+    elif src == "client":
+        _between(problems, "stopLossPips", body.get("stopLossPips"),
+                 STOP_MIN, STOP_MAX)
+    return problems
+
+
+def risk_preview(user_id, body, **kw):
+    """A read-only preview of what a Setup-wizard rule WOULD risk, for the
+    first (traded) symbol in `body["symbols"]` — never an order, never a
+    stored rule, and no side effect on the account's broker selection.
+
+    Sizes against the account's REAL current balance, read fresh from the
+    broker, rather than a `capitalAllocated` figure the client typed in —
+    the live number is the one the real trade would actually be sized
+    against, and a preview that used a stale or wrong typed-in balance would
+    be confidently wrong in exactly the way this feature exists to prevent.
+
+    Uses the broker's own minimum order size (`broker.min_units`) when the
+    connected adapter reports one; `minLotSource` says which — "broker" or,
+    when that call is unavailable (a known gap on some MT5 installs — see
+    apex.brokers.mt5_bridge), "estimate" (forex.min_units()'s generic
+    class-based guess). The preview discloses which one it used rather than
+    presenting an estimate as the broker's own number.
+
+    Raises SetupInvalid on a malformed body, exactly like `submit()` — a
+    preview is still a validated request, just one with no side effect.
+    """
+    problems = _preview_validate(body)
+    if problems:
+        raise SetupInvalid(problems)
+
+    from apex.platform import broker_read as _br
+    return _br.risk_preview(
+        user_id, symbol=str(body["symbols"][0]).strip(),
+        timeframe=body.get("timeframe") or "1h", account=body["account"],
+        risk_percent=float(body["riskPercent"]),
+        max_daily_loss_percent=float(body["maxDailyLossPercent"]),
+        max_open_positions=int(body["maxOpenPositions"]),
+        stop_source=body.get("stopSource") or "default",
+        stop_loss_pips=(float(body["stopLossPips"])
+                        if body.get("stopSource") == "client" else None),
+        note=RISK_PREVIEW_NOTE, **kw)
 
 
 def submit(user_id, body, *, starter=None, gate_reader=None, binder=None,

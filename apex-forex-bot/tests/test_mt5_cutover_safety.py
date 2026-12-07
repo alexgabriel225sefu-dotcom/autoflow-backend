@@ -137,8 +137,8 @@ assert status == 400 and body.startswith("ERR=upgrade_required") and "v2.16" in 
 assert "CMD=" not in body and bridge._load_durable_queue(uid, "")[0] == []
 
 ea = (Path(__file__).resolve().parents[1] / "mt5" / "ApexBridge.mq5").read_text()
-assert '#property version   "2.16"' in ea
-assert ea.count("if(!IsCommandAccount(login, server))") == 2
+assert '#property version   "2.19"' in ea
+assert ea.count("if(!IsCommandAccount(login, server))") == 3
 assert "ACCOUNT_TRADE_MODE_DEMO &&" in ea
 assert "trade.PositionClose(ticket)" in ea
 print("MT5 account safety, queue lifecycle and cutover checks passed")

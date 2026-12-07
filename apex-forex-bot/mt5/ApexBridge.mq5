@@ -92,11 +92,25 @@
 //| later sync "winning". A pre-2.14 EA has no INSTALL= line at all   |
 //| and is refused too, with ERR=upgrade_required, rather than being  |
 //| silently treated as this terminal's own claim.                   |
+//|                                                                  |
+//| VERSION 2.17 (2026-12): a MODIFY command — the server can now ask |
+//| this EA to replace an open position's SL/TP by ticket, closing    |
+//| the gap where break-even and trailing-stop management (already   |
+//| live on cTrader) silently did nothing on MT5. Same binding and    |
+//| idempotency rules as OPEN/CLOSE: a MODIFY carries the ticket,     |
+//| login, server and an expiry, is refused if the ticket no longer   |
+//| matches an open position on this chart (AckRedeliverable, same as |
+//| CLOSE), and is executed at most once per command id. A pre-2.17   |
+//| server never sends MODIFY, so this is purely additive — nothing   |
+//| about OPEN/CLOSE handling changed.                                |
 //+------------------------------------------------------------------+
 #property copyright "Apex4Traders"
 #property link      "https://apex4traders.com"
-// v2.16 requires a volatile SESSION nonce for the server lease.
-#property version   "2.16"
+// v2.17 added the MODIFY command (SL/TP amend by ticket, PR #243).
+// v2.18 added BuildNewsEvents()/NEWS= (PR #244).
+// v2.19 adds `profit` (POSITION_PROFIT) to the POSITION= line below — all
+// three wire additions carried forward together.
+#property version   "2.19"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -108,6 +122,8 @@ input int    SyncSeconds = 10;                                // Sync interval (
 input int    CandleCount = 210;                               // Candles sent to the bot
 input ENUM_TIMEFRAMES Timeframe = PERIOD_M5;                  // Must match bot TIMEFRAME
 input int    HistoryDays = 30;                                // Closed-trade history window sent each sync
+input int    NewsWindowHours = 4;                             // ±hours of high-impact calendar events reported
+input int    NewsMaxEvents   = 20;                            // Cap on NEWS= events per sync (bounded payload)
 
 CTrade  trade;
 string  g_acks = "";        // ACK lines queued for the next sync
@@ -299,20 +315,29 @@ void OnTimer()
            (string)_Digits + "\n";
    body += "TIMEFRAME=" + (string)(PeriodSeconds(Timeframe) / 60) + "\n";
    body += "LEVERAGE=" + (string)AccountInfoInteger(ACCOUNT_LEVERAGE) + "\n";
+   body += BuildNewsEvents();
 
    if(PositionSelect(_Symbol))
    {
       string side = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? "BUY" : "SELL";
-      // ticket|side|lots|entry|sl|tp — v1 servers read only the first three
-      // fields after SECRET/SYMBOL and ignore the rest; sl/tp of 0 means
-      // "none set", same as an absent stop in the platform's own position
-      // rows (a stop that was never set is not reported as a number).
+      // ticket|side|lots|entry|sl|tp|profit — v1 servers read only the
+      // first three fields after SECRET/SYMBOL and ignore the rest; sl/tp
+      // of 0 means "none set", same as an absent stop in the platform's
+      // own position rows (a stop that was never set is not reported as a
+      // number). `profit` (added here) is POSITION_PROFIT — MT5's own
+      // unrealised P&L, already net of swap and commission, read fresh
+      // every sync so it never drifts the way a locally recomputed
+      // estimate from entry/current price does. Purely wire-additive: a
+      // pre-this-change server reads the first six fields exactly as
+      // before and never sees the seventh. Landed in v2.19, alongside the
+      // 2.17 (MODIFY) and 2.18 (NEWS=) additions above.
       body += "POSITION=" + (string)PositionGetInteger(POSITION_TICKET) + "|" +
               side + "|" +
               DoubleToString(PositionGetDouble(POSITION_VOLUME), 2) + "|" +
               DoubleToString(PositionGetDouble(POSITION_PRICE_OPEN), _Digits) + "|" +
               DoubleToString(PositionGetDouble(POSITION_SL), _Digits) + "|" +
-              DoubleToString(PositionGetDouble(POSITION_TP), _Digits) + "\n";
+              DoubleToString(PositionGetDouble(POSITION_TP), _Digits) + "|" +
+              DoubleToString(PositionGetDouble(POSITION_PROFIT), 2) + "\n";
    }
    else body += "POSITION=NONE\n";
 
@@ -649,6 +674,66 @@ string BuildDealHistory()
 }
 
 //+------------------------------------------------------------------+
+//| High-impact calendar events for this symbol's two currency legs, |
+//| within ±NewsWindowHours, as one NEWS= line — see mt5_bridge.py's |
+//| parser and apex.news.from_mt5_events(). Purely additive: an      |
+//| older server that has never heard of NEWS= simply ignores an     |
+//| unrecognised field, exactly like every prior wire addition here. |
+//| Pending merge note: this and the MODIFY command (PR #243, EA     |
+//| v2.17) were developed on separate branches from the same v2.16   |
+//| base. Whichever merges second must bump #property version to    |
+//| "2.18" and carry BOTH additions — do not let one silently        |
+//| overwrite the other's wire field.                                |
+//+------------------------------------------------------------------+
+string BuildNewsEvents()
+{
+   // Best-effort currency-leg extraction from _Symbol — mirrors the
+   // server's own _currency_legs(), simplified to the one case that
+   // covers every pair this platform trades: a plain 6-letter FX
+   // symbol with no suffix. Anything else (an exotic broker suffix, a
+   // non-FX instrument) sends NO NEWS= line for this tick rather than
+   // guess a currency pair wrong — the same fail-open-to-"EA hasn't
+   // reported this" behaviour the server already expects from an
+   // older EA that has never sent this field at all.
+   string sym = _Symbol;
+   if(StringLen(sym) != 6) return("");
+   string leg1 = StringSubstr(sym, 0, 3);
+   string leg2 = StringSubstr(sym, 3, 3);
+
+   datetime now  = TimeCurrent();
+   datetime from = now - NewsWindowHours * 3600;
+   datetime to   = now + NewsWindowHours * 3600;
+
+   MqlCalendarValue values[];
+   // <= 0 covers both "no high-impact events in the window" (0, a real
+   // answer — still sends "NEWS=" below so the server knows this EA
+   // DID check) and "the terminal has no calendar data at all for this
+   // broker" (-1 on error). Those two cases are deliberately told apart
+   // server-side by whether this whole function is called every tick,
+   // not by this return value — see mt5_bridge.py's NEWS= parsing.
+   int total = CalendarValueHistory(values, from, to);
+   if(total < 0) return("");
+
+   string out2 = "";
+   int sent = 0;
+   for(int i = 0; i < total && sent < NewsMaxEvents; i++)
+   {
+      MqlCalendarEvent ev;
+      if(!CalendarEventById(values[i].event_id, ev)) continue;
+      if(ev.importance != CALENDAR_IMPORTANCE_HIGH) continue;
+      MqlCalendarCountry country;
+      if(!CalendarCountryById(ev.country_id, country)) continue;
+      string ccy = country.currency;
+      if(ccy != leg1 && ccy != leg2) continue;
+      double mins = (double)(values[i].time - now) / 60.0;
+      if(sent > 0) out2 += ";";
+      out2 += ccy + "|high|" + DoubleToString(mins, 1);
+      sent++;
+   }
+   return("NEWS=" + out2 + "\n");
+}
+
+//+------------------------------------------------------------------+
 //| Command ids already executed (or rejected), persisted as the      |
 //| terminal's own global variables rather than an in-memory ring     |
 //| buffer — a ring buffer resets if the EA restarts, and the server  |
@@ -822,11 +907,13 @@ void HandleCommand(string cmd)
    }
 
    // v2.14's SERVER field adds one to each shape's field count:
-   // id|OPEN|side|lots|sl|tp|symbol|login|server|expiresAt (n==10) and
-   // id|CLOSE|ticket|login|server|expiresAt (n==6).
+   // id|OPEN|side|lots|sl|tp|symbol|login|server|expiresAt (n==10),
+   // id|CLOSE|ticket|login|server|expiresAt (n==6), and (v2.17)
+   // id|MODIFY|ticket|sl|tp|login|server|expiresAt (n==8).
    bool open = (action == "OPEN" && n == 10);
    bool close = (action == "CLOSE" && n == 6);
-   if(!open && !close)
+   bool modify = (action == "MODIFY" && n == 8);
+   if(!open && !close && !modify)
    {
       AckCommand(id, "MT5_ACCOUNT_REFUSED");
       return;
@@ -868,7 +955,7 @@ void HandleCommand(string cmd)
       else
          ok = trade.Sell(lots, _Symbol, 0.0, sl, tp, "ApexBot");
    }
-   else
+   else if(close)
    {
       ulong ticket = (ulong)StringToInteger(p[2]);
       if(ticket == 0 || !PositionSelectByTicket(ticket) ||
@@ -885,6 +972,28 @@ void HandleCommand(string cmd)
       }
       ok = trade.PositionClose(ticket);
    }
+   else // modify — replace SL/TP on an open position by ticket. Same
+        // binding and "wrong chart, try another" rules as CLOSE: a
+        // ticket that no longer matches an open position here is not
+        // this chart's to act on, not a terminal failure.
+   {
+      ulong ticket = (ulong)StringToInteger(p[2]);
+      if(ticket == 0 || !PositionSelectByTicket(ticket) ||
+         PositionGetString(POSITION_SYMBOL) != _Symbol)
+      {
+         AckRedeliverable(id, "WRONG_POSITION");
+         return;
+      }
+      if(!ReserveCommand(id)) return;
+      if(!IsCommandAccount(login, server))
+      {
+         AckCommand(id, "MT5_ACCOUNT_REFUSED");
+         return;
+      }
+      double sl = StringToDouble(p[3]);
+      double tp = StringToDouble(p[4]);
+      ok = trade.PositionModify(ticket, sl, tp);
+   }
    uint code = trade.ResultRetcode();
    bool done = ok && (code == TRADE_RETCODE_DONE || code == TRADE_RETCODE_DONE_PARTIAL);
    if(code == TRADE_RETCODE_TIMEOUT || code == TRADE_RETCODE_PLACED)
@@ -894,8 +1003,14 @@ void HandleCommand(string cmd)
       g_acks += "ACK=" + id + "|UNCERTAIN|0\n";
       return;
    }
-   string status = done ? (open ? "FILLED" : "CLOSED") : "REJECTED";
-   if(done && code == TRADE_RETCODE_DONE_PARTIAL) status = "PARTIAL";
+   string status;
+   if(modify)
+      status = done ? "MODIFIED" : "REJECTED";
+   else
+   {
+      status = done ? (open ? "FILLED" : "CLOSED") : "REJECTED";
+      if(done && code == TRADE_RETCODE_DONE_PARTIAL) status = "PARTIAL";
+   }
    AckCommand(id, status, trade.ResultPrice(), trade.ResultDeal());
    Print("ApexBridge: ", action, " ", id, " ", status, " (", code, ")");
 }
