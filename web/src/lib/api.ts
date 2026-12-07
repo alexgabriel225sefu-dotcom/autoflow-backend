@@ -630,6 +630,33 @@ export type MinLotRead = {
   minLot?: MinLot;
   reason?: string;
 };
+/** GET automation/setup/risk-preview. A read-only preview of what a Setup
+ *  rule WOULD risk, sized against the account's real current balance — not
+ *  a prediction of results, and never an order. `minLotSource` is "broker"
+ *  when the connected broker reported its own minimum order size, or
+ *  "estimate" when it could not (a known gap on some MT5 installs) and a
+ *  generic class-based guess was used instead. `worstCaseExposureUsd`/`Pct`
+ *  is this one trade's risk times `maxOpenPositions` — a disclosed upper
+ *  bound, not a claim that many positions will stack this way. */
+export type RiskPreview = {
+  symbol: string; timeframe: string; account: "demo" | "live";
+  balance: number;
+  stopSource: "default" | "client"; stopLossPips: number;
+  atrPips: number | null;
+  units: number; unitLabel: string;
+  minUnits: number; minLotSource: "broker" | "estimate";
+  minLotExceedsTarget: boolean;
+  riskPerTradeUsd: number; riskPerTradePct: number | null;
+  targetRiskUsd: number; targetRiskPct: number;
+  maxOpenPositions: number;
+  worstCaseExposureUsd: number; worstCaseExposurePct: number | null;
+  maxDailyLossUsd: number; maxDailyLossPct: number;
+  worstCaseExceedsDailyCap: boolean;
+  note: string;
+};
+export type RiskPreviewRead =
+  | { connected: boolean; status: "ok"; accountId?: string | number; mode?: string; riskPreview: RiskPreview }
+  | { connected: boolean; status: string; accountId?: string | number; mode?: string; reason?: string };
 export type RuleDoc = RuleSummary & Record<string, unknown>;
 
 /**
