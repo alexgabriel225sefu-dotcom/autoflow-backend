@@ -261,14 +261,14 @@ def floor_risk_ok(units: float, instrument: str, price: float,
 
     `tolerance` absorbs ordinary lot-step rounding.
     """
+    if hard_ceiling_usd is not None:
+        # Even a trade inside the sizing target must fit the remaining day.
+        return bool(stop_pips and hard_ceiling_usd > 0 and
+                    floor_risk_at(units, instrument, price, stop_pips) <= hard_ceiling_usd)
     if not risk_budget_usd or risk_budget_usd <= 0 or not stop_pips:
         return True
-    loss = floor_risk_at(units, instrument, price, stop_pips)
-    if loss <= risk_budget_usd * (1.0 + tolerance):
-        return True
-    if hard_ceiling_usd and hard_ceiling_usd > 0:
-        return loss <= hard_ceiling_usd
-    return False
+    return floor_risk_at(units, instrument, price, stop_pips) <= risk_budget_usd * (1 + tolerance)
+
 
 
 def daily_loss_headroom_usd(start_balance: float, limit_pct: float,

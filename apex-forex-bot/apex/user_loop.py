@@ -351,6 +351,14 @@ def leverage_for_symbol(broker, cfg, symbol, *, user_id=None, now=None):
     return None
 
 
+def _daily_order_pnl(user_id, dash):
+    """Match the daily stop by counting broker floating losses, never open gains."""
+    realised = float(strategies.get_session(user_id).get("dailyPnL") or 0)
+    if dash and dash.get("equitySource") == "broker":
+        realised += min(0.0, float(dash.get("floatingPnl") or 0))
+    return realised
+
+
 def broker_min_units(broker, symbol, fallback=0.0):
     """The broker's real minimum order size in units, or `fallback`.
 
@@ -5063,16 +5071,9 @@ def _loop(user_id, alert_fn, gen=None):
                     units = forex.calc_units(sizing_balance, per_trade_risk,
                                              stop_pips_eff, symbol, price,
                                              leverage=_lev, mult=risk_mult)
-                    floor = forex.safe_min_units(symbol, paper_balance, price,
-                                                 _lev, cfg.MARGIN_CAP)
-                # The BROKER's own minimum, when it will tell us. place_order
-                # raises anything below it up to that minimum — correct for the
-                # wire, but it happens after sizing, so without asking here the
-                # risk check below validates a number the broker will replace.
-                # 0.5% of $3,221 over a $48 stop is 0.33 oz of gold; the broker
-                # minimum is 1 oz, and the account has been trading gold at
-                # ~1.5% risk with nothing reporting it.
-                floor = max(floor, broker_min_units(broker, symbol, floor))
+                    floor = broker_min_units(broker, symbol, forex.min_units(symbol))
+                    if forex.required_margin(floor, symbol, price, _lev) > paper_balance * cfg.MARGIN_CAP:
+                        floor = 0
                 if not _lev:
                     pass
                 elif floor == 0:
@@ -5085,7 +5086,9 @@ def _loop(user_id, alert_fn, gen=None):
                     # This has to be decided HERE, before the branch below that
                     # actually places the order — setting entry_ok inside that
                     # branch would be read too late to stop anything.
-                    units = forex.round_units(max(units, floor), symbol)
+                    units = (broker.order_units(symbol, units)
+                             if hasattr(broker, "order_units")
+                             else forex.round_units(max(units, floor), symbol))
                     _budget = sizing_balance * per_trade_risk
                     # The client's OWN hard limit, not a multiple of the sizing
                     # target. A broker minimum is not negotiable, so refusing
@@ -5098,11 +5101,7 @@ def _loop(user_id, alert_fn, gen=None):
                     # whole limit let a second minimum-lot trade through after
                     # the first had already lost most of it, and the day ended
                     # at -4.9% against a 3% stop.
-                    try:
-                        _day_pnl = float(strategies.get_session(user_id)
-                                         .get("dailyPnL") or 0.0)
-                    except Exception:
-                        _day_pnl = 0.0
+                    _day_pnl = _daily_order_pnl(user_id, dash)
                     _hard = forex.daily_loss_headroom_usd(
                         sizing_balance,
                         float(getattr(cfg, "MAX_DAILY_LOSS_PCT", 4.0)),
@@ -5380,6 +5379,9 @@ def _loop(user_id, alert_fn, gen=None):
                                     _signal_intent = f"signal:{cfg.TIMEFRAME}:{symbol}:{action}:{bar}"
                                 else:
                                     _signal_intent = None
+                                if _stop_requested(user_id):
+                                    _persist_open_snapshot(_prev_snap)
+                                    raise _StopBeforeSend()
                                 _order_res = broker.place_order(
                                     action, units, symbol, sl=sl_price, tp=tp_price,
                                     client_order_id=_rid,
@@ -6431,7 +6433,22 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
                                   else cfg.RISK_PER_TRADE),
                                  stop_pips_eff, sym, price,
                                  leverage=_lev)
-    units = forex.round_units(max(units, forex.min_units(sym)), sym)
+    if hasattr(broker, "order_units"):
+        try:
+            units = broker.order_units(sym, units, allow_minimum=lots is None)
+        except Exception:
+            return {"ok": False, "side": side, "symbol": sym,
+                    "error": "cannot validate order against broker volume limits"}
+        headroom = forex.daily_loss_headroom_usd(
+            sizing_balance, float(getattr(cfg, "MAX_DAILY_LOSS_PCT", 4.0)),
+            _daily_order_pnl(user_id, dash))
+        if not forex.floor_risk_ok(units, sym, price, stop_pips_eff,
+                                   sizing_balance * cfg.RISK_PER_TRADE,
+                                   hard_ceiling_usd=headroom):
+            return {"ok": False, "side": side, "symbol": sym,
+                    "error": "order exceeds remaining daily loss limit"}
+    else:
+        units = forex.round_units(max(units, forex.min_units(sym)), sym)
     # Same unbounded-floor defect the automatic path had: when the risk-correct
     # size lands below the minimum lot, taking the lot anyway spends more than
     # the configured risk, without limit. An explicit `lots` is the client
@@ -6531,6 +6548,9 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
               f"intent could not be recorded, so nothing was sent")
         return {"ok": False, "error": "SNAPSHOT_UNAVAILABLE",
                 "side": side, "symbol": sym}
+    if origin in _STOPPABLE_ORIGINS and _stop_requested(user_id):
+        _persist_open_position(user_id, cfg, _prev_snapshot)
+        return _stopped_refusal(user_id, origin, side, sym)
     try:
         _res = broker.place_order(side, units, sym, sl=sl_price, tp=tp_price,
                                    client_order_id=_rid,

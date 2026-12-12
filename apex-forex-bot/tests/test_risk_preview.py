@@ -160,6 +160,32 @@ check("the stated stop is exactly the client's own",
       ok2["riskPreview"]["stopLossPips"] == 15.0, ok2)
 check("stopSource is echoed back", ok2["riskPreview"]["stopSource"] == "client")
 
+# Use the actual cTrader volume calculation with offline symbol metadata.
+from apex.brokers.ctrader import CtraderBroker
+
+
+class SteppedBroker(_Broker):
+    order_units = CtraderBroker.order_units
+    _order_volume = CtraderBroker._order_volume
+    min_units = CtraderBroker.min_units
+
+    def _symbol_id(self, symbol):
+        return 7
+
+    def _vol_rules(self, sid):
+        return 75_000, 75_000
+
+
+stepped = BR.risk_preview(
+    "u1", symbol="EURUSD", timeframe="1h", account="demo",
+    risk_percent=1, max_daily_loss_percent=4, max_open_positions=1,
+    stop_source="client", stop_loss_pips=15,
+    connection_fn=conn_fn("demo"), broker_fn=SteppedBroker)["riskPreview"]
+check("preview uses the broker minimum even below the generic FX floor",
+      stepped["minUnits"] == 750, stepped)
+check("preview prices the same rounded-down size as the wire",
+      stepped["units"] == 66000 and stepped["riskPerTradeUsd"] == 99, stepped)
+
 print("\n[4] the broker's own minimum is disclosed as an estimate when it "
       "cannot be read, never silently presented as the broker's own number")
 est = BR.risk_preview(

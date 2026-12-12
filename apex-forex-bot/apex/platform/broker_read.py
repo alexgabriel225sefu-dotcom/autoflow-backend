@@ -784,7 +784,7 @@ def quote(user_id, *, symbol, **kw):
 ATR_STOP_MULTIPLE = 2.5
 
 
-def estimate_min_lot(*, balance, risk_fraction, symbol, price, atr, broker_min=None):
+def estimate_min_lot(*, balance, risk_fraction, symbol, price, atr, broker_min=None, order_units=None):
     """What a typical entry on `symbol` would risk once the broker's minimum
     order size is applied, against what the client chose to risk.
 
@@ -809,9 +809,10 @@ def estimate_min_lot(*, balance, risk_fraction, symbol, price, atr, broker_min=N
     # The same floor the engine applies: never inside spread-and-noise.
     distance = max(ATR_STOP_MULTIPLE * atr, 20.0 * pip)
     stop_pips = forex.to_pips(distance, symbol, price)
-    floor = max(forex.min_units(symbol), float(broker_min or 0))
+    floor = float(broker_min or forex.min_units(symbol))
     wanted = forex.calc_units(balance, risk_fraction, stop_pips, symbol, price)
-    units = forex.round_units(max(wanted, floor), symbol)
+    units = (order_units(symbol, wanted) if order_units else
+             forex.round_units(max(wanted, floor), symbol))
     risk_usd = forex.floor_risk_at(units, symbol, price, stop_pips)
     target_usd = balance * risk_fraction
     return {
@@ -862,7 +863,8 @@ def min_lot(user_id, *, symbol, timeframe, risk_percent, **kw):
             mn = None
         out = estimate_min_lot(
             balance=b.get_balance(), risk_fraction=risk / 100.0, symbol=sym,
-            price=bars[-1]["close"], atr=atr, broker_min=mn)
+            price=bars[-1]["close"], atr=atr, broker_min=mn,
+            order_units=getattr(b, "order_units", None))
         if out is None:
             raise RuntimeError("could not estimate the minimum-size risk")
         out.update(symbol=sym, timeframe=tf,
@@ -936,10 +938,11 @@ def risk_preview(user_id, *, symbol, timeframe, account, risk_percent,
             stop_pips = forex.to_pips(distance, symbol, price)
         atr_pips = (round(forex.to_pips(atr, symbol, price), 1)
                     if atr else None)
-        floor = max(forex.min_units(symbol), float(mn or 0))
+        floor = float(mn or forex.min_units(symbol))
         risk_fraction = risk_percent / 100.0
         wanted = forex.calc_units(balance, risk_fraction, stop_pips, symbol, price)
-        units = forex.round_units(max(wanted, floor), symbol)
+        units = (b.order_units(symbol, wanted) if hasattr(b, "order_units") else
+                 forex.round_units(max(wanted, floor), symbol))
         risk_usd, risk_pct_actual = forex.entry_risk(
             units, symbol, price, stop_pips, balance)
         target_usd = balance * risk_fraction
