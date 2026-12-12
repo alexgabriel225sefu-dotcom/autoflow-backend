@@ -734,8 +734,10 @@ class CtraderBroker:
         req.symbolId.append(sid)
         res = self._rpc(req, ProtoOASymbolByIdRes)
         sym = res.symbol[0] if res.symbol else None
-        mn = int(getattr(sym, "minVolume", 0) or 0) or 100_000
-        st = int(getattr(sym, "stepVolume", 0) or 0) or mn
+        mn = int(getattr(sym, "minVolume", 0) or 0)
+        st = int(getattr(sym, "stepVolume", 0) or 0)
+        if mn <= 0 or st <= 0:
+            raise ValueError("Missing cTrader volume rules")
         dg = int(getattr(sym, "digits", 0) or 0)
         lev_id = int(getattr(sym, "leverageId", 0) or 0)
         self._vol_cache[sid] = (mn, st)
@@ -745,24 +747,25 @@ class CtraderBroker:
             self._leverageid_cache[sid] = lev_id
         return mn, st
 
+    def _order_volume(self, sid, units, *, allow_minimum=False):
+        """Return integer hundredths. Only pre-risk sizing may raise to minimum."""
+        from decimal import Decimal
+        minimum, step = self._vol_rules(sid)
+        requested = int(Decimal(str(units)) * 100)
+        if requested < minimum:
+            if not allow_minimum or requested < 0:
+                raise ValueError("Order below cTrader minimum volume")
+            return minimum
+        return minimum + (requested - minimum) // step * step
+
+    def order_units(self, instrument, units, *, allow_minimum=True):
+        return self._order_volume(self._symbol_id(instrument), units,
+                                  allow_minimum=allow_minimum) / 100
+
     def min_units(self, instrument=None):
         """The broker's real minimum order size for `instrument`, IN UNITS.
 
-        The risk layer has to know this. `place_order` raises any order below
-        it up to the minimum (`max(mn, ...)`), which is correct for the wire —
-        the broker would reject a smaller one — but it happens AFTER position
-        sizing, so a size chosen to risk 0.5% could arrive at the broker
-        several times larger with nothing checking it again.
-
-        That is live, not hypothetical: 0.5% of $3,221 over a $48 stop is
-        0.33 oz of gold, the broker's minimum is 1 oz, and the account has
-        been trading gold at ~1.5% risk instead of the configured 0.5%.
-        forex.min_units() cannot see this — it returns a generic per-class
-        guess (0.01 for metals), so the risk check passed on a number the
-        broker was never going to accept.
-
-        Returns None when the broker cannot be asked, so the caller falls back
-        to the generic floor rather than treating "unknown" as "no minimum".
+        Return None if the broker cannot supply the rules.
         """
         try:
             sid = self._symbol_id(instrument)
@@ -1416,11 +1419,6 @@ class CtraderBroker:
     # -- orders ---------------------------------------------------------------
     def place_order(self, side, units, instrument=None, sl=None, tp=None,
                      client_order_id=None):
-        # Accepted for interface parity with MT5Broker (whose durable queue
-        # relies on it to make a caller's retry idempotent) but unused here:
-        # a cTrader order is a single synchronous broker call with no
-        # separate durable-queue append to deduplicate, so there is nothing
-        # for this id to key off on this side.
         sym = _to_ct_symbol(instrument or self._c.SYMBOL)
         if getattr(self._c, "PAPER_TRADING", True):
             print(f"[PAPER][cTrader] {side} {units} {sym} sl={sl} tp={tp}")
@@ -1431,24 +1429,11 @@ class CtraderBroker:
         req.symbolId = sid
         req.orderType = ProtoOAOrderType.MARKET
         req.tradeSide = ProtoOATradeSide.BUY if side == "BUY" else ProtoOATradeSide.SELL
-        # cTrader volume is in units × 100 (hundredths of a unit). Min/step
-        # differ per instrument class (FX 0.01 lot = 1,000 units; gold 1 oz;
-        # indices 1 contract) — ask the broker instead of assuming FX.
-        vol_h = int(round(float(units) * 100))
-        try:
-            mn, st = self._vol_rules(sid)
-        except Exception:
-            # Fail SAFE per class: applying the FX 0.01-lot floor (100k) to a
-            # fractional-unit instrument would inflate the order by orders of
-            # magnitude if the symbol-details RPC hiccups. For non-FX never
-            # inflate — send the requested size and let the broker reject a
-            # sub-minimum order.
-            from apex import forex as _fx
-            if _fx._is_fx(_fx._norm(instrument or self._c.SYMBOL)):
-                mn, st = 100_000, 100_000
-            else:
-                mn, st = 1, 1
-        req.volume = max(mn, (vol_h // st) * st)
+        req.volume = self._order_volume(sid, units)
+        if client_order_id:
+            # The gate already claimed this deterministic ledger ID. Keep it
+            # on the request across the relative-stop retry as well.
+            req.clientOrderId = str(client_order_id)
         # Slippage ceiling, when the operator has set one. MARKET takes
         # whatever the book offers; MARKET_RANGE refuses a fill further than
         # `slippageInPoints` from the price we actually decided on, and a

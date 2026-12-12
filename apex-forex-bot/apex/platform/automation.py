@@ -56,10 +56,11 @@ from apex.platform import store as _store
 from apex.platform.weekend import CLOSED_MESSAGE as _WEEKEND_MESSAGE
 
 STOPPED = "stopped"
+STOPPING = "stopping"
 RUNNING = "running"
 PAUSED = "paused"
 BLOCKED = "blocked"
-STATES = (STOPPED, RUNNING, PAUSED, BLOCKED)
+STATES = (STOPPED, STOPPING, RUNNING, PAUSED, BLOCKED)
 LICENCE_BLOCK_REASON = (
     "the licence is not active, so automation is not running")
 LOOP_DOWN_REASON = "the loop is not running"
@@ -836,6 +837,14 @@ def _allocation_balance(user_id):
     return None
 
 
+def _stop_interrupted_start(user_id, previous, revive):
+    current = _read(user_id)
+    state = current.get("state")
+    # A complete stop may have landed while the starter was blocked.
+    return (state == STOPPING or (revive and state != RUNNING)
+            or (state == STOPPED and current.get("updatedAt") != previous.get("updatedAt")))
+
+
 @mt5_transition.serialized(AutomationRefused)
 def start(user_id, rule_doc_id, *, starter=None, now=None,
           mode_lister=None, revive=False):
@@ -851,6 +860,8 @@ def start(user_id, rule_doc_id, *, starter=None, now=None,
     corr = uuid.uuid4().hex
 
     rec = _read(user_id)
+    if rec.get("state") == STOPPING:
+        raise AutomationRefused("STOPPED_MEANWHILE", "automation is still stopping")
     if (rec.get("state") == RUNNING and rec.get("ruleDocId") == rule_doc_id
             and not revive):
         # Idempotent on purpose: a double-tapped button, a retried request or
@@ -922,7 +933,7 @@ def start(user_id, rule_doc_id, *, starter=None, now=None,
     # and leave a loop trading under a record that says STOPPED. Asked again
     # now that this start holds the lock, which is the last point where a
     # concurrent stop is still visible before the engine is touched.
-    if revive and _read(user_id).get("state") != RUNNING:
+    if _stop_interrupted_start(user_id, rec, revive):
         if held:
             try:
                 user_store.release_claim(lock, corr)
@@ -1027,7 +1038,7 @@ def start(user_id, rule_doc_id, *, starter=None, now=None,
     # there. The engine has just been started; a stop that landed while it came
     # up has written STOPPED, and writing RUNNING now would erase it. Halt what
     # was just started rather than leave it trading.
-    if revive and _read(user_id).get("state") != RUNNING:
+    if _stop_interrupted_start(user_id, rec, revive):
         try:
             _halt(user_id, None)
         except Exception:                                   # noqa: BLE001
@@ -1541,14 +1552,9 @@ def stop(user_id, *, stopper=None):
     if rec.get("state") == STOPPED:
         return dict(status(user_id), stopped=False, alreadyStopped=True,
                     **_flatten_answer(rec))
-    # THE INTENT IS WRITTEN BEFORE THE LOOP IS HALTED, not after. It used to be
-    # the last step, so for the length of the halt the record still said RUNNING
-    # over a loop that was gone - which is exactly what the supervisor looks for
-    # and revives. A revive that landed in that gap brought the loop back and
-    # the late STOPPED write then reported "stopped" over a loop that was
-    # trading again. With STOPPED already on the record, the supervisor skips it.
+    # Keep starts and revives out while the halt is in progress.
     prior = dict(rec)
-    _write(user_id, dict(_STOPPED_RECORD))
+    _write(user_id, dict(rec, state=STOPPING))
     try:
         stopped_here = _halt(user_id, stopper)
     except Exception:
@@ -1556,7 +1562,7 @@ def stop(user_id, *, stopper=None):
         # back rather than report a stop that did not happen.
         _write(user_id, prior)
         raise
-    # A start that began before the record said STOPPED may still be bringing a
+    # A start that began before the record said STOPPING may still be bringing a
     # loop up, or about to write RUNNING back. Wait (bounded) for it to finish,
     # halt once more, and repair the record if it was overwritten.
     stopped_here = _settle_stop(user_id, stopper) or stopped_here
@@ -1612,7 +1618,7 @@ def stop_for_mt5_account(user_id, generation):
 
 
 def _settle_stop(user_id, stopper):
-    """After the record says STOPPED: make sure no start still in flight wins.
+    """After the record says STOPPING: make sure no start still in flight wins.
 
     Takes the start lock if it can within `_STOP_SETTLE_S` (a start holds it
     while the engine comes up), halts again, and checks the record still says
@@ -1639,9 +1645,10 @@ def _settle_stop(user_id, stopper):
                 stopped = bool(_halt(user_id, stopper)) or stopped
             except Exception:                               # noqa: BLE001
                 pass
-            if _read(user_id).get("state") == STOPPED:
+            if _read(user_id).get("state") == STOPPING:
                 break
-            _write(user_id, dict(_STOPPED_RECORD))
+            _write(user_id, dict(_STOPPED_RECORD, state=STOPPING))
+        _write(user_id, dict(_STOPPED_RECORD))
     finally:
         if token is True:
             try:
