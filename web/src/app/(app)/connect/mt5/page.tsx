@@ -173,7 +173,7 @@ export default function ConnectMt5Page() {
       </div>
 
       <div className="notice notice-accent">
-        Your MT5 broker login never reaches this platform. The bridge secret
+        Your MT5 password stays in MetaTrader. The EA shares your account number and server. The bridge secret
         below only authorises your own EA to relay through our server — it
         cannot move money or see your broker credentials.
       </div>
@@ -220,7 +220,7 @@ export default function ConnectMt5Page() {
                   <span className="pill pill-muted">Mode not reported yet</span>
                 )}{" "}
                 {data.isCurrentBroker
-                  ? "MT5 is your active broker."
+                  ? "MT5 is your active broker. Add or remove instruments in Market Watch. One EA on any chart covers them all."
                   : "MT5 is linked, but cTrader is still your active broker."}
                 {/* A linked-but-inactive account used to require scrolling
                     down to Step 3 to find Activate at all — and Step 3 only
@@ -250,7 +250,7 @@ export default function ConnectMt5Page() {
                   ? " Restarting the EA can take up to 90 seconds to reconnect — this is expected, not an error."
                   : ""}
                 {data.eaTimeframeMinutes != null
-                  ? ` Chart timeframe: ${eaTimeframeLabel(data.eaTimeframeMinutes)}.`
+                  ? ` EA timeframe: ${eaTimeframeLabel(data.eaTimeframeMinutes)}.`
                   : ""}
               </p>
               {/* The EA's TIMEFRAME input defaults to M5
@@ -263,9 +263,9 @@ export default function ConnectMt5Page() {
                   wizard. */}
               {data.eaTimeframeMinutes === 5 ? (
                 <p className="muted" style={{ marginTop: ".4rem", fontSize: ".82rem" }}>
-                  Your EA chart is on the default M5 timeframe. If the
+                  Your EA is using the default M5 timeframe. If the
                   strategy you run through Trade uses a different one,
-                  update the chart (or the EA&rsquo;s TIMEFRAME input) to match —
+                  update the EA&rsquo;s Timeframe input to match —
                   otherwise it cannot read candles for that strategy.
                 </p>
               ) : null}
@@ -342,7 +342,7 @@ export default function ConnectMt5Page() {
               <li style={{ marginBottom: ".5rem" }}>
                 Copy <code className="mono">ApexBridge.mq5</code> into your
                 MetaTrader <code className="mono">MQL5\Experts</code> folder
-                (File &rarr; Open Data Folder).
+                (File &rarr; Open Data Folder). Compile it in MetaEditor (F7).
               </li>
               <li style={{ marginBottom: ".5rem" }}>
                 Tools &rarr; Options &rarr; Expert Advisors &rarr; check
@@ -357,8 +357,9 @@ export default function ConnectMt5Page() {
                 </div>
               </li>
               <li style={{ marginBottom: ".5rem" }}>
-                Attach <strong>ApexBridge</strong> to a <strong>EURUSD,
-                M5</strong> chart. Paste the bridge secret from Step 1 into
+                Open Market Watch (Ctrl+M) and add the instruments you want to trade.
+                Attach <strong>ApexBridge 2.20</strong> once to any chart.
+                Set the EA timeframe to match your strategy (M5 by default). Paste the bridge secret from Step 1 into
                 the EA&rsquo;s <code className="mono">Secret</code> input.
               </li>
               <li>Enable the <strong>Algo Trading</strong> toolbar button.</li>

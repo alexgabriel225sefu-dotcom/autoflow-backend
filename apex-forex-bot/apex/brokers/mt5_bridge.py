@@ -7,8 +7,7 @@ MT_BRIDGE_SECRET, one global `_state` dict. That is why it was pulled out of
 `apex/brokers/__init__.py`'s registry — a second user's EA could read or feed
 the first user's state, because there was no per-user anything to check.
 
-This module is the same wire protocol (the EA in mt5/ApexBridge.mq5 needs no
-changes at all) but every piece of state is keyed by user_id, and every
+Every snapshot is keyed by user_id and every
 secret is unique to one user, generated when THEY connect MT5, never shared.
 Compromising one user's bridge secret exposes exactly one user's MT5 account
 and nothing else — the property mtbridge.py never had.
@@ -28,11 +27,17 @@ unacceptable, this is what the alternative looks like."
 
 WHAT THE PLATFORM NEVER SEES
 
-No MT5 login, no MT5 password, no broker server name. The bridge secret this
+No MT5 password. The bridge secret this
 module hands out authorises *relaying through our server*, nothing at the
 broker. The EA itself holds the only thing that can reach the trade server.
 
-WIRE FORMAT (v2.14, 2026-12 — see mt5/ApexBridge.mq5's own version note):
+EA 2.20 replaces SYMBOL/BID/ASK/SPEC/POSITION/CANDLE with an atomic snapshot:
+    MARKET_WATCH=1
+    WATCH=rawSymbol|bid|ask|contractSize|volMin|volStep|volMax|digits|tradeMode
+    HOLD=rawSymbol|ticket|side|lots|entry|sl|tp|profit
+    BAR=rawSymbol|time|open|high|low|close|volume
+The server replies BARS=rawSymbol for recently requested candle windows.
+The remaining fields and the legacy single-chart format are below:
 
     SECRET=...                          this user's bridge token
     INSTALL=...                          persistent per-terminal id
@@ -93,6 +98,7 @@ so mt5_link.activate() and place_order() both refuse (MODE_UNVERIFIED /
 MT5_ACCOUNT_REFUSED) until it upgrades, rather than binding a command to
 the login alone.
 """
+from collections import Counter
 from decimal import Decimal
 import math
 import re
@@ -800,6 +806,8 @@ def _open_lots(st, units):
     if not all(v.is_finite() and v > 0 for v in (contract, step, minimum, amount)):
         raise RuntimeError("MT5 bridge: invalid order volume")
     lots = (amount // (contract * step)) * step
+    if st.get("vol_max") and lots > Decimal(str(st["vol_max"])):
+        raise RuntimeError("MT5 bridge: order exceeds broker maximum")
     if lots < minimum:
         raise RuntimeError(f"MT5 bridge: {lots} lots is below this symbol's broker minimum "
                            f"of {minimum:.{max(2, -minimum.as_tuple().exponent)}f} — refusing to round up")
@@ -913,7 +921,7 @@ def parse_sync(body):
         if not sep:
             continue
         key = key.strip().upper()
-        if key in ("CANDLE", "ACK", "DEAL"):
+        if key in ("CANDLE", "ACK", "DEAL", "WATCH", "HOLD", "BAR"):
             records.append((key, value))
         elif key in fields:
             raise InvalidSync("duplicate sync field")
@@ -938,6 +946,88 @@ def _claim_install(user_id, generation, install):
     if not current:
         raise user_store.StoreUnavailable("could not confirm MT5 installation")
     return current == install
+
+
+def _market_watch(records, previous):
+    """Replace the entire snapshot. Only carry ticket age and recent bar subscriptions."""
+    markets, positions, bars = {}, {}, {}
+    for key, value in records:
+        if key not in ("WATCH", "HOLD", "BAR"):
+            continue
+        raw, *parts = value.split("|")
+        if not raw or len(raw) > 64 or not raw.isprintable():
+            raise InvalidSync("invalid symbol")
+        if key == "WATCH":
+            # MT5 ENUM_SYMBOL_TRADE_MODE. Disabled symbols are omitted.
+            trade_mode = int(parts.pop()) if len(parts) == 8 else 4
+            if trade_mode not in (1, 2, 3, 4):
+                raise InvalidSync("invalid trade mode")
+            bid, ask, contract, minimum, step, maximum, digits = map(float, parts)
+            values = (bid, ask, contract, minimum, step, maximum)
+            if digits not in range(9) or raw in markets or not all(map(math.isfinite, values)):
+                raise InvalidSync("invalid instrument")
+            # Keep indices and stock names intact. Accept common FX suffixes.
+            base = raw.upper().split(".")[0]
+            symbol = _to_bot_symbol(raw) if re.fullmatch(r"[A-Z]{6}[M]?", base) else raw.upper()
+            markets[raw] = dict(raw_symbol=raw, symbol=symbol, bid=bid, ask=ask,
+                                contract_size=contract, vol_min=minimum, vol_step=step,
+                                vol_max=maximum, digits=int(digits), trade_mode=trade_mode,
+                                invalid_spec=min(contract, minimum, step) <= 0 or maximum < minimum,
+                                requested=previous.get("markets", {}).get(raw, {}).get("requested", 0))
+        elif key == "HOLD":
+            ticket, side, *numbers = parts
+            lots, entry, sl, tp, profit = map(float, numbers)
+            if (not ticket.isdecimal() or ticket in positions or side not in ("BUY", "SELL")
+                    or lots <= 0 or not all(map(math.isfinite, (lots, entry, sl, tp, profit)))):
+                raise InvalidSync("invalid position")
+            old = previous.get("tickets", {}).get(ticket, {})
+            positions[ticket] = dict(raw_symbol=raw, ticket=ticket, side=side, lots=lots,
+                                     entry=entry, sl=sl or None, tp=tp or None, profit=profit,
+                                     first_seen_at=old.get("first_seen_at") or time.time())
+        else:
+            stamp, op, high, low, close, volume = map(float, parts)
+            if not all(map(math.isfinite, (stamp, op, high, low, close, volume))):
+                raise InvalidSync("invalid candle")
+            bars.setdefault(raw, []).append(dict(time=int(stamp), open=op, high=high,
+                                                 low=low, close=close, volume=volume))
+    counts = Counter(_normalize_symbol(m["symbol"]) for m in markets.values())
+    for raw, market in markets.items():
+        market["ambiguous"] = counts[_normalize_symbol(market["symbol"])] > 1
+        market["candles"] = bars.get(raw, [])
+    return markets, positions
+
+
+def _can_open(market, side):
+    mode = market.get("trade_mode", 4)
+    return mode == 4 or (mode == 1 and side == "BUY") or (mode == 2 and side == "SELL")
+
+
+def _market(st, instrument):
+    if "markets" not in st:
+        have = st["symbol"]
+        if instrument is not None and have and _normalize_symbol(instrument) != _normalize_symbol(have):
+            raise RuntimeError(f"MT5 bridge: requested {instrument!r} but the EA is attached to "
+                               f"{have!r} — this bridge serves exactly one symbol at a time")
+        return st
+    if instrument in st["markets"] and not st["markets"][instrument]["ambiguous"]:
+        return st["markets"][instrument]
+    matches = [m for m in st["markets"].values() if instrument is None or
+               _normalize_symbol(m["symbol"]) == _normalize_symbol(instrument)]
+    if len(matches) != 1:
+        raise RuntimeError(f"MT5 bridge: {instrument!r} missing or ambiguous in Market Watch")
+    return matches[0]
+
+
+def _positions(st):
+    if "tickets" in st:
+        return st["tickets"].values()
+    return [st["position"]] if st["position"] else []
+
+
+def _position_market(st, pos):
+    if "markets" not in st:
+        return st
+    return st["markets"].get(pos["raw_symbol"], {"symbol": pos["raw_symbol"]})
 
 
 def handle_parsed_sync(fields, records):
@@ -970,12 +1060,12 @@ def handle_parsed_sync(fields, records):
 
     try:
         with mt5_transition.hold(user_id):
-            return _sync_account(user_id, token, fields, candles, deals, acks)
+            return _sync_account(user_id, token, fields, candles, deals, acks, records)
     except mt5_transition.Busy:
         return 503, "ERR=MT5_TRANSITION_BUSY"
 
 
-def _sync_account(user_id, token, fields, candles, deals, acks):
+def _sync_account(user_id, token, fields, candles, deals, acks, records):
     install = fields.get("INSTALL") or ""
     if install and (len(install) > 80 or not all(c.isascii() and
                     (c.isalnum() or c in "-_") for c in install)):
@@ -1023,6 +1113,18 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
             st = _fresh_user_state()
         else:
             st = st.copy()
+        if ("MARKET_WATCH" in fields and fields["MARKET_WATCH"] != "1") or (
+                "MARKET_WATCH" not in fields and any(k in ("WATCH", "HOLD", "BAR") for k, _ in records)):
+            return 400, "ERR=invalid_market_watch"
+        if "MARKET_WATCH" in fields:
+            previous = st if (login, server) == (st.get("login"), st.get("server")) else {}
+            try:
+                st["markets"], st["tickets"] = _market_watch(records, previous)
+            except (ValueError, OverflowError):
+                return 400, "ERR=invalid_market_watch"
+        else:
+            st.pop("markets", None)
+            st.pop("tickets", None)
         st["generation"] = generation
         st["session"] = session
         st["login"] = login
@@ -1167,6 +1269,28 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
         now = int(time.time())
         active_login = rec.get("mt5_active_login")
         raw_symbol_now = fields.get("SYMBOL") or ""
+
+        def eligible(cmd):
+            raw = cmd.get("symbol")
+            if "markets" not in st:
+                return not raw or _normalize_symbol(raw) == _normalize_symbol(raw_symbol_now)
+            if raw not in st["markets"]:
+                return False
+            parts = cmd["line"].split("|")
+            if parts[1] in ("MODIFY", "CLOSE"):
+                return st["tickets"].get(parts[2], {}).get("raw_symbol") == raw
+            market = st["markets"][raw]
+            if (market["ambiguous"] or not _can_open(market, parts[2])
+                    or not 0 < market["bid"] <= market["ask"]
+                    or cmd.get("contract_size", market["contract_size"]) != market["contract_size"]):
+                return False
+            # Recheck the grid at dispatch. A change of contract size or
+            # volume step must never increase the risk of a queued OPEN.
+            try:
+                return _open_lots(market, cmd.get("requested_units")) == Decimal(parts[3])
+            except (ArithmeticError, RuntimeError, ValueError):
+                return False
+
         active_account_matches = active_login == login and rec.get("mt5_active_server") == server
         allow_dispatch = (mode == "demo" and bool(login)
                           and (rec.get("broker_kind") != "mt5" or active_account_matches))
@@ -1286,16 +1410,7 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                 if cmd["id"] < _NEW_ID_BASE or cmd.get("refused") or expires is None or now > expires:
                     result.append(cmd)
                     continue
-                if (cmd.get("symbol") and _normalize_symbol(cmd.get("symbol"))
-                        != _normalize_symbol(raw_symbol_now)):
-                    # Eligible for dispatch, but not to the chart syncing
-                    # right now — leave it NOT delivered so it is not
-                    # considered sent (and does not block on a reply that
-                    # was never asked for) until a sync from the matching
-                    # symbol actually transmits it. See the CMD= filter
-                    # below, which this keeps consistent with: a command
-                    # only becomes "delivered" when it is one that filter
-                    # would actually include in the response.
+                if not eligible(cmd):
                     result.append(cmd)
                     continue
                 result.append({**cmd, "delivered": True, "ever_delivered": True})
@@ -1324,6 +1439,9 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
         if current.get("mt5_generation") != generation:
             return 403, "ERR=bad secret"
         out = "OK\n"
+        for raw, market in st.get("markets", {}).items():
+            if time.time() - market["requested"] < 180:
+                out += f"BARS={raw}\n"
         if allow_dispatch and not account_refused:
             try:
                 _, confirmed_lease, _ = _load_queue_state(user_id, generation)
@@ -1340,9 +1458,7 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                            and not _outcome_for(user_id, cmd["id"])
                            and cmd.get("login") == login
                            and cmd.get("server") == server
-                           and (not cmd.get("symbol")
-                                or _normalize_symbol(cmd.get("symbol"))
-                                   == _normalize_symbol(raw_symbol_now))
+                           and eligible(cmd)
                            and (_cmd_expires_at(cmd["line"]) or 0) >= now
                            and not _queued_open_stopped(user_id, cmd))
             # Only for commands that can no longer be (re)delivered — a
@@ -1427,35 +1543,25 @@ class MT5Broker:
                 "MetaTrader? (no sync in the last 90s)")
 
     def current_symbol(self):
-        return self._state()["symbol"]
+        symbols = self.list_symbols()
+        return symbols[0] if len(symbols) == 1 else None
 
     def position_reported(self):
-        return self._state()["position"]
+        positions = list(_positions(self._state()))
+        return positions[0] if len(positions) == 1 else None
 
     def is_connected(self):
         return is_connected(self.user_id)
 
     def _check_symbol(self, instrument):
-        """Refuse a request for a different symbol than the one the EA is
-        actually attached to, instead of silently answering for the wrong
-        instrument. The bridge serves exactly one symbol at a time — there
-        is nothing to route a mismatched request to."""
-        if instrument is None:
-            return
-        have = self._state()["symbol"]
-        if not have:
-            return
-        if _normalize_symbol(instrument) != _normalize_symbol(have):
-            raise RuntimeError(
-                f"MT5 bridge: requested {instrument!r} but the EA is "
-                f"attached to {have!r} — this bridge serves exactly one "
-                f"symbol at a time")
+        return _market(self._state(), instrument)
 
     def get_bid_ask(self, instrument=None):
         self._fresh()
-        self._check_symbol(instrument)
-        st = self._state()
-        return st["bid"], st["ask"]
+        market = self._check_symbol(instrument)
+        if "trade_mode" in market and not 0 < market["bid"] <= market["ask"]:
+            raise RuntimeError("MT5 quote unavailable")
+        return market["bid"], market["ask"]
 
     def get_price(self, instrument=None):
         bid, ask = self.get_bid_ask(instrument)
@@ -1478,19 +1584,12 @@ class MT5Broker:
         forex.min_units()'s generic per-class guess rather than treating
         "unknown" as "no minimum".
 
-        Only ever known for the symbol the EA is actually attached to —
-        this bridge serves exactly one symbol at a time, see
-        _check_symbol — and only once the EA has reported it via SPEC=
-        (every EA since v2.10; a pre-2.10 EA that has never synced SPEC=
-        leaves `vol_min` unset). A request for any other symbol returns
-        None exactly like an unreachable cTrader lookup does.
         """
         try:
-            self._check_symbol(instrument)
+            st = self._check_symbol(instrument)
         except Exception as e:
             print(f"[MT5:{self.user_id}] min_units({instrument}) unavailable: {e}")
             return None
-        st = self._state()
         vol_min = st.get("vol_min")
         if not vol_min:
             return None
@@ -1525,7 +1624,11 @@ class MT5Broker:
 
     def get_candles(self, instrument=None, interval=None, limit=None, to_ts=None):
         self._fresh()
-        self._check_symbol(instrument)
+        with _lock:
+            state = _state_for(self.user_id)
+            market = _market(state, instrument)
+            if "markets" in state:
+                market["requested"] = time.time()
         if to_ts is not None:
             # The EA has no concept of "as of an earlier time" — it only
             # ever streams its current CandleCount-wide live window. Serving
@@ -1535,27 +1638,22 @@ class MT5Broker:
                 "MT5 bridge: historical/anchored candle reads are not "
                 "supported — the EA only reports its live window")
         want_min = _interval_minutes(interval)
-        have_min = self._state().get("timeframe_min")
+        have_min = state.get("timeframe_min")
         if want_min is not None and have_min is not None and want_min != have_min:
             raise RuntimeError(
                 f"MT5 bridge: requested {interval} candles but the EA is "
                 f"configured for a {have_min}-minute chart")
-        candles = list(self._state()["candles"])
+        candles = list(market["candles"])
         if not candles:
             raise RuntimeError("MT5 bridge: no candle data received from the EA yet")
         return candles[-(limit or cfg.CANDLES):]
 
     def list_symbols(self):
-        """The one symbol the EA's chart is attached to, or none yet known.
-
-        The wire protocol has no symbol-list query — the EA reports market
-        data for whatever chart it sits on and nothing else — so this is
-        not "every tradable instrument", only the honest single-element (or
-        empty) answer to what this account can actually show data for right
-        now."""
         self._fresh()
-        sym = self._state()["symbol"]
-        return [sym] if sym else []
+        st = self._state()
+        if "markets" in st:
+            return [m["symbol"] for m in st["markets"].values() if m["trade_mode"] != 3]
+        return [st["symbol"]] if st["symbol"] else []
 
     def get_balance(self):
         if cfg.PAPER_TRADING:
@@ -1564,36 +1662,30 @@ class MT5Broker:
         return self._state()["balance"]
 
     def get_all_positions(self):
-        """Every open position — at most one, because the EA (and the
-        platform's own risk policy) never holds more than one at a time.
-        Same row shape as CtraderBroker.get_all_positions, with the fields
-        the EA actually reports and nothing invented for the rest: no swap,
-        commission, margin or label, because mt5/ApexBridge.mq5's POSITION=
-        line does not carry them. `openTime` is this platform's own
-        first-observed timestamp for the ticket (see _sync_account's
-        `first_seen_at`) — a close approximation of the real open time,
-        not the EA's own, since the wire protocol has none."""
         if cfg.PAPER_TRADING:
             return []
         self._fresh()
         st = self._state()
-        pos = st["position"]
-        if not pos:
-            return []
-        symbol = st["symbol"]
-        return [{
-            "symbol": symbol, "side": pos["side"],
-            "units": round(pos["lots"] * _contract_size(st), 2),
-            "entryPrice": pos["entry"] or None,
-            "stopLoss": pos.get("sl"), "takeProfit": pos.get("tp"),
-            "positionId": pos.get("ticket"),
-            "openTime": pos.get("first_seen_at"),
-        }]
+        rows = []
+        for pos in _positions(st):
+            market = _position_market(st, pos)
+            rows.append({
+                "symbol": market["symbol"], "side": pos["side"],
+                "units": round(pos["lots"] * _contract_size(market), 2),
+                "entryPrice": pos["entry"] or None,
+                "stopLoss": pos.get("sl"), "takeProfit": pos.get("tp"),
+                "positionId": pos.get("ticket"), "openTime": pos.get("first_seen_at"),
+            })
+        return rows
 
-    def mt5_order_units(self, units):
+    def mt5_order_units(self, units, instrument=None):
         self._fresh()
-        st = self._state()
+        st = self._check_symbol(instrument)
         return float(_open_lots(st, units) * Decimal(str(_contract_size(st))))
+
+    def order_units(self, instrument, units):
+        """Use the same volume grid in platform risk previews and execution."""
+        return self.mt5_order_units(units, instrument)
 
     def floating_loss(self):
         self._fresh()
@@ -1616,52 +1708,15 @@ class MT5Broker:
             return {}
         self._fresh()
         st = self._state()
-        pos = st["position"]
-        if not pos:
-            return {}
-        ticket = pos.get("ticket")
-        profit = pos.get("profit")
-        if ticket is None or profit is None:
-            return {}
-        return {str(ticket): float(profit)}
+        return {str(p["ticket"]): float(p["profit"]) for p in _positions(st)
+                if p.get("ticket") is not None and p.get("profit") is not None}
 
     def get_open_position(self, instrument=None):
-        """The open position for `instrument`, or None when flat there.
-
-        Required by the automation loop's own tick — it calls this for the
-        focused symbol every cycle, and for every OTHER watchlist symbol
-        while scanning multi-position mode, expecting a plain None back for
-        the ones nothing is open on. Before this method existed, MT5Broker
-        had no `get_open_position` at all and that call raised
-        AttributeError on every single tick — the reason automation refused
-        to start on an MT5 account outright (see automation._preflight).
-
-        Unlike `_check_symbol` (used by the single-symbol market-data reads),
-        this must NOT raise for a symbol other than the EA's own — the
-        multi-position scan asking about a watchlist symbol this bridge
-        genuinely has no position on is not a broker error, it is a correct
-        'nothing here' answer, same as cTrader's own per-symbol filter
-        returns None rather than raising for a symbol with no open
-        position."""
-        if cfg.PAPER_TRADING:
-            return None
-        self._fresh()
-        st = self._state()
-        pos = st["position"]
-        if not pos:
-            return None
-        have = st["symbol"]
-        if (instrument is not None and have
-                and _normalize_symbol(instrument) != _normalize_symbol(have)):
-            return None
-        return {
-            "instrument": have, "symbol": have, "side": pos["side"],
-            "units": round(pos["lots"] * _contract_size(st), 2),
-            "entryPrice": pos["entry"] or None,
-            "stopLoss": pos.get("sl"), "takeProfit": pos.get("tp"),
-            "sl": pos.get("sl"), "tp": pos.get("tp"),
-            "openTime": None, "positionId": pos.get("ticket"),
-        }
+        for row in self.get_all_positions():
+            if instrument is None or _normalize_symbol(row["symbol"]) == _normalize_symbol(instrument):
+                return {**row, "instrument": row["symbol"], "sl": row["stopLoss"],
+                        "tp": row["takeProfit"], "openTime": None}
+        return None
 
     def leverage_for(self, instrument=None):
         """This account's real leverage, as the EA reports it
@@ -1711,7 +1766,8 @@ class MT5Broker:
             closed_at = d.get("closedAt")
             if closed_at is None or not (from_ts <= closed_at <= to_ts):
                 continue
-            row = _mt5_deal_row(d, contract)
+            market = st.get("markets", {}).get(d["symbol"])
+            row = _mt5_deal_row(d, _contract_size(market) if market else contract)
             pos_id = row["positionId"]
             # A position closed in several tranches reports one DEAL= line
             # per tranche, all sharing the same position id — merge them
@@ -1751,7 +1807,8 @@ class MT5Broker:
                 continue
             if cutoff is not None and (d.get("closedAt") or 0) < cutoff:
                 continue
-            row = _mt5_deal_row(d, contract)
+            market = st.get("markets", {}).get(d["symbol"])
+            row = _mt5_deal_row(d, _contract_size(market) if market else contract)
             best = _merge_mt5_close_row(best, row) if best else row
         return best
 
@@ -1798,10 +1855,9 @@ class MT5Broker:
         expected outcome (unknown ticket, already a close in flight) — the
         same contract close_position_by_id already has on cTrader.
 
-        MT5 holds at most one position at a time, so "by id" means
-        confirming the requested ticket IS the one the EA currently
-        reports, then enqueueing a CLOSE the same way an automated exit
-        does. Returns QUEUED, never FILLED — there is no synchronous close
+        Match the exact ticket across the account and recheck it under
+        the queue lock before enqueueing the close.
+        Returns QUEUED, never FILLED — there is no synchronous close
         RPC, only an EA sync cycle; the caller must treat QUEUED as
         pending, not closed.
 
@@ -1912,8 +1968,23 @@ class MT5Broker:
                           f"account not in a fresh, bound DEMO state")
                     return False
                 sym_for_ea = st.get("raw_symbol") or st.get("symbol") or ""
+                if "tickets" in st:
+                    if self.engine_account and (generation, login, server) != (
+                            self.generation, self.login, self.server):
+                        return False
+                    if rec.get("broker_kind") == "mt5" and (login, server) != (
+                            rec.get("mt5_active_login"), rec.get("mt5_active_server")):
+                        return False
+                    sym_for_ea = st["tickets"].get(ticket, {}).get("raw_symbol")
+                    if sym_for_ea not in st["markets"]:
+                        return False
+                    symbol = st["markets"][sym_for_ea]["symbol"]
+                    if (instrument and instrument != sym_for_ea
+                            and _normalize_symbol(instrument) != _normalize_symbol(symbol)):
+                        return False
                 cmd_id = _new_command_id()
-                line = (f"{cmd_id}|MODIFY|{ticket}|{sl_v:.5f}|{tp_v:.5f}|"
+                digits = max(5, st.get("markets", {}).get(sym_for_ea, {}).get("digits", 5))
+                line = (f"{cmd_id}|MODIFY|{ticket}|{sl_v:.{digits}f}|{tp_v:.{digits}f}|"
                         f"{login}|{server}|{expires_at}")
                 new_cmd = {"id": cmd_id, "line": line, "login": login,
                            "server": server, "symbol": sym_for_ea,
@@ -2008,10 +2079,17 @@ class MT5Broker:
             # just in the OPEN line, so delivery can be filtered by symbol
             # the same way it already is by login/server. See the
             # symbol-scoped CMD= filter in _sync_account's reconcile().
-            sym_for_ea = st.get("raw_symbol") or st.get("symbol") or ""
+            market = _market(st, instrument)
+            sym_for_ea = market.get("raw_symbol") or market.get("symbol") or ""
             if side == "CLOSE":
                 # Never turn an unknown position into a wildcard close.
                 pos = st.get("position") or {}
+                if "tickets" in st:
+                    matches = [p for p in _positions(st) if p["raw_symbol"] == sym_for_ea
+                               and (expected_ticket is None or p["ticket"] == str(expected_ticket))]
+                    if len(matches) != 1:
+                        raise RuntimeError("MT5 close decision no longer matches the position ticket")
+                    pos = matches[0]
                 ticket = pos.get("ticket") or ""
                 if not ticket:
                     raise RuntimeError("MT5 close requires a known position ticket")
@@ -2029,29 +2107,23 @@ class MT5Broker:
             else:
                 if self.engine_account and _open_stopped(self.user_id, instrument):
                     raise RuntimeError("STOP_REQUESTED")
-                lots = _open_lots(st, units)
+                if not _can_open(market, side):
+                    raise RuntimeError("MT5 symbol does not allow this order direction")
+                lots = _open_lots(market, units)
                 precision = max(2, -lots.as_tuple().exponent)
-                # The EA's own raw symbol name, embedded so it can compare
-                # against its CURRENT `_Symbol` at execution time rather
-                # than trusting that nothing changed since this command was
-                # built. A command can sit queued across several sync
-                # cycles; if the chart this EA is attached to changes in
-                # that window (a different pair dragged onto it, or a
-                # second EA instance with the same secret), an unbound OPEN
-                # would execute on whatever symbol happens to be current
-                # instead of refusing. Falls back to the bot-normalized form
-                # only when no raw sync has ever been seen, which should not
-                # happen for a connected, synced EA.
+                # Bind to the exact broker name, including any suffix.
                 intent_key = _open_intent_key(self.user_id, side, units, instrument, sl, tp)
                 cmd_id = _stable_command_id(
                     self.user_id, intent_id if intent_id is not None else intent_key,
                     durable_decision=intent_id is not None)
+                digits = max(5, market.get("digits") or 5)
                 line = (f"{cmd_id}|OPEN|{side}|{lots:.{precision}f}|"
-                        f"{(sl or 0):.5f}|{(tp or 0):.5f}|"
+                        f"{(sl or 0):.{digits}f}|{(tp or 0):.{digits}f}|"
                         f"{sym_for_ea}|{login}|{server}|{expires_at}")
             new_cmd = {"id": cmd_id, "line": line, "login": login,
                        "server": server, "symbol": sym_for_ea,
                        "intent_key": intent_key, "decision_id": intent_id,
+                       "contract_size": market.get("contract_size"),
                        "requested_units": units, "requested_sl": sl, "requested_tp": tp,
                        "engine_order": self.engine_account}
             if intent_id is not None:

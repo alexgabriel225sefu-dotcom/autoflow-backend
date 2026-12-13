@@ -83,8 +83,8 @@ export function AccountsDuo({
   mt5 = null,
 }: Props) {
   const mt5Active = mt5?.isCurrentBroker === true;
-  const demo = accounts?.find((a) => a.mode === "demo") ?? null;
-  const live = accounts?.find((a) => a.mode === "live") ?? null;
+  const demo = (selected?.mode === "demo" ? selected : null) ?? accounts?.find((a) => a.mode === "demo") ?? null;
+  const live = (selected?.mode === "live" ? selected : null) ?? accounts?.find((a) => a.mode === "live") ?? null;
   const figureFor = (account: CtAccount | null) =>
     account && figures ? figures.find((f) => String(f.ctid) === String(account.ctid)) ?? null : null;
   const automating = running?.state === "running" || running?.state === "paused";
@@ -94,7 +94,7 @@ export function AccountsDuo({
   // leftover `selected.mode === "live"`.
   const demoActive = mt5Active ? automating : automating && selected?.mode === "demo";
   const liveActive = !mt5Active && automating && selected?.mode === "live";
-  const cleared = liveCleared(execution);
+  const cleared = !mt5Active && liveCleared(execution);
   const notice = liveNotice(execution);
   const mt5Label = mt5?.login
     ? `MT5 #${mt5.login}${mt5.server ? ` · ${mt5.server}` : ""}`
@@ -109,7 +109,7 @@ export function AccountsDuo({
             {demoActive ? "Automating" : mt5Active ? "Linked" : demo ? "Ready" : "Not chosen"}
           </em>
         </header>
-        <strong>{mt5Active ? mt5Label : demo ? `#${demo.ctid}` : "No demo account yet"}</strong>
+        <strong>{mt5Active ? mt5Label : demo ? <>cTrader <span>#{demo.ctid}</span></> : "No demo account yet"}</strong>
         {mt5Active ? (
           <p>{mt5.connected ? "EA connected." : "EA has not synced recently — is it running?"}</p>
         ) : demo ? (
@@ -129,7 +129,7 @@ export function AccountsDuo({
             {liveActive ? "Automating" : cleared ? "Cleared" : "Not enabled yet"}
           </em>
         </header>
-        <strong>{live ? `#${live.ctid}` : "Real money, same rules"}</strong>
+        <strong>{live ? <>cTrader <span>#{live.ctid}</span></> : "Real money, same rules"}</strong>
         {live ? <ReadLines figure={figureFor(live)} loading={figuresLoading} /> : null}
         <p>{cleared ? notice.lead : "Live trading is not enabled. This account is shown so you can read it. No order is sent."}</p>
         <Link href="/live">{cleared ? "Open live" : "Not enabled — see why"}</Link>

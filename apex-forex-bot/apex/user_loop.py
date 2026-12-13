@@ -5104,7 +5104,7 @@ def _loop(user_id, alert_fn, gen=None):
                     # branch would be read too late to stop anything.
                     if hasattr(broker, "mt5_order_units"):
                         try:
-                            units = broker.mt5_order_units(units)
+                            units = broker.mt5_order_units(units, symbol)
                         except RuntimeError as exc:
                             _skip(str(exc))
                             entry_ok = False
@@ -6470,7 +6470,7 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
         try:
             if lots is not None and lots <= 0:
                 raise RuntimeError("MT5 volume must be positive")
-            units = broker.mt5_order_units(units)
+            units = broker.mt5_order_units(units, sym)
             if not _mt5_open_ok(broker, user_id, dash, sizing_balance, cfg.MAX_DAILY_LOSS_PCT,
                                 units, sym, price, stop_pips_eff):
                 raise RuntimeError("MT5 order exceeds remaining daily loss limit")
@@ -6950,8 +6950,9 @@ def force_close_all(user_id, *, intent_id=None):
     intent_error = _mt5_intent_error(user, intent_id)
     if intent_error is not None:
         return intent_error
-    # MT5 exposes one current position through its bridge. Delegate it
-    # once using the caller's action ID so replay cannot sweep newer trades.
+    # The chat intent authorizes one tracked MT5 ticket. Never sweep
+    # later tickets on replay. The platform close-all route gates each
+    # ticket in its own snapshot separately (platform.position_close).
     if user.get("broker_kind") == "mt5":
         return force_close(user_id, intent_id=intent_id)
 

@@ -48,9 +48,12 @@ import type {
 } from "@/lib/api";
 
 /** A read that failed, said plainly, with the action that fixes it. */
-function Unavailable({ status, reason, compact = false }: {
-  status: string; reason?: string; compact?: boolean;
+function Unavailable({ status, reason, compact = false, mt5 = false }: {
+  status: string; reason?: string; compact?: boolean; mt5?: boolean;
 }) {
+  if (mt5 && (status === "not_connected" || status === "reauth_required")) {
+    return <Link href="/connect/mt5">Check the MT5 connection</Link>;
+  }
   const p = plainRead(status, reason);
   if (!p) return null;
   if (compact && status === "not_connected") {
@@ -99,7 +102,7 @@ export default function Dashboard() {
   // the sentence saying open positions were NOT closed went with it.
   const [controlResult, setControlResult] = useState<ControlResult | null>(null);
 
-  const account = ct.result?.ok ? ct.result.data : null;
+  const account = mt5.result?.ok && ct.result?.ok ? ct.result.data : null;
   const mt5Status = mt5.result?.ok ? mt5.result.data : null;
   // MT5 being this user's active broker is a fact the EA bridge reports, not
   // a guess from the cTrader link — a client who switched to MT5 can still
@@ -107,7 +110,10 @@ export default function Dashboard() {
   // the broker automation actually trades through, not whichever one has an
   // account number to show.
   const mt5Active = mt5Status?.isCurrentBroker === true;
-  const selected = account?.selected ?? null;
+  const selected = mt5Active ? null : account?.selected ?? null;
+  const activeMode = mt5Active
+    ? (mt5Status.mode === "demo" || mt5Status.mode === "live" ? mt5Status.mode : null)
+    : selected?.mode ?? null;
   const running = auto.result?.ok ? auto.result.data : null;
   const licence = me.result?.ok ? me.result.data.licence.state : undefined;
   // The server's verdict, used as given. See ExecutionBadge for why this is
@@ -138,12 +144,12 @@ export default function Dashboard() {
   // only ever verifies DEMO), so an MT5-active user is always treated as the
   // demo case here — there is no separate "selected account" to be demo or
   // live, only the one login the EA bridge activated.
-  const isDemo = mt5Active ? mt5Status?.mode !== "live" : selected?.mode === "demo";
+  const isDemo = activeMode === "demo";
   // A live account the SERVER has cleared, and cleared for live specifically.
   // Both halves matter: `canAutomate` alone could be a verdict about the demo
   // account the client just switched away from, because the picker and `me`
   // refresh on different clocks.
-  const liveCleared = gateCleared(execution);
+  const liveCleared = !mt5Active && gateCleared(execution);
   const demoAccount = account?.accounts.find((a) => a.mode === "demo") ?? null;
   const startDemoWhileLiveClosed = !mt5Active && Boolean(demoAccount) && !isDemo && !liveCleared;
   const liveCopy = liveNotice(execution);
@@ -158,9 +164,9 @@ export default function Dashboard() {
       label: "Broker",
       value: mt5Active
         ? (mt5Status?.connected ? "MT5" : "MT5 (EA offline)")
-        : selected ? `#${selected.ctid}` : account && !account.connected ? "Not connected" : account ? "None chosen" : null,
+        : selected ? `cTrader #${selected.ctid}` : account && !account.connected ? "Not connected" : account ? "None chosen" : null,
       note: mt5Active
-        ? (mt5Status?.mode === "live" ? "Live account" : "Demo account")
+        ? (activeMode === "live" ? "Live account" : activeMode === "demo" ? "Demo account" : null)
         : selected ? (selected.mode === "demo" ? "Demo account" : "Live account") : null,
     },
     {
@@ -248,14 +254,15 @@ export default function Dashboard() {
       </div>
 
       <JourneyStrip
-        auto={auto.result} rules={rules.result} mode={selected?.mode ?? null}
+        auto={auto.result} rules={rules.result} mode={activeMode}
         liveOpen={liveCleared}
-        hasDemo={Boolean(account?.accounts.some((a) => a.mode === "demo"))}
+        hasDemo={activeMode === "demo" || Boolean(account?.accounts.some((a) => a.mode === "demo"))}
       />
 
       <PipelineFlow
-        account={selected ? `#${selected.ctid} · ${selected.mode === "demo" ? "Demo" : "Live"}` : null}
-        accountReady={!!selected}
+        account={mt5Active ? `MT5${mt5Status.login ? " #" + mt5Status.login : ""}`
+          : selected ? `cTrader #${selected.ctid} · ${selected.mode === "demo" ? "Demo" : "Live"}` : null}
+        accountReady={mt5Active ? mt5Status.connected : !!selected}
         rule={activeRule ? (activeRule.name || "(untitled)") : null}
         ruleReady={!!activeRule}
         running={running?.state === "running" && !running.marketClosed}
@@ -273,9 +280,9 @@ export default function Dashboard() {
         <ErrorNotice error={reads.result} onRetry={reads.reload} />
       ) : null}
 
-      <FirstRunChecklist
-        me={me.result} ct={ct.result} auto={auto.result} rules={rules.result}
-      />
+      {mt5Status ? <FirstRunChecklist
+        me={me.result} ct={ct.result} mt5={mt5Status} auto={auto.result} rules={rules.result}
+      /> : null}
 
       <OverviewBand tiles={overview} />
 
@@ -308,7 +315,7 @@ export default function Dashboard() {
               </span>
             </div>
 
-            {ct.result && !ct.result.ok ? <ErrorNotice error={ct.result} onRetry={ct.reload} /> : null}
+            {!mt5Active && ct.result && !ct.result.ok ? <ErrorNotice error={ct.result} onRetry={ct.reload} /> : null}
 
             {/* The trial clock, above the pricing sentence it belongs to.
                 The server has always reported the days left; until this was
@@ -329,7 +336,8 @@ export default function Dashboard() {
                 connect anything. */}
             <PlanNotice execution={execution} />
 
-            {!mt5Active && account === null ? <Spinner label="Checking your broker link" />
+            {mt5.result && !mt5.result.ok ? <ErrorNotice error={mt5.result} onRetry={mt5.reload} />
+              : !mt5Active && account === null ? <Spinner label="Checking your broker link" />
               : !mt5Active && !account!.connected ? (
                 <div className="notice">
                   <p style={{ fontWeight: 600 }}>cTrader account not connected</p>
@@ -555,8 +563,8 @@ export default function Dashboard() {
           {show("market") ? (
           <MarketPanel
             title="Market"
-            ctid={selected?.ctid ?? null}
-            mode={selected?.mode ?? null}
+            ctid={mt5Active ? "mt5" : selected?.ctid ?? null}
+            mode={activeMode}
             symbols={(activeRule?.symbols as string[] | undefined) ?? []}
             timeframe={activeRule?.timeframe}
           />
@@ -700,7 +708,7 @@ export default function Dashboard() {
                   ]}
                 />
               ) : (
-                <Unavailable status={pos.result.data.status} reason={pos.result.data.reason}
+                <Unavailable mt5={mt5Active} status={pos.result.data.status} reason={pos.result.data.reason}
                              compact={pos.result.data.status === "not_connected"} />
               )
             ) : <Spinner />}
@@ -720,7 +728,7 @@ export default function Dashboard() {
                   <p>{(ord.result.data.orders ?? []).length} waiting at the broker.</p>
                 ) : <p className="empty">No pending orders.</p>
               ) : (
-                <Unavailable status={ord.result.data.status} reason={ord.result.data.reason}
+                <Unavailable mt5={mt5Active} status={ord.result.data.status} reason={ord.result.data.reason}
                              compact={ord.result.data.status === "not_connected"} />
               )
             ) : <Spinner />}
@@ -739,7 +747,7 @@ export default function Dashboard() {
                 <>
                   <strong style={{ color: "var(--a4t-text)" }}>Demo only.</strong>{" "}
                   Live trading is not available in this release. Orders are placed
-                  on the cTrader account you connected, and you can disconnect it
+                  on your active demo account, and you can disconnect it
                   at any time.
                 </>
               )}

@@ -13,7 +13,7 @@
 //| 2. Tools → Options → Expert Advisors →                          |
 //|    ✓ "Allow WebRequest for listed URL" → add your bot URL       |
 //|      (e.g. https://apex4traders-api.onrender.com)               |
-//| 3. Drag the EA onto the chart of the pair you want to trade.    |
+//| 3. Add symbols to Market Watch. Attach once to any chart.       |
 //| 4. Set BotURL + Secret (the bridge secret Apex4Traders gave you).|
 //| 5. Enable Algo Trading (toolbar button). Done.                  |
 //|                                                                  |
@@ -110,7 +110,8 @@
 // v2.18 added BuildNewsEvents()/NEWS= (PR #244).
 // v2.19 adds `profit` (POSITION_PROFIT) to the POSITION= line below — all
 // three wire additions carried forward together.
-#property version   "2.19"
+// v2.20 reports Market Watch and routes by exact symbol or ticket.
+#property version   "2.20"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -286,11 +287,17 @@ void OnDeinit(const int reason) { EventKillTimer(); }
 //+------------------------------------------------------------------+
 //| Build the snapshot and exchange it with the bot                  |
 //+------------------------------------------------------------------+
+string requestedBars[];
+
+bool Watched(string name)
+{
+   return name != "" && StringFind(name, "|") < 0 &&
+          SymbolInfoInteger(name, SYMBOL_VISIBLE) &&
+          SymbolInfoInteger(name, SYMBOL_TRADE_MODE) != SYMBOL_TRADE_MODE_DISABLED;
+}
+
 void OnTimer()
 {
-   MqlTick tick;
-   if(!SymbolInfoTick(_Symbol, tick)) return;
-
    string body = "SECRET=" + Secret + "\n";
    body += "INSTALL=" + g_installId + "\n";
    body += "SESSION=" + g_sessionId + "\n";
@@ -302,63 +309,74 @@ void OnTimer()
    // EA can re-verify it immediately before executing one — see
    // IsCommandAccount below.
    body += "SERVER=" + AccountInfoString(ACCOUNT_SERVER) + "\n";
-   body += "SYMBOL=" + _Symbol + "\n";
-   body += "BID=" + DoubleToString(tick.bid, _Digits) + "\n";
-   body += "ASK=" + DoubleToString(tick.ask, _Digits) + "\n";
    body += "BALANCE=" + DoubleToString(AccountInfoDouble(ACCOUNT_BALANCE), 2) + "\n";
    body += "EQUITY=" + DoubleToString(AccountInfoDouble(ACCOUNT_EQUITY), 2) + "\n";
    body += "MODE=" + AccountModeString() + "\n";
-   body += "SPEC=" + DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_TRADE_CONTRACT_SIZE), 2) + "|" +
-           DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN), 8) + "|" +
-           DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP), 8) + "|" +
-           DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX), 8) + "|" +
-           (string)_Digits + "\n";
    body += "TIMEFRAME=" + (string)(PeriodSeconds(Timeframe) / 60) + "\n";
    body += "LEVERAGE=" + (string)AccountInfoInteger(ACCOUNT_LEVERAGE) + "\n";
    body += BuildNewsEvents();
 
-   if(PositionSelect(_Symbol))
+   body += "MARKET_WATCH=1\n";
+   int total = SymbolsTotal(true);
+   for(int j = 0; j < total; j++)
    {
+      string name = SymbolName(j, true);
+      if(!Watched(name)) continue;
+      int digits = DigitsOf(name);
+      MqlTick tick = {};
+      SymbolInfoTick(name, tick);
+      body += "WATCH=" + name + "|" + DoubleToString(tick.bid, digits) + "|" +
+           DoubleToString(tick.ask, digits) + "|" + DoubleToString(SymbolInfoDouble(name, SYMBOL_TRADE_CONTRACT_SIZE), 8) + "|" +
+           DoubleToString(SymbolInfoDouble(name, SYMBOL_VOLUME_MIN), 8) + "|" +
+           DoubleToString(SymbolInfoDouble(name, SYMBOL_VOLUME_STEP), 8) + "|" +
+           DoubleToString(SymbolInfoDouble(name, SYMBOL_VOLUME_MAX), 8) + "|" +
+           (string)digits + "|" + (string)SymbolInfoInteger(name, SYMBOL_TRADE_MODE) + "\n";
+   }
+
+   for(int j = PositionsTotal()-1; j >= 0; j--)
+   {
+      string name = PositionGetSymbol(j);
+      if(name == "" || StringFind(name, "|") >= 0) continue;
+      int digits = DigitsOf(name);
       string side = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY) ? "BUY" : "SELL";
-      // ticket|side|lots|entry|sl|tp|profit — v1 servers read only the
-      // first three fields after SECRET/SYMBOL and ignore the rest; sl/tp
-      // of 0 means "none set", same as an absent stop in the platform's
-      // own position rows (a stop that was never set is not reported as a
-      // number). `profit` (added here) is POSITION_PROFIT — MT5's own
-      // unrealised P&L, already net of swap and commission, read fresh
-      // every sync so it never drifts the way a locally recomputed
-      // estimate from entry/current price does. Purely wire-additive: a
-      // pre-this-change server reads the first six fields exactly as
-      // before and never sees the seventh. Landed in v2.19, alongside the
-      // 2.17 (MODIFY) and 2.18 (NEWS=) additions above.
-      body += "POSITION=" + (string)PositionGetInteger(POSITION_TICKET) + "|" +
+      body += "HOLD=" + name + "|" + (string)PositionGetInteger(POSITION_TICKET) + "|" +
               side + "|" +
-              DoubleToString(PositionGetDouble(POSITION_VOLUME), 2) + "|" +
-              DoubleToString(PositionGetDouble(POSITION_PRICE_OPEN), _Digits) + "|" +
-              DoubleToString(PositionGetDouble(POSITION_SL), _Digits) + "|" +
-              DoubleToString(PositionGetDouble(POSITION_TP), _Digits) + "|" +
+              DoubleToString(PositionGetDouble(POSITION_VOLUME), 8) + "|" +
+              DoubleToString(PositionGetDouble(POSITION_PRICE_OPEN), digits) + "|" +
+              DoubleToString(PositionGetDouble(POSITION_SL), digits) + "|" +
+              DoubleToString(PositionGetDouble(POSITION_TP), digits) + "|" +
               DoubleToString(PositionGetDouble(POSITION_PROFIT), 2) + "\n";
    }
-   else body += "POSITION=NONE\n";
-
    body += BuildDealHistory();
    body += g_acks;
 
-   MqlRates rates[];
-   int n = CopyRates(_Symbol, Timeframe, 0, CandleCount, rates);
-   for(int i = 0; i < n; i++)
+   // Only stream requested windows so a large watch list fits the sync limit.
+   for(int j = 0; j < ArraySize(requestedBars); j++)
    {
-      body += "CANDLE=" + (string)(long)rates[i].time + "|" +
-              DoubleToString(rates[i].open,  _Digits) + "|" +
-              DoubleToString(rates[i].high,  _Digits) + "|" +
-              DoubleToString(rates[i].low,   _Digits) + "|" +
-              DoubleToString(rates[i].close, _Digits) + "|" +
-              (string)rates[i].tick_volume + "\n";
+      string name = requestedBars[j];
+      if(!Watched(name)) continue;
+      int digits = DigitsOf(name);
+      string window = "";
+      MqlRates rates[];
+      int n = CopyRates(name, Timeframe, 0, CandleCount, rates);
+      for(int i = 0; i < n; i++)
+      {
+         window += "BAR=" + name + "|" + (string)(long)rates[i].time + "|" +
+                 DoubleToString(rates[i].open,  digits) + "|" +
+                 DoubleToString(rates[i].high,  digits) + "|" +
+                 DoubleToString(rates[i].low,   digits) + "|" +
+                 DoubleToString(rates[i].close, digits) + "|" +
+                 (string)rates[i].tick_volume + "\n";
+      }
+      if(StringLen(body) + StringLen(window) > 950000) break;
+      body += window;
    }
 
    char data[], result[];
    string headers;
-   StringToCharArray(body, data, 0, StringLen(body), CP_UTF8);
+   int bytes = StringToCharArray(body, data, 0, WHOLE_ARRAY, CP_UTF8);
+   if(bytes <= 1) return;
+   ArrayResize(data, bytes-1); // exclude the UTF-8 terminator
 
    ResetLastError();
    int status = WebRequest("POST", BotURL + "/api/mt/sync",
@@ -386,7 +404,7 @@ void OnTimer()
          g_installBlocked++;
          if(g_installBlocked == 1 || g_installBlocked % 30 == 0)
             Print("ApexBridge: the server refused this sync — update to the latest ",
-                  "ApexBridge.mq5 (2.16 recommended) and reattach it.");
+                  "ApexBridge.mq5 (2.20 recommended) and reattach it.");
          return;
       }
       bool sessionConflict = StringFind(errBody, "ERR=session_conflict") == 0;
@@ -423,10 +441,17 @@ void OnTimer()
 
    string resp = CharArrayToString(result, 0, WHOLE_ARRAY, CP_UTF8);
    string lines[];
+   ArrayResize(requestedBars, 0);
    int k = StringSplit(resp, '\n', lines);
    for(int i = 0; i < k; i++)
    {
-      if(StringFind(lines[i], "CMD=") == 0)
+      if(StringFind(lines[i], "BARS=") == 0)
+      {
+         int n = ArraySize(requestedBars);
+         if(ArrayResize(requestedBars, n+1) > n)
+            requestedBars[n] = StringSubstr(lines[i], 5);
+      }
+      else if(StringFind(lines[i], "CMD=") == 0)
       {
          // Two charts in the same terminal share the installation. Only
          // one may check the command journal and submit an order at a time.
@@ -515,7 +540,7 @@ string AccountModeString()
 int DigitsOf(string symbol)
 {
    long d = SymbolInfoInteger(symbol, SYMBOL_DIGITS);
-   return (d > 0) ? (int)d : _Digits;
+   return (int)d;
 }
 
 //+------------------------------------------------------------------+
@@ -687,19 +712,7 @@ string BuildDealHistory()
 //+------------------------------------------------------------------+
 string BuildNewsEvents()
 {
-   // Best-effort currency-leg extraction from _Symbol — mirrors the
-   // server's own _currency_legs(), simplified to the one case that
-   // covers every pair this platform trades: a plain 6-letter FX
-   // symbol with no suffix. Anything else (an exotic broker suffix, a
-   // non-FX instrument) sends NO NEWS= line for this tick rather than
-   // guess a currency pair wrong — the same fail-open-to-"EA hasn't
-   // reported this" behaviour the server already expects from an
-   // older EA that has never sent this field at all.
-   string sym = _Symbol;
-   if(StringLen(sym) != 6) return("");
-   string leg1 = StringSubstr(sym, 0, 3);
-   string leg2 = StringSubstr(sym, 3, 3);
-
+   // The backend filters the account calendar by each requested pair.
    datetime now  = TimeCurrent();
    datetime from = now - NewsWindowHours * 3600;
    datetime to   = now + NewsWindowHours * 3600;
@@ -724,7 +737,7 @@ string BuildNewsEvents()
       MqlCalendarCountry country;
       if(!CalendarCountryById(ev.country_id, country)) continue;
       string ccy = country.currency;
-      if(ccy != leg1 && ccy != leg2) continue;
+      if(ccy == "") continue;
       double mins = (double)(values[i].time - now) / 60.0;
       if(sent > 0) out2 += ";";
       out2 += ccy + "|high|" + DoubleToString(mins, 1);
@@ -840,7 +853,7 @@ void AckCommand(string id, string status, double price = 0, ulong deal = 0)
    GlobalVariablesFlush();
    if(AlreadyHandled(id))
       GlobalVariableDel(GV_IN_FLIGHT + id);
-   g_acks += "ACK=" + id + "|" + status + "|" + DoubleToString(price, _Digits);
+   g_acks += "ACK=" + id + "|" + status + "|" + DoubleToString(price, 8);
    if(deal > 0) g_acks += "|" + (string)deal;
    g_acks += "\n";
 }
@@ -931,17 +944,20 @@ void HandleCommand(string cmd)
    bool ok;
    if(open)
    {
-      if(StringCompare(p[6], _Symbol, false) != 0)
+      if(!Watched(p[6]))
       {
          AckRedeliverable(id, "WRONG_SYMBOL");
          return;
       }
-      if(p[2] != "BUY" && p[2] != "SELL")
+      long mode = SymbolInfoInteger(p[6], SYMBOL_TRADE_MODE);
+      if((p[2] != "BUY" && p[2] != "SELL") || mode == SYMBOL_TRADE_MODE_CLOSEONLY ||
+         (mode == SYMBOL_TRADE_MODE_LONGONLY && p[2] != "BUY") ||
+         (mode == SYMBOL_TRADE_MODE_SHORTONLY && p[2] != "SELL"))
       {
          AckCommand(id, "REJECTED");
          return;
       }
-      double lots = NormalizeLots(StringToDouble(p[3]));
+      double lots = NormalizeLots(p[6], StringToDouble(p[3]));
       double sl = StringToDouble(p[4]);
       double tp = StringToDouble(p[5]);
       if(!ReserveCommand(id)) return;
@@ -955,16 +971,17 @@ void HandleCommand(string cmd)
          AckCommand(id, "INVALID_VOLUME");
          return;
       }
+      trade.SetTypeFillingBySymbol(p[6]);
       if(p[2] == "BUY")
-         ok = trade.Buy(lots, _Symbol, 0.0, sl, tp, "ApexBot");
+         ok = trade.Buy(lots, p[6], 0.0, sl, tp, "ApexBot");
       else
-         ok = trade.Sell(lots, _Symbol, 0.0, sl, tp, "ApexBot");
+         ok = trade.Sell(lots, p[6], 0.0, sl, tp, "ApexBot");
    }
    else if(close)
    {
       ulong ticket = (ulong)StringToInteger(p[2]);
       if(ticket == 0 || !PositionSelectByTicket(ticket) ||
-         PositionGetString(POSITION_SYMBOL) != _Symbol)
+         !Watched(PositionGetString(POSITION_SYMBOL)))
       {
          AckRedeliverable(id, "WRONG_POSITION");
          return;
@@ -975,16 +992,14 @@ void HandleCommand(string cmd)
          AckCommand(id, "MT5_ACCOUNT_REFUSED");
          return;
       }
+      trade.SetTypeFillingBySymbol(PositionGetString(POSITION_SYMBOL));
       ok = trade.PositionClose(ticket);
    }
-   else // modify — replace SL/TP on an open position by ticket. Same
-        // binding and "wrong chart, try another" rules as CLOSE: a
-        // ticket that no longer matches an open position here is not
-        // this chart's to act on, not a terminal failure.
+   else // MODIFY shares the exact ticket check with CLOSE.
    {
       ulong ticket = (ulong)StringToInteger(p[2]);
       if(ticket == 0 || !PositionSelectByTicket(ticket) ||
-         PositionGetString(POSITION_SYMBOL) != _Symbol)
+         !Watched(PositionGetString(POSITION_SYMBOL)))
       {
          AckRedeliverable(id, "WRONG_POSITION");
          return;
@@ -1023,11 +1038,11 @@ void HandleCommand(string cmd)
 //+------------------------------------------------------------------+
 //| Clamp lots to the broker's min/step/max                          |
 //+------------------------------------------------------------------+
-double NormalizeLots(double lots)
+double NormalizeLots(string name, double lots)
 {
-   double minLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
-   double maxLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
-   double step   = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   double minLot = SymbolInfoDouble(name, SYMBOL_VOLUME_MIN);
+   double maxLot = SymbolInfoDouble(name, SYMBOL_VOLUME_MAX);
+   double step   = SymbolInfoDouble(name, SYMBOL_VOLUME_STEP);
    if(!MathIsValidNumber(lots) || step <= 0 || minLot <= 0 || lots < minLot)
       return 0;
    // Work on the same eight-decimal grid as SPEC. Reject any upward drift.

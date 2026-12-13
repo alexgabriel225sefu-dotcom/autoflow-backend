@@ -43,7 +43,7 @@ export default function TradePage() {
   const mt5 = useRead<Mt5Status>("mt5/status", 30_000);
   const me = useRead<Me>("me");
   const auto = useRead<AutomationState>("automation", 30_000);
-  const broker = useRead<SymbolsReadish>("symbols");
+  const broker = useRead<SymbolsReadish>("symbols", 30_000);
   const myRules = useRead<{ rules: RuleSummary[] }>("rules");
 
   const [step, setStep] = useState(0);
@@ -71,7 +71,7 @@ export default function TradePage() {
     setC((x) => ({ ...x, stopLossPips: stop, takeProfitPips: target }));
   };
 
-  const status = accounts.result?.ok ? accounts.result.data : null;
+  const status = mt5.result?.ok && accounts.result?.ok ? accounts.result.data : null;
   const mt5Status = mt5.result?.ok ? mt5.result.data : null;
   const mt5Active = mt5Status?.isCurrentBroker === true;
   const execution = me.result?.ok ? me.result.data.execution : null;
@@ -120,13 +120,18 @@ export default function TradePage() {
   const groups = useMemo(() => groupByFamily(strategies), [strategies]);
   const shown = family === "all" ? groups : groups.filter((g) => g.family === family);
   const overLiveCap = Number(c.riskPercent) > LIVE_RISK_CAP;
-  const view = symbolView(broker.result?.ok ? broker.result.data : null,
-                          query, symClass, showAll);
+  const catalog = broker.result?.ok ? broker.result.data : null;
+  const watch = catalog?.accountId === "mt5" && catalog.status === "ok" ? catalog.symbols : null;
+  const watchWarning = mt5Active && c.symbol && !watch?.some((s) => s.id === c.symbol && s.tradeable)
+    ? "Choose an available instrument from MT5 Market Watch." : null;
+  const view = symbolView(mt5Active
+    ? { connected: !!watch, status: "ok", symbols: watch ?? [] }
+    : catalog?.accountId === "mt5" ? null : catalog, query, symClass, showAll);
   const myMethods = (myRules.result?.ok ? myRules.result.data.rules : [])
     .filter((r) => !r.strategy && (r.entryConditions ?? 0) > 0);
   const shownReasons = [...new Set(view.rows.filter((r) => !r.tradeable && r.reason)
     .map((r) => r.reason as string))];
-  const block = stepBlock(step, c);
+  const block = watchWarning ?? stepBlock(step, c);
   const levelLabel = AUTOMATION_LEVELS.find((l) => l.id === c.level)?.label;
 
   async function pickMethod(r: RuleSummary) {
@@ -204,20 +209,22 @@ export default function TradePage() {
     c.account === "live" ? "Live" : c.account === "demo" ? "Demo" : null,
   ].filter(Boolean).join(" · ");
 
-  const startControl = (
+  const startControl = !mt5.result ? <Spinner label="Checking active platform" />
+    : !mt5.result.ok ? <ErrorNotice error={mt5.result} onRetry={mt5.reload} /> : (
     <>
       {action.kind === "demo" || action.kind === "live" ? (
           <ConfirmAction
             label={action.label}
             question={action.kind === "live"
               ? `Start on LIVE account #${action.accountId}? Real money moves.`
+              : mt5Active ? `Start on MT5 demo${mt5Status.login ? " #" + mt5Status.login : ""}?`
               : `Start on demo account #${action.accountId}?`}
             onConfirm={go}
             busyLabel="Starting…"
-            disabled={!!stepBlock(2, c) || !!running || !c.symbol || !!tfWarning}
+            disabled={!!watchWarning || !!stepBlock(2, c) || !!running || !c.symbol || !!tfWarning}
             disabledReason={running
               ? "Automation is already running. Stop it from the dashboard before starting another."
-              : tfWarning ?? stepBlock(2, c) ?? undefined}
+              : watchWarning ?? tfWarning ?? stepBlock(2, c) ?? undefined}
             danger={action.kind === "live"}
           />
         ) : action.kind === "live_closed" ? (
@@ -253,6 +260,11 @@ export default function TradePage() {
       {step === 0 ? (
         <section className="card" aria-labelledby="t-market">
           <div className="card-head"><h2 id="t-market"><span className="step-no">1</span> Symbols</h2></div>
+          {mt5Active ? (
+            <p className="trade-note">Add instruments to MT5 Market Watch. One ApexBridge EA on any chart
+              covers the list. <button type="button" className="btn btn-ghost btn-sm"
+                onClick={broker.reload}>Refresh instruments</button></p>
+          ) : null}
           <div className="field"><span>Instrument to trade</span>
             <input type="search" placeholder="Search your broker's instruments, e.g. EURUSD, XAU, US30"
                    aria-label="Search instruments" value={query}
@@ -283,7 +295,8 @@ export default function TradePage() {
             ))}
           </div>
           {view.rows.length === 0 && broker.result ? (
-            <p className="muted trade-note">No instrument matches. Clear the search or the class.</p>
+            <p className="muted trade-note">{mt5Active && !watch ? "Waiting for a Market Watch snapshot from the EA."
+              : "No instrument matches. Clear the search or the class."}</p>
           ) : null}
           {view.matches > ROW_LIMIT ? (
             <p className="muted trade-note">Showing {ROW_LIMIT} of {view.matches}. Search to narrow it down.</p>
@@ -301,7 +314,8 @@ export default function TradePage() {
             </ul>
           ) : null}
           <p className="muted trade-note">
-            {view.source === "broker"
+            {mt5Active ? (watch ? `MT5 Market Watch lists ${watch.length} instruments.` : null)
+              : view.source === "broker"
               ? `Your broker lists ${view.total} instruments. ${view.total - view.unsupported} can be traded now; the rest are shown with the reason, not hidden.`
               : "Your broker's list could not be read, so this shows what the platform supports: forex with a USD leg, plus gold and silver."}
           </p>
@@ -450,10 +464,10 @@ export default function TradePage() {
       {step === 3 ? (
         <section className="card" aria-labelledby="t-account">
           <div className="card-head"><h2 id="t-account"><span className="step-no">4</span> Account</h2></div>
-          {mt5Active ? (
+          {!mt5.result ? <Spinner label="Checking active platform" />
+            : !mt5.result.ok ? <ErrorNotice error={mt5.result} onRetry={mt5.reload} />
+            : mt5Active ? (
             <>
-              {!mt5.result ? <Spinner label="Reading your MT5 bridge" /> : null}
-              {mt5.result && !mt5.result.ok ? <ErrorNotice error={mt5.result} onRetry={mt5.reload} /> : null}
               {mt5Status ? (
                 <p className="trade-note" role="status">
                   MT5 is your active broker. This runs on the account your EA
@@ -508,7 +522,7 @@ export default function TradePage() {
             </p>
           ) : null}
           {c.account === "demo" && action.kind === "demo" ? (
-            <p className="muted trade-note">Demo account #{action.accountId}. No live order is sent.</p>
+            <p className="muted trade-note">{mt5Active ? "MT5 demo account" : `cTrader · Demo account #${action.accountId}`}. No live order is sent.</p>
           ) : null}
             </>
           )}

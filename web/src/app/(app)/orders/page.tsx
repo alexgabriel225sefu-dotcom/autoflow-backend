@@ -18,7 +18,7 @@ function OrdersBook({ path, title }: { path: string; title?: string }) {
           {r.result?.ok ? (
             <>
               {r.result.data.accountId ? (
-                <span className="pill pill-muted mono">#{r.result.data.accountId}</span>
+                <span className="pill pill-muted mono">{r.result.data.accountId === "mt5" ? "MT5" : `#${r.result.data.accountId}`}</span>
               ) : null}
               <StatusPill mode={r.result.data.mode} accountId={r.result.data.accountId} />
             </>
@@ -79,7 +79,7 @@ export default function OrdersPage() {
           <OrdersBook
             key={`${a.mode}-${a.ctid}`}
             path={`accounts/${encodeURIComponent(String(a.ctid))}/orders`}
-            title={`${a.mode === "live" ? "Live" : "Demo"} #${a.ctid}`}
+            title={`cTrader · ${a.mode === "live" ? "Live" : "Demo"} #${a.ctid}`}
           />
         ))}
       </main>

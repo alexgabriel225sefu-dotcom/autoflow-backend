@@ -68,7 +68,7 @@ function useNow(active: boolean) {
 export function MarketPanel({
   ctid, mode, symbols, timeframe: initialTf, markers = [], onLoaded, title = "Market",
 }: {
-  /** The selected cTrader account, or null when none is selected. */
+  /** The selected account ID (including the MT5 sentinel), or null when none is selected. */
   ctid: number | string | null;
   mode?: "demo" | "live" | null;
   /** Instruments offered in the selector. Usually the rule's own. */
@@ -255,7 +255,9 @@ export function MarketPanel({
               <div className={plain.tone === "short" ? "notice notice-warn" : "notice"} role="status">
                 <p style={{ fontWeight: 600 }}>{plain.label}</p>
                 {plain.detail ? <p className="muted" style={{ fontSize: ".82rem" }}>{plain.detail}</p> : null}
-                {read?.status === "reauth_required" ? (
+                {ctid === "mt5" ? (
+                  <Link className="btn btn-ghost btn-sm" href="/connect/mt5">Check MT5 bridge</Link>
+                ) : read?.status === "reauth_required" ? (
                   <Link className="btn btn-ghost btn-sm" href="/connect">Reconnect cTrader</Link>
                 ) : read?.status === "not_connected" ? (
                   /* /accounts, not /connect: this status also covers an
@@ -295,7 +297,7 @@ export function MarketPanel({
                 {/* Source and as-of, on screen. Numbers without a time and a
                     source are a screenshot, not data. */}
                 <p className="dim" style={{ fontSize: ".72rem", marginTop: ".35rem" }}>
-                  Source: cTrader account <span className="mono">#{shown.accountId}</span> ·{" "}
+                  Source: {shown.accountId === "mt5" ? "MT5" : <>cTrader account <span className="mono">#{shown.accountId}</span></>} ·{" "}
                   {read && forThisChart ? (
                     <>
                       {read.count} bars of {read.symbol} {read.timeframe}

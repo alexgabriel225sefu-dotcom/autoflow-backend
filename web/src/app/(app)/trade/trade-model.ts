@@ -137,10 +137,8 @@ export function mt5TimeframeWarning(
   const eaLabel = Object.entries(TIMEFRAME_MINUTES)
     .find(([, m]) => m === eaTimeframeMinutes)?.[0]
     ?? `${eaTimeframeMinutes}m`;
-  return `Your MT5 chart is set to ${eaLabel}, but this strategy runs on `
-    + `${timeframe}. Change the EA's TIMEFRAME input to ${timeframe} (or `
-    + `attach it to a ${timeframe} chart) — candles will not read `
-    + `otherwise.`;
+  return `Your MT5 EA is set to ${eaLabel}, but this strategy runs on `
+    + `${timeframe}. Set the EA's Timeframe input to ${timeframe} to receive candles.`;
 }
 
 /** Risk per trade, as quick picks. Anything else is typed. */
@@ -557,9 +555,12 @@ export function accountAction(
   // shown a stale cTrader account number) just because this wizard asked
   // the wrong broker's status. Live is not reachable here: MT5 has no
   // live-activation path on this deployment (`mt5_link.activate` only ever
-  // verifies DEMO), so an MT5-active user choosing "live" falls through to
-  // the ordinary live_closed branch below, same message as any other
-  // account — this file does not special-case that refusal.
+  // verifies DEMO). Refuse a stale live selection before looking at
+  // any linked cTrader account.
+  if (input.mt5?.isCurrentBroker && intent === "live") {
+    return { kind: "live_closed", label: "MT5 demo only", href: "/connect/mt5",
+             reason: "MT5 automation requires an active demo account." };
+  }
   if (input.mt5?.isCurrentBroker && intent === "demo") {
     if (!input.mt5.connected) {
       return { kind: "live_closed", label: "EA offline", href: "/connect/mt5",
@@ -567,8 +568,11 @@ export function accountAction(
                  + "synced recently. Make sure MetaTrader is running with "
                  + "Algo Trading enabled, then come back here." };
     }
-    return { kind: "demo", label: "Start on demo", reason: null,
-             accountId: input.mt5.mode === "live" ? "MT5" : "MT5 demo" };
+    if (input.mt5.mode !== "demo") {
+      return { kind: "live_closed", label: "Verify MT5 demo", href: "/connect/mt5",
+               reason: "The EA must report a verified demo account." };
+    }
+    return { kind: "demo", label: "Start on demo", reason: null, accountId: "mt5" };
   }
   if (intent === "demo") {
     const demo = input.status?.accounts?.find((a) => a.mode === "demo");

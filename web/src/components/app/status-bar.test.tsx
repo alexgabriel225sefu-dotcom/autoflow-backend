@@ -42,6 +42,21 @@ function strip(ct: unknown, auto: unknown = { ok: true, data: STOPPED }) {
 }
 
 describe("the account chip", () => {
+  it("uses the active platform even when both links exist", () => {
+    const props = { me: null, auto: null, ct: { ok: true as const, data: CONNECTED } };
+    const link = (isCurrentBroker: boolean) => ({
+      ok: true as const, data: { isCurrentBroker, connected: true, mode: "demo" } as import("@/lib/api").Mt5Status,
+    });
+    const { rerender } = render(<StatusBar {...props} mt5={link(false)} />);
+    expect(screen.getByRole("status").textContent).toContain("cTrader");
+    expect(screen.getByRole("status").textContent).not.toContain("MT5");
+    rerender(<StatusBar {...props} mt5={link(true)} />);
+    expect(screen.getByRole("status").textContent).toContain("MT5");
+    expect(screen.getByRole("status").textContent).not.toContain("47765456");
+    rerender(<StatusBar {...props} mt5={DOWN} />);
+    expect(screen.getByRole("status").textContent).not.toContain("47765456");
+  });
+
   it("shows the account when the API answered with one", () => {
     expect(strip({ ok: true, data: CONNECTED }).textContent)
       .toContain("47765456");

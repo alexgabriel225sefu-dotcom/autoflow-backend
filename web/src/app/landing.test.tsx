@@ -21,11 +21,12 @@ describe("landing page", () => {
     expect(screen.getAllByRole("link", { name: /log in/i }).length).toBeGreaterThan(0);
   });
 
-  it("states cTrader as available and the MetaTrader platforms as coming soon", () => {
+  it("distinguishes cTrader, the MT5 demo bridge and the MT4 roadmap", () => {
     render(<Landing />);
     // Platform statuses are kept in the discreet Platforms section, below the hero.
     expect(screen.getAllByText("Available now")).toHaveLength(1);
-    expect(screen.getAllByText("Coming soon")).toHaveLength(2);
+    expect(screen.getAllByText("Coming soon")).toHaveLength(1);
+    expect(screen.getByText("Demo via ApexBridge EA")).toBeTruthy();
   });
 
   it("shows a product preview, the three steps and plain-language FAQ", () => {

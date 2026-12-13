@@ -28,6 +28,7 @@ export function StatusPill({
   accountId?: string | number | null;
 }) {
   if (!mode) {
+    if (accountId === "mt5") return <span className="pill pill-muted">MT5 account</span>;
     if (accountId != null && String(accountId) !== "") {
       return <span className="pill pill-muted">Account #{String(accountId)}</span>;
     }
@@ -292,23 +293,8 @@ export function MoreAccountsSection({
           <p className="muted" style={{ fontSize: ".8rem" }}>
             {signup!.disclosure}
           </p>
-          {/* The one instruction that decides whether the introduction is
-              worth anything. The broker offers cTrader AND other trading
-              platforms; this product connects to cTrader only. A client who
-              follows the link and picks one of the others gets an account
-              that cannot be connected here, after the operator has already
-              paid for the referral.
-
-              The other platform is not named, here or anywhere a client can
-              read: tests/test_platform_provider_safety.py scans the shipped
-              UI for those names and fails on any of them, because a product
-              that names a platform it cannot connect reads as a product that
-              supports it. The guard is deliberately literal and catches
-              prose describing the very thing it guards against — this
-              comment tripped it once. */}
           <p className="muted" style={{ fontSize: ".8rem", fontWeight: 600 }}>
-            Choose cTrader as the platform. Apex4Traders connects to cTrader
-            accounts only.
+            Choose cTrader as the platform when opening an account through this link.
           </p>
           <a
             className="btn btn-sm"
