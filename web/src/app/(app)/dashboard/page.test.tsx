@@ -82,6 +82,7 @@ function base() {
       licence: { state: "active", expiresAt: null, plan: "demo" },
       execution: execution(),
     } },
+    "mt5/status": { ok: true, data: { isCurrentBroker: false } },
     "ctrader/status": CONNECTED,
     automation: { ok: true, data: { state: "stopped", ruleDocId: null, mode: null, startedAt: null } },
     // The "why no trade" card reads this. It is a READ, so it must not count

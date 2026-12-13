@@ -645,8 +645,22 @@ def symbols(user_id, **kw):
     The data key is absent unless the broker answered, like every read here.
     """
     from apex.platform import instruments as _instruments
-    return _read(user_id, "symbols",
-                 lambda b: _instruments.describe(b.list_symbols()), **kw)
+
+    def catalog(b):
+        names = b.list_symbols()
+        rows = _instruments.describe(names)
+        if getattr(b, "__broker_name__", None) == "mt5":
+            # Rules carry the canonical ID. Never let a choice silently pick
+            # one of two broker contracts sharing that ID.
+            from collections import Counter
+            counts = Counter(_instruments.classify(n)["id"] for n in names)
+            for row in rows:
+                if counts[row["id"]] > 1:
+                    row.update(tradeable=False, reason="Keep only one variant of this "
+                               "instrument in MT5 Market Watch.")
+        return rows
+
+    return _read(user_id, "symbols", catalog, **kw)
 
 
 def account(user_id, **kw):

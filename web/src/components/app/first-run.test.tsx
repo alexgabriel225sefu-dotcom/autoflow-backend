@@ -28,6 +28,16 @@ const rules = (states: string[]) =>
   ok({ rules: states.map((s, i) => ({ ruleDocId: `r${i}`, state: s })) }) as never;
 
 describe("first-run checklist", () => {
+  it("checks MT5 setup independently of an unlinked cTrader account", () => {
+    const mt5 = { isCurrentBroker: true, connected: true, mode: "demo" } as import("@/lib/api").Mt5Status;
+    render(<FirstRunChecklist me={me(true)} mt5={mt5} ct={ct(false, false)}
+                              auto={auto("stopped")} rules={rules([])} />);
+    const card = screen.getByRole("region", { name: /getting started/i });
+    expect(card.textContent).toContain("3 of 5 done");
+    expect(card.textContent).toContain("Connect MT5");
+    expect(card.textContent).not.toContain("Connect cTrader");
+  });
+
   it("fresh sign-up: nothing done, each step links to its page", () => {
     render(<FirstRunChecklist me={me(false)} ct={ct(false, false)} auto={auto("stopped")} rules={rules([])} />);
     const card = screen.getByRole("region", { name: /getting started/i });

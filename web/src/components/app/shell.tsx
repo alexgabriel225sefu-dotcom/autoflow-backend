@@ -146,7 +146,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <div role="menu" className="usermenu">
                 <Link role="menuitem" href="/settings" onClick={close}>Settings</Link>
                 <Link role="menuitem" href="/license" onClick={close}>Licence</Link>
-                <Link role="menuitem" href="/accounts" onClick={close}>cTrader accounts</Link>
+                <Link role="menuitem" href="/accounts" onClick={close}>Broker accounts</Link>
                 <Link role="menuitem" href="/help" onClick={close}>Help</Link>
                 <button role="menuitem" onClick={signOut}>
                   <LogOut className="ico" aria-hidden /> Sign out

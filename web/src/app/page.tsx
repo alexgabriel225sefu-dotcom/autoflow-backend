@@ -80,13 +80,13 @@ export default function Landing() {
               <img src="/metatrader-4-light.png" alt="MetaTrader 4" height={28} />
               <span className="lp-plat-status">Coming soon</span>
             </div>
-            <div className="lp-plat lp-plat-soon">
+            <div className="lp-plat lp-plat-live">
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img src="/metatrader-5-light.png" alt="MetaTrader 5" height={28} />
-              <span className="lp-plat-status">Coming soon</span>
+              <span className="lp-plat-status">Demo via ApexBridge EA</span>
             </div>
           </div>
-          <p className="lp-strip-note">No dates are promised. No install path promised yet for MetaTrader.</p>
+          <p className="lp-strip-note">Add instruments in MetaTrader 5 Market Watch and attach ApexBridge once to any chart. No install path promised yet for MetaTrader 4.</p>
         </div>
       </section>
 

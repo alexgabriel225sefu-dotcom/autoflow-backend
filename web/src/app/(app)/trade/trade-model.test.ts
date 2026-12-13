@@ -516,6 +516,12 @@ describe("accountAction, when MT5 is the active broker", () => {
     expect(result.kind).toBe("demo");
   });
 
+  it("never offers a stale cTrader live selection while MT5 is active", () => {
+    const status = { connected: true, accounts: [], selected: { mode: "live" as const, ctid: 123 }, liveAllowed: true };
+    expect(accountAction("live", { status, execution: null, mt5: mt5() }).kind).toBe("live_closed");
+    expect(accountAction("demo", { status, execution: null, mt5: mt5({ mode: "live" }) }).kind).toBe("live_closed");
+  });
+
   it("says the EA is offline rather than asking to connect cTrader", () => {
     const result = accountAction("demo", {
       status: null, execution: null, mt5: mt5({ connected: false }),

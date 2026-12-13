@@ -1,5 +1,17 @@
 # Apex4Traders — handoff
 
+## MT5 Market Watch and platform labels (2026-12-13)
+
+Branch `codex/mt5-multi-symbol-ui-audit` from `claude/apex4traders-platform-v1` at `0d80c1fb`. Implementation `d20d530e`.
+
+- Under `apex-forex-bot/`, `mt5/ApexBridge.mq5` 2.20 reports visible instruments, quotes, specs and tickets. `apex/brokers/mt5_bridge.py` replaces each snapshot, requests candles on demand and checks raw symbols, volume, account and tickets. `apex/platform/broker_read.py` flags ambiguous variants. `apex/user_loop.py` passes the symbol into sizing.
+- `tests/test_mt5_market_watch.py` exercises two contracts, watch changes and queued commands. Updated version checks in `test_mt5_{cutover_safety,decision_recovery,parity_fixes,round4_security_followups,round5_security_followups,round6_security_followups,round7_security_followups,session_lease}.py` and `test_news_filter_mt5.py`.
+- Under `web/src/`, the accounts, connect/mt5, dashboard, positions, orders and trade pages, trade-model, accounts-duo, first-run, setup-summary, shell, state, status-bar, market-panel and use-api now follow the selected platform and its catalog. The landing page, waitlist-form and llms copy distinguish the MT5 demo bridge from cTrader. Regression tests cover connect/mt5, dashboard, trade, trade-model, first-run, shell, status-bar, landing and landing-identity.
+
+Verification passed with 314 pytest cases, 314 standalone scripts, 135 Node tests, 1,365 web tests, config drift, lint, TypeScript and the Next.js build. The new bridge test failed as expected when quote routing was changed to always return the first symbol in a temporary copy. No remaining test failures. Google Fonts access was blocked, so the build used local Fontsource copies.
+
+No deployment or broker interaction. No live settings changed. Duplicate canonical symbols block new entries and the engine allowlist still applies. The EA requires MetaEditor and an isolated MT5 demo terminal for compilation and end-to-end verification. Next, verify cross-symbol routing and Market Watch removal on that terminal before release.
+
 ## PR #248 conflict resolution (2026-12-13)
 
 On `codex/ctrader-order-safety`, `9677420e` integrates platform base `96d6b063` with `52c35e7e`. Risk previews respect allocated capital and cTrader volume steps. Automatic and manual entries retain both brokers' volume and daily loss checks. The preview regression failed as expected when sizing used the full balance. Commit `e3e65a97` isolates the callback DNS test from public DNS and covers mixed answers.
