@@ -1,0 +1,12 @@
+{
+  "_comment": "Demo preset — safe to show to a prospective broker over ?brand=demo-broker. Not a real tenant.",
+  "tenant_id": "demo-broker",
+  "brand_name": "Demo Broker FX",
+  "logo_url": "/og-image.png",
+  "primary_color": "#1D4ED8",
+  "accent_color": "#2563EB",
+  "support_email": "support@demo-broker.example",
+  "custom_domains": ["demo-broker.example"],
+  "default_broker_platform": "ctrader",
+  "hide_apex_footer": true
+}

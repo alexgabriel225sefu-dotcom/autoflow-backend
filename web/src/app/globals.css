@@ -57,6 +57,15 @@
      control a screen is steering towards. */
   --a4t-accent:        #F7F6F2;   /* the action is a cream pill on black */
   --a4t-accent-strong: #FFFFFF;
+
+  /* ── white-label brand variables ───────────────────────────────────
+     Set at runtime by BrandingProvider (web/src/components/brand/
+     branding-provider.tsx) from GET /api/branding. These two defaults are
+     the unmodified Apex4Traders brand colors, so nothing changes visually
+     until a component opts into reading them, and nothing changes at all
+     when the resolved tenant is the default. */
+  --brand-primary: #B21E35;
+  --brand-accent:  #D62B45;
   --a4t-accent-dim:    #3A3A41;   /* the disabled step, not a dark red */
   --a4t-accent-wash:   rgba(247, 246, 242, 0.08);
   --a4t-on-accent:     #111113;
