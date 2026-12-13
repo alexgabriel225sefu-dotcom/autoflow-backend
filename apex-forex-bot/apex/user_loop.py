@@ -1965,7 +1965,7 @@ def _mt5_signal_id(timeframe, symbol, action, bar):
 def _mt5_open_ok(broker, user_id, dash, balance, limit_pct, units, symbol, price, stop):
     """A daily ceiling is binding even inside the per-trade sizing tolerance."""
     realised = float(strategies.get_session(user_id).get("dailyPnL") or 0)
-    # Account equity covers other charts too. Never count the same loss twice.
+    # Use the larger loss from account equity or the dashboard. Ignore open gains.
     floating = min(0.0, broker.floating_loss(), float((dash or {}).get("floatingPnl") or 0))
     remaining = forex.daily_loss_headroom_usd(balance, limit_pct, realised + floating)
     return bool(units > 0 and stop and stop > 0 and

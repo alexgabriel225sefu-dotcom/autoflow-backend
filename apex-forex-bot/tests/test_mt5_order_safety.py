@@ -11,10 +11,11 @@ from apex.brokers import mt5_bridge as bridge
 from apex.platform import automation, emergency
 
 
-def sync(equity=9700):
+def sync(equity=9700, spec="100000|0.005|0.005|50|5"):
+    spec_line = "" if spec is None else f"SPEC={spec}\n"
     code, response = bridge.handle_sync(
         f"SECRET={secret}\nSESSION=session\nINSTALL=instance\nMODE=DEMO\n"
-        "LOGIN=42\nSERVER=Demo-A\nSYMBOL=EURUSD\nSPEC=100000|0.005|0.005|50|5\n"
+        f"LOGIN=42\nSERVER=Demo-A\nSYMBOL=EURUSD\n{spec_line}"
         f"BALANCE=10000\nEQUITY={equity}\nPOSITION=NONE\n")
     assert code == 200, response
     return response
@@ -36,6 +37,25 @@ with tempfile.TemporaryDirectory() as directory, patch.object(user_store, "_DIR"
     automation._write(uid, {"state": automation.RUNNING})
     broker = bridge.MT5Broker(SimpleNamespace(USER_ID=uid, BROKER_KIND="mt5"))
 
+    sync(spec=None)  # Legacy EA must not inherit the previous 0.005 step.
+    assert broker.mt5_order_units(1999) == 1000
+    assert broker.mt5_order_units(1000) == 1000
+    try:
+        broker.mt5_order_units(999)
+    except RuntimeError as exc:
+        assert "minimum" in str(exc)
+    else:
+        raise AssertionError("inflated legacy order")
+
+    sync(spec="100000|0.01|0|50|5")
+    try:
+        broker.mt5_order_units(1999)
+    except RuntimeError as exc:
+        assert "invalid broker volume limits" in str(exc)
+    else:
+        raise AssertionError("accepted invalid SPEC")
+
+    sync()
     assert broker.mt5_order_units(1999) == 1500
     assert broker.mt5_order_units(1500) == 1500
     try:

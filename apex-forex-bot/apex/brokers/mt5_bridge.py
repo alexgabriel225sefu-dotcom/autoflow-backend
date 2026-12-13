@@ -790,7 +790,7 @@ def _queued_open_stopped(user_id, cmd):
 
 
 def _open_lots(st, units):
-    # Legacy direct callers without SPEC retain the original FX grid.
+    # Legacy EAs without SPEC retain the original FX grid.
     if st.get("invalid_spec"):
         raise RuntimeError("MT5 bridge: invalid broker volume limits")
     contract = Decimal(str(_contract_size(st)))
@@ -1577,9 +1577,7 @@ class MT5Broker:
     def mt5_order_units(self, units):
         self._fresh()
         st = self._state()
-        if not all(st.get(k) for k in ("contract_size", "vol_step", "vol_min")):
-            raise RuntimeError("MT5 bridge: missing broker volume limits")
-        return float(_open_lots(st, units) * Decimal(str(st["contract_size"])))
+        return float(_open_lots(st, units) * Decimal(str(_contract_size(st))))
 
     def floating_loss(self):
         self._fresh()
