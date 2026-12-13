@@ -115,7 +115,7 @@ Public, read-only, unauthenticated. Returns:
   "logo_url": "/og-image.png",
   "primary_color": "#B21E35",
   "accent_color": "#D62B45",
-  "support_email": "support@aicashsystem.space",
+  "support_email": "support@apex4traders.com",
   "default_broker_platform": "ctrader",
   "hide_apex_footer": false
 }
