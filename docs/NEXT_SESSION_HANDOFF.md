@@ -1,5 +1,11 @@
 # Apex4Traders — handoff
 
+## PR #248 conflict resolution (2026-12-13)
+
+On `codex/ctrader-order-safety`, `9677420e` integrates platform base `96d6b063` with `52c35e7e`. Risk previews respect allocated capital and cTrader volume steps. Automatic and manual entries retain both brokers' volume and daily loss checks. The preview regression failed as expected when sizing used the full balance. Commit `e3e65a97` isolates the callback DNS test from public DNS and covers mixed answers.
+
+Local verification passed with CI test settings for Python (313 pytest cases and 313 standalone files), 135 Node tests, 1,361 web tests, config drift, ESLint and TypeScript. The Next.js build passed using local Fontsource copies because Google Fonts was unreachable. No broker or terminal was exercised. No deployment or live settings changed. Next, review the PR and hosted CI results before any merge.
+
 ## MT5 order safety (2026-12-13)
 
 Implementation `c64e06ed` on `codex/mt5-order-safety` targets `claude/apex4traders-platform-v1`.

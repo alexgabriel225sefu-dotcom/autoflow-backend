@@ -126,7 +126,11 @@ try:
         # This is the instant the review found: the loop is being halted and the
         # supervisor, which took its snapshot of active accounts a moment ago,
         # looks at the account.
-        during["state"] = state_of(u)
+        during["state"] = AU.status(u)["state"]
+        try:
+            AU.start(u, rid, starter=ok_starter)
+        except AU.AutomationRefused as exc:
+            during["refusal"] = exc.code
         revived_calls = []
         during["revived"] = AU.supervise(
             starter=lambda x: revived_calls.append(x) or ok_starter(x))[1]
@@ -134,8 +138,10 @@ try:
         return True
 
     res = AU.stop(uid, stopper=stopper_with_supervisor_in_the_gap)
-    check("the record already said STOPPED while the loop was being halted",
-          during.get("state") == "stopped", str(during.get("state")))
+    check("the record already said STOPPING while the loop was being halted",
+          during.get("state") == "stopping", str(during.get("state")))
+    check("Start cannot override a pending halt",
+          during.get("refusal") == "STOPPED_MEANWHILE", str(during))
     check("so the supervisor revived nothing", during.get("revived") == 0
           and during.get("calls") == [], str(during))
     check("and the stop is reported", res.get("stopped") is True, str(res))
@@ -246,7 +252,7 @@ before = ul[:site]
 guard = before.rindex("if _stop_requested(user_id):")
 anchor = before.rindex("_decision, _rid = gates.authorize_order(")
 check("the loop re-checks the stop flag after the gate and before the send",
-      anchor < guard < site, f"{anchor} {guard} {site}")
+      anchor < before.rindex("_persist_open_snapshot({") < guard < site, f"{anchor} {guard} {site}")
 check("and nothing between the check and the send reaches the broker",
       "place_order" not in ul[guard:site])
 check("a stop requested at that point is its own outcome, not an order error",

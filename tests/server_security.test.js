@@ -339,9 +339,18 @@ test('non-http schemes and embedded credentials are refused', async () => {
   }
 });
 
-test('a genuine public URL is allowed', async () => {
-  const u = await assertPublicHttpUrl('https://example.com/hook');
-  assert.strictEqual(u.hostname, 'example.com');
+test('a callback hostname must resolve exclusively to public addresses', async (t) => {
+  const answers = [{ address: '93.184.216.34', family: 4 }];
+  t.mock.method(require('node:dns').promises, 'lookup', async (host, options) => {
+    assert.strictEqual(host, 'example.com');
+    assert.strictEqual(options.all, true);
+    return answers;
+  });
+  const url = 'https://example.com/hook';
+  assert.strictEqual((await assertPublicHttpUrl(url)).hostname, 'example.com');
+
+  answers.push({ address: '127.0.0.1', family: 4 });
+  await assert.rejects(() => assertPublicHttpUrl(url), /private address/);
 });
 
 test('the callback never follows a redirect', () => {
