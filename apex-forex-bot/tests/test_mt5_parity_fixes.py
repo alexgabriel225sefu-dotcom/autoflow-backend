@@ -121,7 +121,7 @@ check("get_deal_history reports the SAME net for the same position",
 
 print("\n[6] min_units reads the EA's own SYMBOL_VOLUME_MIN/STEP (via SPEC=), "
       "converted to real units, for the attached symbol only")
-spec_sync = sync(extra="SPEC=100000.00|0.01|0.01|500.00|5\n")
+spec_sync = sync(extra="BID=1.08\nASK=1.09\nSPEC=100000.00|0.01|0.01|500.00|5\n")
 assert spec_sync[0] == 200
 mn = broker.min_units("EURUSD")
 check("reports the broker's real minimum in units", mn == 1000.0, mn)
@@ -132,7 +132,7 @@ print("\n[7] get_quote returns (bid, ask, last_sync) — the moment the price "
       "actually arrived, not the moment this was called")
 before = time.time()
 bid, ask, received_at = broker.get_quote("EURUSD")
-check("bid/ask match the synced state", (bid, ask) == broker.get_bid_ask("EURUSD"))
+check("bid/ask match the synced state", (bid, ask) == (1.08, 1.09) == broker.get_bid_ask("EURUSD"))
 check("received_at is the sync time, not now", received_at <= before, (received_at, before))
 
 print("\n[8] BrokerCapability: MT5Broker reports exactly what it now implements")
@@ -155,7 +155,7 @@ ea = (Path(__file__).resolve().parents[1] / "mt5" / "ApexBridge.mq5").read_text(
 print("\n[9] EA source carries the MODIFY command and the version bump "
       "(compiled .ex5 verification is NOT possible in this environment — "
       "no MetaEditor/MetaTrader available; flagged as a manual step)")
-check("version bumped to 2.20", '#property version   "2.20"' in ea)
+check("version bumped to 2.21", '#property version   "2.21"' in ea)
 check("HandleCommand recognizes MODIFY", 'action == "MODIFY"' in ea)
 check("MODIFY dispatches PositionModify", "trade.PositionModify(ticket, sl, tp)" in ea)
 check("a successful modify acks MODIFIED", '"MODIFIED"' in ea)

@@ -46,11 +46,18 @@ with tempfile.TemporaryDirectory() as directory, patch.object(user_store, "_DIR"
     poll(fx + gold + holds + "BAR=XAUUSD.a|1|2300|2302|2299|2301|10\n")
     assert broker.get_candles("XAUUSD", "5m")[0]["close"] == 2301
     assert not broker.amend_sltp(11, 2400, 2200, "XAUUSD")
+    assert not broker.amend_sltp(22, float("nan"), 2200, "XAUUSD")
     assert broker.amend_sltp(22, 2400, 2200, "XAUUSD")
+    before = bridge._load_durable_queue(uid)[0]
+    assert broker.amend_sltp(22, 2400, 2200, "XAUUSD")
+    assert bridge._load_durable_queue(uid)[0] == before
     broker.close_position("EURUSD", expected_ticket="11")
     broker.place_order("BUY", 29, "XAUUSD", sl=2200, tp=2400)
     response = poll(fx + holds)[1]
     assert "|CLOSE|11|" in response and "|OPEN|" not in response and "|MODIFY|" not in response
+    assert broker.get_open_position("XAUUSD.a")["units"] == 20
+    assert broker.get_open_position("XAUUSD.b") is None
+    assert broker.get_open_position("XAUUSD")["openTime"] is not None
     assert broker.list_symbols() == ["EUR_USD"]
     assert broker.min_units("XAUUSD") is None
     assert "|OPEN|" not in poll(fx + gold.replace("|100|", "|200|") + holds)[1]
@@ -70,6 +77,55 @@ with tempfile.TemporaryDirectory() as directory, patch.object(user_store, "_DIR"
     assert broker.get_open_position("XAUUSD")["positionId"] == "22"
     assert poll(fx + fx)[0] == 400
     assert poll("")[0] == 200 and broker.list_symbols() == []
+    poll("HOLD=XAUUSD.a|22|SELL|0.2|2302|0|0|-2|100\n")
+    assert broker.get_open_position("XAUUSD")["units"] == 20
+    with patch.object(bridge.time, "time", return_value=2000000000) as clock:
+        poll(fx.rstrip() + "|88\n")
+        assert broker.get_quote("EURUSD")[2] == 1999999912
+        clock.return_value += 3
+        try:
+            broker.get_quote("EURUSD")
+        except RuntimeError as exc:
+            assert "quote unavailable" in str(exc)
+        else:
+            raise AssertionError("fresh sync re-aged an old tick")
+    poll("WATCH=EURUSD|1|2|1|0.00015|0.0001|1|5|4\n")
+    assert broker.min_units("EURUSD") == broker.mt5_order_units(0.0002, "EURUSD") == 0.0002
+    poll("WATCH=EURUSD|1|2|1|0.15|0.1|0.16|5|4\n")
+    assert broker.min_units("EURUSD") is None
+    for suffix in ("-pro", "_raw", "m"):
+        assert poll(fx.replace(".a", suffix))[0] == 200
+        assert broker.get_bid_ask("EUR_USD") == (1.1, 1.2)
+    bar = "BAR=EURUSD.a|1000|1|2|1|2|10\n"
+    poll(fx + "BROKER_TIME=1001\n" + bar)
+    assert broker.get_candles("EURUSD", "5m")[0]["time"] == 1000
+    for extra in ("BROKER_TIME=1500\n" + bar, "BROKER_TIME=999\n" + bar, bar * 2):
+        poll(fx + extra)
+        try:
+            broker.get_candles("EURUSD", "5m")
+        except RuntimeError as exc:
+            assert "no candle" in str(exc)
+        else:
+            raise AssertionError("invalid window accepted")
+    for watch, stop in ((fx.replace("1.1|1.2", "0|0"), 1), (fx, float("inf"))):
+        poll(watch)
+        try:
+            broker.place_order("BUY", 1000, "EURUSD", sl=stop)
+        except RuntimeError as exc:
+            assert "quote unavailable" in str(exc) or "invalid order terms" in str(exc)
+        else:
+            raise AssertionError("invalid open accepted")
+
+    for fields in ("BID=1\nASK=2\nCANDLE=1000|1|2|1|2|1\n", ""):
+        assert bridge.handle_sync(f"SECRET={secret}\nSESSION=session\nINSTALL=instance\nMODE=DEMO\n"
+                                  "LOGIN=42\nSERVER=Demo-A\nSYMBOL=EURUSD\n" + fields)[0] == 200
+    for read in (broker.get_quote, broker.get_candles):
+        try:
+            read("EURUSD")
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("partial sync re-used stale data")
 
 ea = (Path(__file__).resolve().parents[1] / "mt5" / "ApexBridge.mq5").read_text()
 for fragment in ("SymbolsTotal(true)", "SYMBOL_VISIBLE", "SYMBOL_TRADE_MODE_DISABLED",
@@ -77,3 +133,9 @@ for fragment in ("SymbolsTotal(true)", "SYMBOL_VISIBLE", "SYMBOL_TRADE_MODE_DISA
                  "NormalizeLots(p[6],", "trade.Buy(lots, p[6]", "trade.Sell(lots, p[6]",
                  "trade.PositionModify(ticket,", "trade.PositionClose(ticket)"):
     assert fragment in ea, fragment
+
+assert "FreshTick(name, tick)" in ea and "FreshTick(p[6], currentTick)" in ea
+assert "age <= 90" in ea and "TimeTradeServer() - tick.time" in ea
+assert "barCursor = (barCursor + windows - 1) % windows" in ea
+assert "GetTickCount64() - windowStart >= 1500" in ea
+assert "TRADE_RETCODE_CONNECTION" in ea.split('string status;', 1)[0]

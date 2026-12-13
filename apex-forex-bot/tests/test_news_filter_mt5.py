@@ -223,8 +223,8 @@ check("BuildNewsEvents() exists", "string BuildNewsEvents()" in ea)
 check("it is called from the sync body", "body += BuildNewsEvents();" in ea)
 check("it filters to high-impact only",
       "ev.importance != CALENDAR_IMPORTANCE_HIGH" in ea)
-check("the version is 2.20",
-      '#property version   "2.20"' in ea)
+check("the version is 2.21",
+      '#property version   "2.21"' in ea)
 check("the MODIFY command from PR #243 is still present",
       "MODIFY" in ea)
 

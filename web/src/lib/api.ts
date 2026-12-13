@@ -448,6 +448,11 @@ export type CtraderStatus = {
  * `gates._platform_mode` already gives it server-side.
  */
 export type Mt5Status = {
+  lastSyncAt?: number | null;
+  eaVersion?: string | null;
+  expectedEaVersion?: string;
+  needsReconciliation?: boolean;
+  accountMismatch?: boolean;
   status: string;
   provider: "mt5";
   linked: boolean;
