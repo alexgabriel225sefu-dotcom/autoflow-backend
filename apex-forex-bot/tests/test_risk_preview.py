@@ -106,9 +106,14 @@ check("stopLossPips IS required when the client chose their own stop",
 check("a client stop is accepted once given",
       SETUP._preview_validate(
           {**BODY, "stopSource": "client", "stopLossPips": 15}) == [])
-check("capitalAllocated is not asked for at all — this reads the real "
-      "balance instead",
-      "capitalAllocated" not in BODY and SETUP._preview_validate(BODY) == [])
+check("capitalAllocated is optional — a preview with none still reads the "
+      "whole real balance", "capitalAllocated" not in BODY
+      and SETUP._preview_validate(BODY) == [])
+check("a capitalAllocated within range is accepted",
+      SETUP._preview_validate({**BODY, "capitalAllocated": 100}) == [])
+check("a capitalAllocated of 0 is refused (below CAPITAL_MIN)",
+      any(p.startswith("capitalAllocated:") for p in
+          SETUP._preview_validate({**BODY, "capitalAllocated": 0})))
 check("strategy/sourceRuleId are not asked for either — a preview is not a "
       "rule", "strategy" not in BODY and "sourceRuleId" not in BODY)
 
@@ -265,6 +270,54 @@ risk_preview_fn = setup_src[setup_src.index("def risk_preview(user_id, body"):
 for banned in ("_store.create", "_store.activate", "_auto.start", "place_order"):
     check(f"automation_setup.risk_preview names no `{banned}` either",
           banned not in risk_preview_fn)
+
+print("\n[11] capitalAllocated caps the sizing basis at "
+      "min(capitalAllocated, balance) — the account's balance alone is "
+      "never the whole story once the client said how much of it is this "
+      "automation's to use")
+small = BR.risk_preview(
+    "u1", symbol="EURUSD", timeframe="1h", account="demo",
+    risk_percent=0.25, max_daily_loss_percent=0.5, max_open_positions=1,
+    capital_allocated=100, connection_fn=conn_fn("demo"),
+    broker_fn=lambda: _Broker(balance=4270.68))
+sp = small["riskPreview"]
+check("balance is still the REAL balance, disclosed honestly",
+      sp["balance"] == 4270.68, sp)
+check("but sizing basis is capped at the capital allocated, not the balance",
+      sp["sizingBasis"] == 100.0, sp)
+check("capitalAllocated is echoed back",
+      sp["capitalAllocated"] == 100.0, sp)
+check("the per-trade target is 0.25% of the $100 cap ($0.25), not of the "
+      "$4,270.68 balance", abs(sp["targetRiskUsd"] - 0.25) < 0.01, sp)
+check("the daily cap is 0.5% of the $100 cap ($0.50), not of the balance",
+      abs(sp["maxDailyLossUsd"] - 0.50) < 0.01, sp)
+
+uncapped = BR.risk_preview(
+    "u1", symbol="EURUSD", timeframe="1h", account="demo",
+    risk_percent=1, max_daily_loss_percent=4, max_open_positions=1,
+    capital_allocated=50_000, connection_fn=conn_fn("demo"),
+    broker_fn=lambda: _Broker(balance=10_000.0))
+up = uncapped["riskPreview"]
+check("a capital allocated ABOVE the real balance never inflates sizing — "
+      "the basis stays the balance", up["sizingBasis"] == 10_000.0, up)
+check("capitalAllocated is still echoed, even though it did not bind",
+      up["capitalAllocated"] == 50_000.0, up)
+
+no_cap = BR.risk_preview(
+    "u1", symbol="EURUSD", timeframe="1h", account="demo",
+    risk_percent=1, max_daily_loss_percent=4, max_open_positions=1,
+    connection_fn=conn_fn("demo"), broker_fn=lambda: _Broker())
+check("omitting capitalAllocated keeps the old behavior exactly — sizing "
+      "basis is the whole balance and capitalAllocated reads null",
+      no_cap["riskPreview"]["sizingBasis"] == no_cap["riskPreview"]["balance"]
+      and no_cap["riskPreview"]["capitalAllocated"] is None, no_cap)
+
+e2e_capped = SETUP.risk_preview(
+    "u1", {**BODY, "capitalAllocated": 100}, connection_fn=conn_fn("demo"),
+    broker_fn=lambda: _Broker(balance=4270.68))
+check("end to end through automation_setup.risk_preview, the cap reaches "
+      "the broker read", e2e_capped["riskPreview"]["sizingBasis"] == 100.0,
+      e2e_capped)
 
 print("\n[10] neutral wording — no profit or performance claims anywhere "
       "in the preview's own text")

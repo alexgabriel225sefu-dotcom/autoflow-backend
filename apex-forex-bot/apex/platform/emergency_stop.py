@@ -223,7 +223,7 @@ def run(user_id, *, ctid, close_positions=True, stopper=None, opener=None,
     # live selection never even has its positions read by this path, and the
     # answer says so instead of listing refusals one by one.
     try:
-        mode = (mode_fn or _close._account_mode)(user_id, ctid)
+        mode = (mode_fn or _close.account_mode)(user_id, ctid)
     except Exception as e:                                   # noqa: BLE001
         mode, mode_err = None, _scrub(e)
     else:

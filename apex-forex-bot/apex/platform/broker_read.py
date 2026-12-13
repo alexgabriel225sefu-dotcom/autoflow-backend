@@ -256,31 +256,37 @@ def _open_mt5(user_id, *, expected_mode=None):
     """The MT5 analogue of the cTrader branch below: (broker, conn) or
     (None, status). `conn` here is a stand-in, not an OAuth connection —
     MT5 has no token and no broker-issued account id, so `ctid` is the
-    fixed sentinel MT5_ACCOUNT_ID and `accessToken`/`mode` are always None.
+    fixed sentinel MT5_ACCOUNT_ID and `accessToken` is always None.
+    `mode` is the EA-reported demo/live/contest from
+    `mt5_bridge.account_mode()` (via `mt5_link.public_status()`) — real,
+    not guessed, and None only before any 2.10+ EA sync has reported one.
     Reusing the `conn` shape (rather than inventing a second one) is what
     lets every function downstream of `_open` — caching keys, the
     `{connected, status, accountId, mode}` envelope, `_observe` — work on
     an MT5 read without its own branch."""
     from apex.platform import mt5_link as _mt5
     status = _mt5.public_status(user_id)
-    conn = {"ctid": MT5_ACCOUNT_ID, "mode": None, "accessToken": None}
+    mode = status.get("mode")
+    conn = {"ctid": MT5_ACCOUNT_ID, "mode": mode, "accessToken": None}
     if not status.get("linked"):
         return None, _disconnected("no MT5 bridge is connected")
-    if expected_mode in ("demo", "live"):
-        # MT5 never reports which one it is (see mt5_bridge's own docstring
-        # on why), so it can never satisfy a caller that named a specific
-        # environment — ENV_MISMATCH is the honest answer, not a guess.
+    if expected_mode in ("demo", "live") and mode != expected_mode:
+        # mode is None before the EA's first sync, or a real mismatch
+        # (e.g. a live-only caller against a demo MT5 account) — either
+        # way ENV_MISMATCH is the honest answer, not a guess.
         return None, {
             "connected": True, "status": ENV_MISMATCH, "accountId": MT5_ACCOUNT_ID,
-            "mode": None,
-            "reason": "the MT5 bridge does not report demo or live, so it "
-                      "cannot be filtered by environment",
+            "mode": mode,
+            "reason": (
+                "the MT5 bridge has not reported demo or live yet — resync "
+                "the EA" if mode is None else
+                f"this MT5 account is {mode}, not {expected_mode}"),
             "errorCode": "ENV_MISMATCH",
         }
     if not status.get("connected"):
         return None, {
             "connected": True, "status": UNAVAILABLE, "accountId": MT5_ACCOUNT_ID,
-            "mode": None,
+            "mode": mode,
             "reason": "the MT5 bridge has not synced recently — is the "
                       "ApexBridge EA running in MetaTrader?",
             "errorCode": "BROKER_UNAVAILABLE",
@@ -291,7 +297,7 @@ def _open_mt5(user_id, *, expected_mode=None):
         broker = MT5Broker(types.SimpleNamespace(USER_ID=str(user_id)))
     except Exception as e:                                   # noqa: BLE001
         return None, {"connected": True, "status": UNAVAILABLE,
-                      "accountId": MT5_ACCOUNT_ID, "mode": None,
+                      "accountId": MT5_ACCOUNT_ID, "mode": mode,
                       "reason": _human_broker_fault(e)}
     return broker, conn
 
@@ -814,10 +820,14 @@ def estimate_min_lot(*, balance, risk_fraction, symbol, price, atr, broker_min=N
     units = forex.round_units(max(wanted, floor), symbol)
     risk_usd = forex.floor_risk_at(units, symbol, price, stop_pips)
     target_usd = balance * risk_fraction
+    lots = forex.units_to_lots(units, symbol)
     return {
         "minUnits": floor,
         "unitLabel": forex.unit_label(symbol),
         "units": units,
+        # None where "lot" is not a meaningful second figure (see
+        # units_to_lots) — the client never sees a bare "None lot".
+        "lots": round(lots, 5) if lots is not None else None,
         "stopDistance": round(distance, 5),
         # One typical candle's range (ATR 14) in pips, so the Trade page can say
         # whether the client's own stop sits inside normal noise.
@@ -874,7 +884,8 @@ def min_lot(user_id, *, symbol, timeframe, risk_percent, **kw):
 
 def risk_preview(user_id, *, symbol, timeframe, account, risk_percent,
                  max_daily_loss_percent, max_open_positions,
-                 stop_source="default", stop_loss_pips=None, note=None, **kw):
+                 stop_source="default", stop_loss_pips=None, note=None,
+                 capital_allocated=None, **kw):
     """Pre-Start risk preview for the Setup wizard — read-only, never an
     order. Validation of these arguments is the CALLER's job (see
     apex.platform.automation_setup.risk_preview); this function only reads.
@@ -884,6 +895,14 @@ def risk_preview(user_id, *, symbol, timeframe, account, risk_percent,
     "this release trades the first symbol" rule — the same ATR-based stop
     estimate `estimate_min_lot` already uses when `stop_source` is
     "default", or the client's own `stop_loss_pips` when it is "client".
+
+    `capital_allocated`, when given, caps the sizing basis at
+    min(capital_allocated, balance): the client told the wizard how much of
+    the account this automation may use, and a balance far above that
+    figure (a shared account, a balance built from other activity) must
+    never size a trade as if the whole thing were this rule's to risk. The
+    real balance is still returned (`balance`) and is still the basis when
+    no cap was given or the account itself holds less than the cap.
 
     `worstCaseExposureUsd`/`Pct` is this one trade's own risk multiplied by
     `max_open_positions` — a disclosed UPPER BOUND ("if every allowed open
@@ -913,6 +932,9 @@ def risk_preview(user_id, *, symbol, timeframe, account, risk_percent,
 
     def _call(b):
         balance = float(b.get_balance())
+        basis = balance
+        if capital_allocated is not None and float(capital_allocated) > 0:
+            basis = min(balance, float(capital_allocated))
         bars = _shape(b.get_candles(symbol, timeframe, 60))
         if not bars:
             raise RuntimeError("not enough bars to estimate a stop")
@@ -938,22 +960,33 @@ def risk_preview(user_id, *, symbol, timeframe, account, risk_percent,
                     if atr else None)
         floor = max(forex.min_units(symbol), float(mn or 0))
         risk_fraction = risk_percent / 100.0
-        wanted = forex.calc_units(balance, risk_fraction, stop_pips, symbol, price)
+        wanted = forex.calc_units(basis, risk_fraction, stop_pips, symbol, price)
         units = forex.round_units(max(wanted, floor), symbol)
         risk_usd, risk_pct_actual = forex.entry_risk(
-            units, symbol, price, stop_pips, balance)
-        target_usd = balance * risk_fraction
+            units, symbol, price, stop_pips, basis)
+        target_usd = basis * risk_fraction
         daily_cap_usd = forex.daily_loss_headroom_usd(
-            balance, max_daily_loss_percent, 0.0)
+            basis, max_daily_loss_percent, 0.0)
         worst_case_usd = risk_usd * max_open_positions
         worst_case_pct = (risk_pct_actual * max_open_positions
                           if risk_pct_actual is not None else None)
         return {
             "symbol": symbol, "timeframe": timeframe, "account": account,
             "balance": round(balance, 2),
+            # The basis sizing actually used — the account balance, or the
+            # client's own capital-allocated figure when that is smaller.
+            # Equal to `balance` whenever no cap applies; the UI only needs
+            # to say "capital allocated" instead of "balance" when they
+            # differ.
+            "sizingBasis": round(basis, 2),
+            "capitalAllocated": (round(float(capital_allocated), 2)
+                                  if capital_allocated is not None
+                                  and float(capital_allocated) > 0 else None),
             "stopSource": stop_source, "stopLossPips": round(stop_pips, 2),
             "atrPips": atr_pips,
             "units": units, "unitLabel": forex.unit_label(symbol),
+            "lots": (lambda _l: round(_l, 5) if _l is not None else None)(
+                forex.units_to_lots(units, symbol)),
             "minUnits": floor,
             "minLotSource": "broker" if mn else "estimate",
             "minLotExceedsTarget": floor > wanted,

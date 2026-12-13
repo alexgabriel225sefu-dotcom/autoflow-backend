@@ -145,7 +145,39 @@ def activate(user_id: str) -> dict:
         # which both now check this alongside the login.
         "mt5_active_server": server,
     }, strict=True)
+    def _mt5_balance():
+        import types
+        return mt5_bridge.MT5Broker(
+            types.SimpleNamespace(USER_ID=str(user_id))).get_balance()
+    _reset_drawdown_peak_balance(user_id, _mt5_balance)
     return {"activated": True, "mode": mode}
+
+
+def _reset_drawdown_peak_balance(user_id, balance_fn):
+    """Drop the drawdown peak to the NEW active broker's current balance
+    whenever `broker_kind` actually changes.
+
+    `strategies.should_stop()`'s peak only ratchets upward and is keyed per
+    user_id, not per broker/account — so switching broker left a peak from
+    the OLD account (e.g. an MT5 demo with a ~1.3M balance) in place while
+    the new account's balance (e.g. a ~$4,270 cTrader demo) was compared
+    against it, producing a bogus, enormous negative "drawdown" that halted
+    new entries with capital protection stop even though the new account
+    had never lost anything. A broker switch is a different account, not a
+    loss on the same one, so the peak must restart from the new balance —
+    exactly `reset_peak`'s own "clean slate" contract.
+
+    Best-effort: a balance read can fail (broker momentarily unavailable
+    right after the switch); never let that block the switch itself, which
+    has already been committed by the time this runs."""
+    from apex import strategies
+    try:
+        balance = balance_fn()
+    except Exception as e:                                   # noqa: BLE001
+        print(f"[BrokerSwitch:{user_id}] could not read balance to reset "
+              f"the drawdown peak after a broker switch: {e}")
+        return
+    strategies.reset_peak(balance, user_id=user_id)
 
 
 class DisconnectRefused(Exception):
@@ -186,10 +218,22 @@ def disconnect(user_id: str) -> None:
             "stop automation before disconnecting the broker it is trading "
             "through")
     _require_stopped(user_id, DisconnectRefused)
+    was_mt5 = broker_kind(user_id) == "mt5"
     try:
         mt5_bridge.revoke(user_id)
     except mt5_bridge.PendingCommands as exc:
         raise DisconnectRefused("MT5_COMMANDS_PENDING", str(exc)) from exc
+    if was_mt5:
+        # Mirrors activate()'s own peak reset for the reverse direction: MT5
+        # -> cTrader is just as much a different account as cTrader -> MT5.
+        def _ctrader_balance():
+            from apex.platform import broker_read as _read
+            out = _read.account(user_id)
+            if not isinstance(out, dict) or out.get("status") != "ok":
+                raise RuntimeError((out or {}).get("reason") or
+                                   "cTrader account unavailable")
+            return out.get("balance")
+        _reset_drawdown_peak_balance(user_id, _ctrader_balance)
 
 
 def _require_stopped(user_id, refusal):
@@ -221,18 +265,27 @@ def public_status(user_id: str) -> dict:
         return {"status": "ok", "provider": PROVIDER, "linked": False,
                 "connected": False, "lastSyncAgoSec": None, "mode": None,
                 "isCurrentBroker": broker_kind(user_id) == "mt5",
-                "canActivate": False, "eaTimeframeMinutes": None}
+                "canActivate": False, "eaTimeframeMinutes": None,
+                "login": None, "server": None}
     st = mt5_bridge._by_user.get(user_id)
     last_sync = st["last_sync"] if st else 0.0
     ago = (time.time() - last_sync) if last_sync else None
     mode = mt5_bridge.account_mode(user_id)
     automation_running = _auto._read(user_id).get("state") == _auto.RUNNING
+    is_current = broker_kind(user_id) == "mt5"
+    # The ACTIVE binding's own login/server once MT5 is the active broker
+    # (committed at activate() time, and what every page that shows "which
+    # account is this" must display) — otherwise the EA's current live
+    # sync, which is what Connect MT5's own pre-activation preview needs.
+    login = rec.get("mt5_active_login") if is_current else mt5_bridge.demo_login(user_id)
+    server = rec.get("mt5_active_server") if is_current else mt5_bridge.demo_server(user_id)
     return {
         "status": "ok", "provider": PROVIDER, "linked": True,
         "connected": bool(ago is not None and ago <= STALE_AFTER),
         "lastSyncAgoSec": ago,
         "mode": mode,
-        "isCurrentBroker": broker_kind(user_id) == "mt5",
+        "isCurrentBroker": is_current,
+        "login": login, "server": server,
         # Mirrors activate()'s own checks exactly, so a screen can grey the
         # button out with the right reason instead of letting the user
         # click it and discover why it failed. Only "demo" is activatable —

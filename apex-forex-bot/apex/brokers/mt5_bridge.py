@@ -1022,10 +1022,22 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                 entry_s = p[2] if len(p) > 2 else "0"
                 sl = tp = 0.0
                 profit = None
+            # first_seen_at: the moment THIS PLATFORM first observed this
+            # ticket, carried forward across every later sync of the same
+            # ticket — not the EA's own open time (the wire protocol has no
+            # such field; a wire change to add one is out of scope here).
+            # It is a close approximation (within one sync interval of the
+            # real open, typically a few seconds) and is surfaced as
+            # `openTime` with that honesty, not claimed as exact.
+            _prev = st.get("position") or {}
+            first_seen_at = (_prev.get("first_seen_at")
+                             if _prev.get("ticket") == ticket else None) \
+                or time.time()
             st["position"] = {
                 "ticket": ticket, "side": side,
                 "lots": float(lots_s or 0), "entry": float(entry_s or 0),
                 "sl": sl or None, "tp": tp or None, "profit": profit,
+                "first_seen_at": first_seen_at,
             }
         if candles:
             st["candles"] = candles
@@ -1506,7 +1518,10 @@ class MT5Broker:
         Same row shape as CtraderBroker.get_all_positions, with the fields
         the EA actually reports and nothing invented for the rest: no swap,
         commission, margin or label, because mt5/ApexBridge.mq5's POSITION=
-        line does not carry them."""
+        line does not carry them. `openTime` is this platform's own
+        first-observed timestamp for the ticket (see _sync_account's
+        `first_seen_at`) — a close approximation of the real open time,
+        not the EA's own, since the wire protocol has none."""
         if cfg.PAPER_TRADING:
             return []
         self._fresh()
@@ -1521,6 +1536,7 @@ class MT5Broker:
             "entryPrice": pos["entry"] or None,
             "stopLoss": pos.get("sl"), "takeProfit": pos.get("tp"),
             "positionId": pos.get("ticket"),
+            "openTime": pos.get("first_seen_at"),
         }]
 
     def get_positions_pnl(self):
@@ -1709,6 +1725,48 @@ class MT5Broker:
         return self.place_order("CLOSE", 0, instrument, client_order_id=client_order_id,
                                 intent_id=intent_id, expected_ticket=expected_ticket,
                                 expected_account=expected_account, automated=automated)
+
+    def close_position_by_id(self, position_id):
+        """CtraderBroker's own interface, mirrored for the web platform's
+        manual close route (apex/platform/position_close.py): close ONE
+        position by ticket and return a result dict — never raise for an
+        expected outcome (unknown ticket, already a close in flight) — the
+        same contract close_position_by_id already has on cTrader.
+
+        MT5 holds at most one position at a time, so "by id" means
+        confirming the requested ticket IS the one the EA currently
+        reports, then enqueueing a CLOSE the same way an automated exit
+        does. Returns QUEUED, never FILLED — there is no synchronous close
+        RPC, only an EA sync cycle; the caller must treat QUEUED as
+        pending, not closed.
+        """
+        ticket = str(position_id)
+        positions = self.get_all_positions()
+        match = next((p for p in positions if str(p.get("positionId")) == ticket), None)
+        if match is None:
+            # Nothing to close, and a ticket is never reused.
+            return {"status": "ALREADY_CLOSED",
+                    "sentence": "This position is no longer open."}
+        try:
+            result = self.close_position(
+                match["symbol"], client_order_id=f"close-{ticket}",
+                intent_id=f"close-{ticket}", expected_ticket=ticket)
+        except RuntimeError as e:
+            msg = str(e)
+            if "MT5_CLOSE_PENDING" in msg:
+                return {"status": "REJECTED",
+                        "sentence": "A close for this position is already "
+                                    "queued — wait for the EA to confirm it "
+                                    "before retrying."}
+            if "no longer matches the position ticket" in msg:
+                return {"status": "ALREADY_CLOSED",
+                        "sentence": "This position no longer matches what "
+                                    "the EA is reporting — it may already "
+                                    "be closed."}
+            raise
+        return {"status": "QUEUED",
+                "sentence": "Close sent — waiting for the EA to confirm it.",
+                "orderId": result.get("orderId")}
 
     def amend_sltp(self, position_id, sl=None, tp=None, instrument=None):
         """MT5 analogue of CtraderBroker.amend_sltp — same contract: BOTH

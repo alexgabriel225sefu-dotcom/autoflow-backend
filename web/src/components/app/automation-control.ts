@@ -36,17 +36,30 @@ export async function runAutomationControl(
   action: ControlAction,
   opts: {
     ruleDocId?: string;
+    /** Stop only: also close every open position on the active account,
+     *  via the same per-position close path position-detail.tsx uses. */
+    closePositions?: boolean;
     reload: () => Promise<ApiResult<AutomationState> | undefined>;
   },
 ): Promise<ControlResult> {
   const body = action === "start" && opts.ruleDocId
-    ? { ruleDocId: opts.ruleDocId } : undefined;
+    ? { ruleDocId: opts.ruleDocId }
+    : action === "stop" && opts.closePositions
+    ? { closePositions: true }
+    : undefined;
   const r = await api<AutomationState>(`automation/${action}`, { method: "POST", body });
 
   // Every mounted reader of these endpoints, not only the caller's copy. The
   // call reaches the caller's own read too; the `reload` below supersedes it
   // and is the one that returns an answer.
-  invalidate("automation", "automation/why", "journal?limit=8", "me", "positions");
+  //
+  // "ctrader/status" and "mt5/status" are included because the status strip
+  // (StatusBar) and AccountsDuo read them separately from `automation`, and
+  // a Stop/Start otherwise left them showing whatever they last polled —
+  // observed as the MT5 account chip going blank right after Stop, when it
+  // was really just stale until the next 60s poll.
+  invalidate("automation", "automation/why", "journal?limit=8", "me",
+            "positions", "ctrader/status", "mt5/status");
   const fresh = await opts.reload();
 
   if (!r.ok) return { action, ok: false, text: `${r.code}: ${r.message}` };
@@ -60,5 +73,15 @@ export async function runAutomationControl(
         + `. Press Refresh before doing anything else. ${outcomeOf(r.data)}`,
     };
   }
-  return { action, ok: true, text: outcomeOf(r.data) };
+  const closeAll = (r.data as AutomationState & {
+    closeAll?: { closedCount: number; failedCount: number; totalCount: number; error?: string };
+  }).closeAll;
+  const closeText = closeAll
+    ? closeAll.error
+      ? ` Closing positions failed: ${closeAll.error}.`
+      : closeAll.totalCount === 0 ? " No open positions to close."
+      : ` Closed ${closeAll.closedCount} of ${closeAll.totalCount} open position(s)`
+        + (closeAll.failedCount ? `, ${closeAll.failedCount} failed` : "") + "."
+    : "";
+  return { action, ok: true, text: outcomeOf(r.data) + closeText };
 }

@@ -400,3 +400,57 @@ export function ConfirmAction({
     </span>
   );
 }
+
+/**
+ * The Stop automation control, with a choice ConfirmAction cannot express:
+ * stop only (nothing closes), or stop and close every open position on the
+ * active account. "Stop only" is the default/pre-selected choice — a
+ * client who presses Yes without looking gets the SAME behaviour Stop
+ * always had, never a surprise close.
+ */
+export function StopDialog({
+  onConfirm, disabled, busyLabel = "Working…",
+}: {
+  onConfirm: (closePositions: boolean) => Promise<string>;
+  disabled?: boolean;
+  busyLabel?: string;
+}) {
+  const [asking, setAsking] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [outcome, setOutcome] = useState<string | null>(null);
+  const [closeAll, setCloseAll] = useState(false);
+
+  if (disabled) {
+    return <button className="btn btn-ghost" disabled>Stop</button>;
+  }
+  if (!asking) {
+    return (
+      <button className="btn btn-danger" onClick={() => { setOutcome(null); setCloseAll(false); setAsking(true); }}>
+        Stop
+      </button>
+    );
+  }
+  return (
+    <span className="btn-row" style={{ flexDirection: "column", alignItems: "flex-start" }}>
+      <label className="muted" style={{ fontSize: ".82rem", display: "flex", gap: "6px", alignItems: "center" }}>
+        <input type="radio" name="stop-mode" checked={!closeAll} onChange={() => setCloseAll(false)} />
+        Stop only (open trades stay at your broker)
+      </label>
+      <label className="muted" style={{ fontSize: ".82rem", display: "flex", gap: "6px", alignItems: "center" }}>
+        <input type="radio" name="stop-mode" checked={closeAll} onChange={() => setCloseAll(true)} />
+        Stop and close all open positions opened by this automation
+      </label>
+      <span className="btn-row">
+        <button className="btn btn-danger" disabled={busy} onClick={async () => {
+          setBusy(true);
+          const msg = await onConfirm(closeAll);
+          setBusy(false);
+          setAsking(false);
+          setOutcome(msg);
+        }}>{busy ? <ShimmerText>{busyLabel}</ShimmerText> : "Yes"}</button>
+        <button className="btn btn-ghost" disabled={busy} onClick={() => setAsking(false)}>Cancel</button>
+      </span>
+      {outcome ? <span className="muted" role="status" style={{ fontSize: ".82rem" }}>{outcome}</span> : null}
+    </span>
+  );
+}
