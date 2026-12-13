@@ -1726,7 +1726,7 @@ class MT5Broker:
                                 intent_id=intent_id, expected_ticket=expected_ticket,
                                 expected_account=expected_account, automated=automated)
 
-    def close_position_by_id(self, position_id):
+    def close_position_by_id(self, position_id, *, request_id=None, expected_account=None):
         """CtraderBroker's own interface, mirrored for the web platform's
         manual close route (apex/platform/position_close.py): close ONE
         position by ticket and return a result dict — never raise for an
@@ -1739,6 +1739,23 @@ class MT5Broker:
         does. Returns QUEUED, never FILLED — there is no synchronous close
         RPC, only an EA sync cycle; the caller must treat QUEUED as
         pending, not closed.
+
+        `expected_account` is the (generation, login, server) the caller
+        believed was active when it read the position it is now closing —
+        the same convention apex/user_loop.py's force_close/_mt5_close_args
+        already uses for a chat-confirmed close. _enqueue_order enforces it
+        against the CURRENT bound account, so a broker/account switch that
+        happened between the caller's read and this call is refused
+        (MT5_CLOSE_TARGET_CHANGED) rather than silently closing whatever
+        position now happens to hold this ticket number.
+
+        `request_id` keys the command id to the CALLER's own close request,
+        not to the bare ticket — two different close requests against the
+        same ticket (e.g. a first attempt that reached a terminal outcome,
+        then a later, separate request after reconnecting) get different
+        command ids, while retries of the SAME request (same request_id)
+        stay idempotent. Falls back to the ticket alone only for callers
+        that don't have a request id of their own.
         """
         ticket = str(position_id)
         positions = self.get_all_positions()
@@ -1747,10 +1764,12 @@ class MT5Broker:
             # Nothing to close, and a ticket is never reused.
             return {"status": "ALREADY_CLOSED",
                     "sentence": "This position is no longer open."}
+        cmd_key = f"close-{ticket}-{request_id}" if request_id else f"close-{ticket}"
         try:
             result = self.close_position(
-                match["symbol"], client_order_id=f"close-{ticket}",
-                intent_id=f"close-{ticket}", expected_ticket=ticket)
+                match["symbol"], client_order_id=cmd_key,
+                intent_id=cmd_key, expected_ticket=ticket,
+                expected_account=expected_account)
         except RuntimeError as e:
             msg = str(e)
             if "MT5_CLOSE_PENDING" in msg:
@@ -1763,7 +1782,21 @@ class MT5Broker:
                         "sentence": "This position no longer matches what "
                                     "the EA is reporting — it may already "
                                     "be closed."}
+            if "MT5_CLOSE_TARGET_CHANGED" in msg:
+                return {"status": "REJECTED",
+                        "sentence": "The active MT5 account changed since "
+                                    "this position was read — nothing was "
+                                    "sent. Refresh and try again."}
             raise
+        status = str((result or {}).get("status") or "").upper()
+        if status and status != "QUEUED":
+            # decision_result's own replay of an already-resolved intent (or
+            # any other terminal ack) must be reported as what it actually
+            # is — FILLED, REJECTED, STOP_REQUESTED, MT5_ACCOUNT_REFUSED,
+            # NOT_SEEN, whatever the record holds — never papered over as a
+            # fresh QUEUED just because this call happened to reach a
+            # terminal result instead of a new queue append.
+            return result
         return {"status": "QUEUED",
                 "sentence": "Close sent — waiting for the EA to confirm it.",
                 "orderId": result.get("orderId")}

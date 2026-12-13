@@ -134,6 +134,15 @@ def activate(user_id: str) -> dict:
             "MODE_UNVERIFIED",
             "a fresh DEMO login and broker server are required — update to "
             "ApexBridge v2.16 with SERVER support and resync")
+    # Captured BEFORE the write, so re-activating the SAME already-active
+    # MT5 account (no broker or account change at all) is told apart from a
+    # genuine switch — see _reset_drawdown_peak_balance's own docstring:
+    # the peak must restart only on a real switch, not on every successful
+    # call to this function. Resetting it on a no-op re-activation would
+    # erase a real, still-relevant drawdown on the SAME account.
+    is_switch = (rec.get("broker_kind") != "mt5"
+                or rec.get("mt5_active_login") != login
+                or rec.get("mt5_active_server") != server)
     user_store.update(user_id, {
         "broker_kind": "mt5", "mt5_active_login": login,
         # Persisted alongside the login, not just the login alone: a login
@@ -145,11 +154,12 @@ def activate(user_id: str) -> dict:
         # which both now check this alongside the login.
         "mt5_active_server": server,
     }, strict=True)
-    def _mt5_balance():
-        import types
-        return mt5_bridge.MT5Broker(
-            types.SimpleNamespace(USER_ID=str(user_id))).get_balance()
-    _reset_drawdown_peak_balance(user_id, _mt5_balance)
+    if is_switch:
+        def _mt5_balance():
+            import types
+            return mt5_bridge.MT5Broker(
+                types.SimpleNamespace(USER_ID=str(user_id))).get_balance()
+        _reset_drawdown_peak_balance(user_id, _mt5_balance)
     return {"activated": True, "mode": mode}
 
 
@@ -167,17 +177,20 @@ def _reset_drawdown_peak_balance(user_id, balance_fn):
     loss on the same one, so the peak must restart from the new balance —
     exactly `reset_peak`'s own "clean slate" contract.
 
-    Best-effort: a balance read can fail (broker momentarily unavailable
-    right after the switch); never let that block the switch itself, which
-    has already been committed by the time this runs."""
+    Best-effort, and consistently so: the broker/account switch itself (the
+    user_store write the caller already made) is never rolled back if this
+    fails — but neither a failed balance read NOR a failed reset_peak call
+    is allowed to raise out of here and leave the OLD peak silently in
+    place over the NEW account. Both are caught and logged the same way,
+    so a failure here is always visible, never a silent stale peak."""
     from apex import strategies
     try:
         balance = balance_fn()
+        strategies.reset_peak(balance, user_id=user_id)
     except Exception as e:                                   # noqa: BLE001
-        print(f"[BrokerSwitch:{user_id}] could not read balance to reset "
-              f"the drawdown peak after a broker switch: {e}")
-        return
-    strategies.reset_peak(balance, user_id=user_id)
+        print(f"[BrokerSwitch:{user_id}] could not reset the drawdown peak "
+              f"after a broker switch — the old peak may still be in "
+              f"place: {e}")
 
 
 class DisconnectRefused(Exception):

@@ -85,5 +85,35 @@ out5 = position_close.close_demo(uid, ctid="47765456", position_id="123")
 check("still dispatched to MT5 (matches the real ticket this time)",
       out5.get("status") == "QUEUED", out5)
 
+print("\n[6] expected_account refuses a close whose caller believed a "
+      "different account was active (stale read, or a broker switch that "
+      "landed between the read and the close)")
+assert sync(position="321|BUY|0.20|1.09|0|0")[0] == 200
+broker6 = bridge.MT5Broker(SimpleNamespace(USER_ID=uid))
+out6 = broker6.close_position_by_id(
+    "321", expected_account=("stale-generation", "stale-login", "stale-server"))
+check("rejected, not sent, when the believed account does not match",
+      out6.get("status") == "REJECTED" and "changed" in out6.get("sentence", ""), out6)
+check("a correct expected_account still goes through",
+      broker6.close_position_by_id(
+          "321", request_id="req-6b",
+          expected_account=(bridge._state_for(uid)["generation"], "42",
+                            "demo-server-1")).get("status") == "QUEUED")
+
+print("\n[7] two SEPARATE close requests for the same ticket (different "
+      "request_id) do not share a command id or an outcome")
+assert sync(position="654|SELL|0.10|1.07|0|0")[0] == 200
+broker7 = bridge.MT5Broker(SimpleNamespace(USER_ID=uid))
+first7 = broker7.close_position_by_id("654", request_id="req-a")
+bridge.record_outcome(uid, first7["orderId"], "FILLED")
+# A later, genuinely separate close request against the SAME ticket (e.g.
+# the position was never actually flattened and a second close is asked
+# for) must not see the first request's terminal outcome replayed onto it.
+second7 = broker7.close_position_by_id("654", request_id="req-b")
+check("two different requests against the same ticket get different command ids",
+      first7.get("orderId") != second7.get("orderId"), (first7, second7))
+check("the second request is evaluated fresh, not replayed as the first's FILLED",
+      second7.get("status") in ("QUEUED", "REJECTED", "ALREADY_CLOSED"), second7)
+
 print(f"\n{'ALL PASSED' if not check.failed else f'{check.failed} FAILED'}\n")
 sys.exit(1 if check.failed else 0)

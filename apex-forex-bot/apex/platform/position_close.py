@@ -204,6 +204,7 @@ def close_demo_mt5(user_id, *, position_id, gate_fn=None):
     `submit` can return REJECTED, so this function's own exception
     handling only has to cover the genuinely unknown case.
     """
+    from apex import user_store as _user_store
     from apex.brokers import mt5_bridge as _mt5bridge
 
     raw_id = str(position_id).strip()
@@ -219,6 +220,18 @@ def close_demo_mt5(user_id, *, position_id, gate_fn=None):
             "position close is available only for a verified DEMO MT5 "
             "account", status=403,
         )
+
+    # The account this request believes is active, captured now and
+    # enforced by _enqueue_order against whatever is ACTUALLY bound at
+    # send time — the same (generation, login, server) convention
+    # apex/user_loop.py's force_close/_mt5_close_args already uses for a
+    # chat-confirmed close. A broker/account switch between the browser's
+    # read of this position and this call then refuses cleanly
+    # (MT5_CLOSE_TARGET_CHANGED) instead of closing whatever position now
+    # happens to hold this ticket number on a different account.
+    rec = _user_store.load(str(user_id))
+    expected_account = (rec.get("mt5_generation"), rec.get("mt5_active_login"),
+                        rec.get("mt5_active_server"))
 
     gate = gate_fn or (lambda uid, **kw: _gates.authorize_platform_demo_close(
         uid, account=_read.MT5_ACCOUNT_ID, **kw))
@@ -239,7 +252,7 @@ def close_demo_mt5(user_id, *, position_id, gate_fn=None):
 
     try:
         submit = broker.close_position_by_id
-        result = submit(ticket)
+        result = submit(ticket, request_id=rid, expected_account=expected_account)
     except Exception as e:                                    # noqa: BLE001
         # A queue-save that could not be confirmed, or a transient bridge
         # fault — the enqueue may or may not have landed, so the claim is
@@ -252,11 +265,17 @@ def close_demo_mt5(user_id, *, position_id, gate_fn=None):
     if not isinstance(result, dict):
         raise CloseUnknown("the broker returned no close result")
     status = str(result.get("status") or "").upper()
-    if status in ("REJECTED", "ALREADY_CLOSED"):
-        _ledger.release(rid)
-        return result
     if status == "QUEUED":
         _ledger.record(rid, result)
+        return result
+    if status:
+        # Any other terminal status close_position_by_id can now return
+        # (REJECTED/ALREADY_CLOSED/FILLED, or a replayed decision_result
+        # outcome such as STOP_REQUESTED/MT5_ACCOUNT_REFUSED/NOT_SEEN) is
+        # terminal from this call's point of view — the claim is released
+        # either way, since none of them leaves a send still in flight that
+        # a retry could duplicate.
+        _ledger.release(rid)
         return result
     raise CloseUnknown("the broker returned an unrecognised close result")
 
@@ -283,7 +302,11 @@ def close_all_open(user_id):
             status=503,
         )
     account_id = snap.get("accountId")
-    rows = snap.get("data") or []
+    # positions() -> _read(user_id, "positions", ...), which returns the row
+    # list under the key it was asked for ("positions"), never "data" — see
+    # broker_read._read's own closing return. Reading the wrong key here
+    # made every close-all sweep find zero rows and close nothing, silently.
+    rows = snap.get("positions") or []
     results = []
     for row in rows:
         pid = row.get("positionId")
@@ -300,8 +323,11 @@ def close_all_open(user_id):
             entry["status"] = "ERROR"
             entry["sentence"] = str(e)
         results.append(entry)
-    closed = sum(1 for r in results
-                if r["status"] in ("FILLED", "ALREADY_CLOSED", "QUEUED"))
-    failed = len(results) - closed
-    return {"results": results, "closedCount": closed, "failedCount": failed,
-            "totalCount": len(results)}
+    # QUEUED means sent to the EA, not yet confirmed (MT5 has no synchronous
+    # close RPC) — it must never be counted as closed, or the summary can
+    # say "3 closed" while one of those three is still in flight.
+    closed = sum(1 for r in results if r["status"] in ("FILLED", "ALREADY_CLOSED"))
+    pending = sum(1 for r in results if r["status"] == "QUEUED")
+    failed = len(results) - closed - pending
+    return {"results": results, "closedCount": closed, "pendingCount": pending,
+            "failedCount": failed, "totalCount": len(results)}

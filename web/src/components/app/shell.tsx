@@ -438,7 +438,8 @@ export function StopDialog({
       </label>
       <label className="muted" style={{ fontSize: ".82rem", display: "flex", gap: "6px", alignItems: "center" }}>
         <input type="radio" name="stop-mode" checked={closeAll} onChange={() => setCloseAll(true)} />
-        Stop and close all open positions opened by this automation
+        Stop and close ALL open positions on this demo account — not only
+        ones this automation opened
       </label>
       <span className="btn-row">
         <button className="btn btn-danger" disabled={busy} onClick={async () => {

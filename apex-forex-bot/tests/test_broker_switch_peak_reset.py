@@ -90,5 +90,35 @@ reason = stop2["reasons"][0] if stop2["reasons"] else ""
 check("stop reason names the balance and peak used",
       "$10.00" in reason and "$1,000.00" in reason, reason)
 
+
+# [5] Re-activating the SAME already-active MT5 account (same login, same
+# server — no actual switch) must NOT reset the peak. A real, still-
+# relevant drawdown on the SAME account must survive an idempotent
+# re-activation, not get silently erased every time the button is pressed
+# again.
+with patch("apex.brokers.mt5_bridge.MT5Broker.get_balance", return_value=9999.0):
+    out3 = mt5_link.activate(uid)
+    check("re-activating the same account succeeds", out3.get("activated") is True, out3)
+    s = strategies.get_session(uid)
+    s["peakBalance"] = 12345.0
+    out4 = mt5_link.activate(uid)
+    check("re-activating the SAME account again still succeeds",
+          out4.get("activated") is True, out4)
+    peak_after_reactivate = strategies.get_session(uid)["peakBalance"]
+    check("the peak is UNCHANGED by a no-op re-activation of the same account",
+          peak_after_reactivate == 12345.0, peak_after_reactivate)
+
+# [6] But activating a DIFFERENT MT5 account (same broker_kind, different
+# login) IS a genuine switch and must still reset the peak.
+secret3 = mt5_link.connect(uid)["secret"]
+bridge.handle_sync(
+    f"SECRET={secret3}\nSESSION=s3\nINSTALL=first\nMODE=DEMO\nLOGIN=44\n"
+    "SERVER=demo-server-3\nSYMBOL=EURUSD\nPOSITION=NONE\nBALANCE=777\n")
+out5 = mt5_link.activate(uid)
+check("activating a different MT5 account succeeds", out5.get("activated") is True, out5)
+peak_after_switch = strategies.get_session(uid)["peakBalance"]
+check("a genuine account switch (different login) still resets the peak",
+      abs(peak_after_switch - 777.0) < 0.01, peak_after_switch)
+
 print(f"\n{'ALL PASSED' if not check.failed else f'{check.failed} FAILED'}\n")
 sys.exit(1 if check.failed else 0)

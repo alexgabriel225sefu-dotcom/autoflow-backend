@@ -74,13 +74,19 @@ export async function runAutomationControl(
     };
   }
   const closeAll = (r.data as AutomationState & {
-    closeAll?: { closedCount: number; failedCount: number; totalCount: number; error?: string };
+    closeAll?: { closedCount: number; pendingCount?: number; failedCount: number;
+                totalCount: number; error?: string };
   }).closeAll;
   const closeText = closeAll
     ? closeAll.error
       ? ` Closing positions failed: ${closeAll.error}.`
       : closeAll.totalCount === 0 ? " No open positions to close."
+      // QUEUED (an MT5 close sent but not yet confirmed by the EA) is
+      // reported as pending, never folded into "closed" — the EA may still
+      // reject it, so saying "closed" before that ack would be a claim the
+      // server cannot back up yet.
       : ` Closed ${closeAll.closedCount} of ${closeAll.totalCount} open position(s)`
+        + (closeAll.pendingCount ? `, ${closeAll.pendingCount} pending confirmation` : "")
         + (closeAll.failedCount ? `, ${closeAll.failedCount} failed` : "") + "."
     : "";
   return { action, ok: true, text: outcomeOf(r.data) + closeText };

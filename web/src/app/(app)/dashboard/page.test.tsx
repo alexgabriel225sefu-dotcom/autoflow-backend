@@ -634,7 +634,7 @@ describe("dashboard — Start / Pause / Resume / Stop reload the read and say wh
     await renderDash();
     fireEvent.click(await screen.findByRole("button", { name: "Stop" }));
     expect(screen.getByText(/Stop only \(open trades stay at your broker\)/)).toBeDefined();
-    expect(screen.getByText(/Stop and close all open positions opened by this automation/)).toBeDefined();
+    expect(screen.getByText(/Stop and close ALL open positions on this demo account/)).toBeDefined();
     // Stop-only is the pre-selected, default choice.
     const stopOnly = screen.getByRole("radio", { name: /Stop only/ }) as HTMLInputElement;
     expect(stopOnly.checked).toBe(true);
@@ -667,6 +667,34 @@ describe("dashboard — Start / Pause / Resume / Stop reload the read and say wh
     await waitFor(() => expect(document.querySelector('[data-control-result="ok"]')).not.toBeNull());
     expect(document.querySelector('[data-control-result="ok"]')!.textContent).toContain(STOP_SENTENCE);
     expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+  });
+
+  it("stop-and-close-all reports pending separately from closed, never folding a QUEUED MT5 close into the closed count", async () => {
+    running();
+    let stopped = false;
+    routes.automation = () => ({ ok: true, data: { state: stopped ? "stopped" : "running", ruleDocId: "r1", mode: "demo", startedAt: 0 } });
+    routes["automation/stop"] = () => {
+      stopped = true;
+      return {
+        ok: true,
+        data: {
+          state: "stopped", stopped: true, flattened: false, flattenDeclined: true,
+          flattenReason: STOP_SENTENCE,
+          closeAll: { closedCount: 1, pendingCount: 1, failedCount: 1, totalCount: 3 },
+        },
+      };
+    };
+    await renderDash();
+    fireEvent.click(await screen.findByRole("button", { name: "Stop" }));
+    fireEvent.click(screen.getByRole("radio", { name: /close ALL open positions/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Yes" }));
+    await waitFor(() => expect(document.querySelector('[data-control-result="ok"]')).not.toBeNull());
+    const text = document.querySelector('[data-control-result="ok"]')!.textContent ?? "";
+    expect(text).toContain("Closed 1 of 3 open position(s)");
+    expect(text).toContain("1 pending confirmation");
+    expect(text).toContain("1 failed");
+    // The closed count on its own must never read as though all 3 closed.
+    expect(text).not.toMatch(/Closed 3 of 3/);
   });
 
   it("a failed Stop shows the API's code and message, and the state stays what the server says", async () => {
