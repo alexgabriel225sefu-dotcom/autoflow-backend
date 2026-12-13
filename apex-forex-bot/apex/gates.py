@@ -598,11 +598,18 @@ def authorize_platform_demo_close(user_id, *, position_id, origin="platform",
 
 
 def _demo_account_confirmed(user_id, account):
-    """True only if this user's own link record lists `account` as a DEMO account.
-
-    Anything else - no record, an unreadable store, an account that is not in
-    the list, a live or unknown mode - is False, which keeps the strict policy.
+    """True only if this user's own link record lists `account` as a DEMO
+    account — cTrader via its link record, or MT5 (the "mt5" sentinel
+    account id) via the EA's own reported mode. Anything else - no record,
+    an unreadable store, an account that is not in the list, a live or
+    unknown mode - is False, which keeps the strict policy.
     """
+    if str(account) == "mt5":
+        try:
+            from apex.brokers import mt5_bridge as _mt5b
+            return _mt5b.account_mode(user_id) == "demo"
+        except Exception:
+            return False
     try:
         from apex.platform import ctrader_link as _ctl
         rec = _ctl._read_conn(str(user_id))

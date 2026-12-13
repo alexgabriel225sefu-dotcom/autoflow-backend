@@ -20,7 +20,7 @@ import Link from "next/link";
 import { Activity, ChevronRight, FileText, Plug, RefreshCw, Shield } from "lucide-react";
 import { api, type ApiError } from "@/lib/api";
 import { invalidate, invalidateBrokerViews, useRead, whenSynced } from "@/lib/use-api";
-import { ConfirmAction } from "@/components/app/shell";
+import { ConfirmAction, StopDialog } from "@/components/app/shell";
 import {
   AccountLimitNotice, ErrorNotice, ExecutionBadge, PlanNotice, Spinner,
   TrialNotice,
@@ -118,7 +118,11 @@ export default function Dashboard() {
     ?? allRules.find((r) => r.state === "active")
     ?? null;
 
-  const lastSync = Math.max(...[ct, auto, pos, jr].map((r) => r.lastSync ?? 0)) || null;
+  // `mt5` is in this list too: when MT5 is the active broker, its own read
+  // is the one that's actually refreshing, and the header must not show
+  // "Last synced never" just because the (stale, inactive) cTrader read
+  // hasn't ticked.
+  const lastSync = Math.max(...[ct, mt5, auto, pos, jr].map((r) => r.lastSync ?? 0)) || null;
   const loopSplit = running?.desiredState === "running" && running.loopActive === false;
   const autoPlain = loopSplit
     ? {
@@ -211,10 +215,10 @@ export default function Dashboard() {
     invalidateBrokerViews();
   }
 
-  async function control(action: ControlAction) {
+  async function control(action: ControlAction, closePositions?: boolean) {
     setControlResult(null);
     const res = await runAutomationControl(action, {
-      ruleDocId: activeRule?.ruleDocId, reload: auto.reload,
+      ruleDocId: activeRule?.ruleDocId, closePositions, reload: auto.reload,
     });
     setControlResult(res);
     // The text lives in the panel below, which outlives the button.
@@ -263,6 +267,7 @@ export default function Dashboard() {
         execution={execution} running={running}
         figures={reads.result?.ok ? reads.result.data.accounts : null}
         figuresLoading={reads.loading && !reads.result}
+        mt5={mt5Status}
       />
       {reads.result && !reads.result.ok ? (
         <ErrorNotice error={reads.result} onRetry={reads.reload} />
@@ -511,9 +516,7 @@ export default function Dashboard() {
                           that out afterwards, from a sentence under a button,
                           is finding it out too late. */}
                       {runningThis ? (
-                        <ConfirmAction label="Stop" danger
-                                       question="Stop automation? Anything already open stays at your broker — this closes nothing."
-                                       onConfirm={() => control("stop")} />
+                        <StopDialog onConfirm={(closePositions) => control("stop", closePositions)} />
                       ) : null}
                     </div>
                     </>
@@ -535,7 +538,14 @@ export default function Dashboard() {
                       release, and a button that closes nothing on a live
                       selection would be a worse lie than no button. */}
                   <div id="stop" style={{ scrollMarginTop: "4.5rem" }}>
-                    {isDemo ? <EmergencyStop ctid={selected?.ctid ?? null} reloadAutomation={auto.reload} /> : null}
+                    {isDemo ? (
+                      // "mt5" is the server's own sentinel accountId for an
+                      // MT5-sourced read (apex.platform.broker_read.MT5_ACCOUNT_ID)
+                      // — the cTrader `selected.ctid` would be stale or simply
+                      // wrong once MT5 is the active broker.
+                      <EmergencyStop ctid={mt5Active ? "mt5" : selected?.ctid ?? null}
+                                     reloadAutomation={auto.reload} />
+                    ) : null}
                   </div>
                 </>
               )}

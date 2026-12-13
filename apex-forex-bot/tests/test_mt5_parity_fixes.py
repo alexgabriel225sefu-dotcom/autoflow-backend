@@ -21,7 +21,7 @@ os.environ.setdefault("PAPER_TRADING", "true")
 
 from apex import config, user_store
 from apex.brokers import mt5_bridge as bridge
-from apex.brokers.capabilities import capabilities_of, missing_capabilities
+from apex.brokers.capabilities import capabilities_of
 
 config.PAPER_TRADING = False
 
@@ -138,12 +138,8 @@ check("received_at is the sync time, not now", received_at <= before, (received_
 print("\n[8] BrokerCapability: MT5Broker reports exactly what it now implements")
 mt5_caps = capabilities_of(broker)
 for name in ("amend_sltp", "get_closed_deal_pnl", "min_units", "get_quote",
-             "get_positions_pnl"):
+             "get_positions_pnl", "close_position_by_id"):
     check(f"MT5Broker reports {name}", name in mt5_caps, mt5_caps)
-mt5_missing = missing_capabilities(broker)
-for name in ("close_position_by_id",):
-    check(f"MT5Broker still reports {name} as missing (not this round's work)",
-          name in mt5_missing, mt5_missing)
 
 from apex.brokers.ctrader import CtraderBroker
 

@@ -131,7 +131,41 @@ describe("already the active broker", () => {
     };
     await mount();
     fireEvent.click(await screen.findByRole("button", { name: /disconnect mt5/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /yes, disconnect/i }));
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("Stop automation before disconnecting MT5.");
+  });
+
+  it("asks for confirmation before revoking the EA's link, and explains "
+     + "what that means, rather than disconnecting on the first click", async () => {
+    routes["mt5/status"] = ACTIVE_DEMO;
+    await mount();
+    fireEvent.click(await screen.findByRole("button", { name: /disconnect mt5/i }));
+    // No request fired yet — the first click only opens the confirmation.
+    expect(calls.some((c) => c.path === "mt5/disconnect")).toBe(false);
+    expect(await screen.findByText(
+      /revokes the ea's link[\s\S]*no longer be able to sync[\s\S]*stop tracking any open mt5 positions/i,
+    )).toBeTruthy();
+    expect(screen.getByRole("button", { name: /yes, disconnect/i })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /cancel/i })).toBeTruthy();
+  });
+
+  it("Cancel backs out of the confirmation without disconnecting", async () => {
+    routes["mt5/status"] = ACTIVE_DEMO;
+    await mount();
+    fireEvent.click(await screen.findByRole("button", { name: /disconnect mt5/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /cancel/i }));
+    expect(calls.some((c) => c.path === "mt5/disconnect")).toBe(false);
+    expect(await screen.findByRole("button", { name: /disconnect mt5/i })).toBeTruthy();
+  });
+
+  it("confirming calls mt5/disconnect", async () => {
+    routes["mt5/status"] = ACTIVE_DEMO;
+    routes["mt5/disconnect"] = { ok: true, data: { mt5: { disconnected: true } } };
+    await mount();
+    fireEvent.click(await screen.findByRole("button", { name: /disconnect mt5/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /yes, disconnect/i }));
+    await act(async () => { await Promise.resolve(); });
+    expect(calls.some((c) => c.path === "mt5/disconnect" && c.method === "POST")).toBe(true);
   });
 });

@@ -989,14 +989,22 @@ def _dispatch(method, route, headers, body, query=None):
         ctid = str(b.get("ctid") or "")
         no_account = None
         if not ctid:
-            try:
-                ctid = _selected_ctid_strict(p.user_id)
-            except Exception:                           # noqa: BLE001
-                ctid = ""
-                no_account = ("your selected account could not be read just "
-                              "now")
+            # A client that sent no ctid at all (an older build, or a retry
+            # of a stored request) still means "my active broker" — which is
+            # MT5's own sentinel once MT5 is active, never the cTrader
+            # selection a switched-away client no longer means.
+            from apex.platform import mt5_link as _mt5l
+            if _mt5l.broker_kind(p.user_id) == "mt5":
+                ctid = _read.MT5_ACCOUNT_ID
+            else:
+                try:
+                    ctid = _selected_ctid_strict(p.user_id)
+                except Exception:                       # noqa: BLE001
+                    ctid = ""
+                    no_account = ("your selected account could not be read just "
+                                  "now")
         if close and not ctid and no_account is None:
-            no_account = "no cTrader account is selected"
+            no_account = "no account is selected"
         return _ok(_panic.run(p.user_id, ctid=ctid, close_positions=close,
                               no_account_reason=no_account))
 
@@ -1041,6 +1049,8 @@ def _dispatch(method, route, headers, body, query=None):
                                      else None),
                 "stopSource": stop_source,
                 "stopLossPips": _num(q.get("stopLossPips"), "stopLossPips"),
+                "capitalAllocated": (_num(q.get("capitalAllocated"), "capitalAllocated")
+                                      if q.get("capitalAllocated") is not None else None),
             }
             from apex.platform import automation_setup as _setup
             try:
@@ -1080,7 +1090,17 @@ def _dispatch(method, route, headers, body, query=None):
             _id.require_verified_email(p)
             return _ok(_auto.resume(p.user_id))
         if action == "stop":
-            return _ok(_auto.stop(p.user_id))
+            out = _auto.stop(p.user_id)
+            # Opt-in sweep, reusing the same per-position close path as a
+            # manual close (position_close.close_demo) — the stop itself
+            # always runs and is never withheld by a sweep that fails.
+            if (_body(body) or {}).get("closePositions") is True:
+                from apex.platform import position_close as _pclose
+                try:
+                    out["closeAll"] = _pclose.close_all_open(p.user_id)
+                except _pclose.CloseRefused as e:
+                    out["closeAll"] = {"error": e.detail, "code": e.code}
+            return _ok(out)
         return _err(404, "NOT_FOUND", "no such automation action")
 
     # ── a setup waiting for the client's approval ───────────────────────

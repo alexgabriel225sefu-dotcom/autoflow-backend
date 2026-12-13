@@ -1022,10 +1022,22 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                 entry_s = p[2] if len(p) > 2 else "0"
                 sl = tp = 0.0
                 profit = None
+            # first_seen_at: the moment THIS PLATFORM first observed this
+            # ticket, carried forward across every later sync of the same
+            # ticket — not the EA's own open time (the wire protocol has no
+            # such field; a wire change to add one is out of scope here).
+            # It is a close approximation (within one sync interval of the
+            # real open, typically a few seconds) and is surfaced as
+            # `openTime` with that honesty, not claimed as exact.
+            _prev = st.get("position") or {}
+            first_seen_at = (_prev.get("first_seen_at")
+                             if _prev.get("ticket") == ticket else None) \
+                or time.time()
             st["position"] = {
                 "ticket": ticket, "side": side,
                 "lots": float(lots_s or 0), "entry": float(entry_s or 0),
                 "sl": sl or None, "tp": tp or None, "profit": profit,
+                "first_seen_at": first_seen_at,
             }
         if candles:
             st["candles"] = candles
@@ -1506,7 +1518,10 @@ class MT5Broker:
         Same row shape as CtraderBroker.get_all_positions, with the fields
         the EA actually reports and nothing invented for the rest: no swap,
         commission, margin or label, because mt5/ApexBridge.mq5's POSITION=
-        line does not carry them."""
+        line does not carry them. `openTime` is this platform's own
+        first-observed timestamp for the ticket (see _sync_account's
+        `first_seen_at`) — a close approximation of the real open time,
+        not the EA's own, since the wire protocol has none."""
         if cfg.PAPER_TRADING:
             return []
         self._fresh()
@@ -1521,6 +1536,7 @@ class MT5Broker:
             "entryPrice": pos["entry"] or None,
             "stopLoss": pos.get("sl"), "takeProfit": pos.get("tp"),
             "positionId": pos.get("ticket"),
+            "openTime": pos.get("first_seen_at"),
         }]
 
     def get_positions_pnl(self):
@@ -1709,6 +1725,81 @@ class MT5Broker:
         return self.place_order("CLOSE", 0, instrument, client_order_id=client_order_id,
                                 intent_id=intent_id, expected_ticket=expected_ticket,
                                 expected_account=expected_account, automated=automated)
+
+    def close_position_by_id(self, position_id, *, request_id=None, expected_account=None):
+        """CtraderBroker's own interface, mirrored for the web platform's
+        manual close route (apex/platform/position_close.py): close ONE
+        position by ticket and return a result dict — never raise for an
+        expected outcome (unknown ticket, already a close in flight) — the
+        same contract close_position_by_id already has on cTrader.
+
+        MT5 holds at most one position at a time, so "by id" means
+        confirming the requested ticket IS the one the EA currently
+        reports, then enqueueing a CLOSE the same way an automated exit
+        does. Returns QUEUED, never FILLED — there is no synchronous close
+        RPC, only an EA sync cycle; the caller must treat QUEUED as
+        pending, not closed.
+
+        `expected_account` is the (generation, login, server) the caller
+        believed was active when it read the position it is now closing —
+        the same convention apex/user_loop.py's force_close/_mt5_close_args
+        already uses for a chat-confirmed close. _enqueue_order enforces it
+        against the CURRENT bound account, so a broker/account switch that
+        happened between the caller's read and this call is refused
+        (MT5_CLOSE_TARGET_CHANGED) rather than silently closing whatever
+        position now happens to hold this ticket number.
+
+        `request_id` keys the command id to the CALLER's own close request,
+        not to the bare ticket — two different close requests against the
+        same ticket (e.g. a first attempt that reached a terminal outcome,
+        then a later, separate request after reconnecting) get different
+        command ids, while retries of the SAME request (same request_id)
+        stay idempotent. Falls back to the ticket alone only for callers
+        that don't have a request id of their own.
+        """
+        ticket = str(position_id)
+        positions = self.get_all_positions()
+        match = next((p for p in positions if str(p.get("positionId")) == ticket), None)
+        if match is None:
+            # Nothing to close, and a ticket is never reused.
+            return {"status": "ALREADY_CLOSED",
+                    "sentence": "This position is no longer open."}
+        cmd_key = f"close-{ticket}-{request_id}" if request_id else f"close-{ticket}"
+        try:
+            result = self.close_position(
+                match["symbol"], client_order_id=cmd_key,
+                intent_id=cmd_key, expected_ticket=ticket,
+                expected_account=expected_account)
+        except RuntimeError as e:
+            msg = str(e)
+            if "MT5_CLOSE_PENDING" in msg:
+                return {"status": "REJECTED",
+                        "sentence": "A close for this position is already "
+                                    "queued — wait for the EA to confirm it "
+                                    "before retrying."}
+            if "no longer matches the position ticket" in msg:
+                return {"status": "ALREADY_CLOSED",
+                        "sentence": "This position no longer matches what "
+                                    "the EA is reporting — it may already "
+                                    "be closed."}
+            if "MT5_CLOSE_TARGET_CHANGED" in msg:
+                return {"status": "REJECTED",
+                        "sentence": "The active MT5 account changed since "
+                                    "this position was read — nothing was "
+                                    "sent. Refresh and try again."}
+            raise
+        status = str((result or {}).get("status") or "").upper()
+        if status and status != "QUEUED":
+            # decision_result's own replay of an already-resolved intent (or
+            # any other terminal ack) must be reported as what it actually
+            # is — FILLED, REJECTED, STOP_REQUESTED, MT5_ACCOUNT_REFUSED,
+            # NOT_SEEN, whatever the record holds — never papered over as a
+            # fresh QUEUED just because this call happened to reach a
+            # terminal result instead of a new queue append.
+            return result
+        return {"status": "QUEUED",
+                "sentence": "Close sent — waiting for the EA to confirm it.",
+                "orderId": result.get("orderId")}
 
     def amend_sltp(self, position_id, sl=None, tp=None, instrument=None):
         """MT5 analogue of CtraderBroker.amend_sltp — same contract: BOTH

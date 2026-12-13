@@ -151,9 +151,11 @@ try:
 
     print("\n[5] orders() is honestly always empty for MT5")
     out = R.orders(USER)
-    check("status ok, empty list — not unavailable", out == {"connected": True, "status": "ok",
-                                                              "accountId": "mt5", "mode": None,
-                                                              "orders": []}, out)
+    check("status ok, empty list — not unavailable, mode is the EA's real "
+          "demo/live/contest (bug fix: used to be hardcoded None)",
+          out == {"connected": True, "status": "ok",
+                   "accountId": "mt5", "mode": "demo",
+                   "orders": []}, out)
 
     print("\n[6] account() reads the balance the EA reported")
     out = R.account(USER)

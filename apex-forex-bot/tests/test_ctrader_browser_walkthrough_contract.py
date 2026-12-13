@@ -84,7 +84,9 @@ def test_connected_ctrader_ui_exposes_the_manual_walkthrough_states():
             "control(\"start\")",
             "control(\"pause\")",
             "control(\"resume\")",
-            "control(\"stop\")",
+            # "stop, optionally closing all positions" (StopDialog) replaced
+            # the old single-arg control("stop") call.
+            "control(\"stop\",",
             "MarketPanel",
             "positions",
             "orders",
