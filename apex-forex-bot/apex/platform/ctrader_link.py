@@ -66,6 +66,34 @@ UNKNOWN = "unknown"
 MODES = (DEMO, LIVE, UNKNOWN)
 RECONNECT_REASON = "cTrader authorisation was rejected — reconnect the account"
 _reconnect_lock = threading.Lock()
+# Per-user locks guarding the refresh critical section in access_token_for.
+# cTrader rotates the refresh token on every use, and the dashboard poll, a
+# second browser tab and the background automation loop can all call this
+# for the same user within the same second near expiry. Unlocked, two
+# concurrent callers both read the same (about-to-expire) refresh token and
+# both call the broker with it; the one whose request lands second gets
+# "invalid_grant" from a token the first call already rotated out, which
+# this module turned into LinkError("REFRESH_FAILED"), which broker_read._open
+# turns into a client-facing "the cTrader authorisation has expired —
+# reconnect the account" — a false alarm on a perfectly healthy session,
+# self-resolving on the next poll but confusing in the meantime, and a
+# wasted/rejected call to the broker's own token endpoint. Keyed by user_id
+# so one user's refresh never blocks another's; entries are created once and
+# kept for the process lifetime (same trade-off _key_locks in brokers/ctrader
+# already makes — a small, bounded, never-shrinking dict is cheaper than
+# coordinating cleanup of a lock something else might be waiting on).
+_refresh_locks: dict = {}
+_refresh_locks_guard = threading.Lock()
+
+
+def _refresh_lock_for(user_id):
+    key = str(user_id)
+    with _refresh_locks_guard:
+        lock = _refresh_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _refresh_locks[key] = lock
+        return lock
 
 
 class LinkError(RuntimeError):
@@ -940,31 +968,50 @@ def access_token_for(user_id, *, now=None, refresher=None, skew_s=120):
         tokv = user_store.decrypt_value(rec.get("accessToken") or "", fail_closed=True)
         if tokv:
             return tokv
-    refresh = user_store.decrypt_value(rec.get("refreshToken") or "", fail_closed=True)
-    if not refresh:
-        raise LinkError("REFRESH_UNAVAILABLE",
-                        "the access token has expired and there is no refresh "
-                        "token — reconnect the account")
-    if refresher is None:
-        from apex.brokers import ctrader as _ct
-        refresher = _ct.refresh_access_token
-    try:
-        tok = refresher(refresh)
-    except Exception as e:  # noqa: BLE001
-        raise LinkError("REFRESH_FAILED",
-                        f"the access token could not be refreshed ({e})")
-    access = tok.get("accessToken") or tok.get("access_token")
-    if not access:
-        raise LinkError("REFRESH_FAILED",
-                        "the refresh returned no access token")
-    rec["accessToken"] = user_store.encrypt_value(access)
-    new_refresh = tok.get("refreshToken") or tok.get("refresh_token")
-    if new_refresh:
-        rec["refreshToken"] = user_store.encrypt_value(new_refresh)
-    ein = tok.get("expiresIn") or tok.get("expires_in")
-    rec["expiresAt"] = (float(now) + float(ein)) if ein else None
-    _save_link(_k_conn(str(user_id)), rec)
-    return access
+    # Past this point the token is (or looks) expired and a refresh is about
+    # to be attempted — serialise per user. See _refresh_lock_for's comment:
+    # without this, a second concurrent caller (another tab, the automation
+    # loop) re-reads the same about-to-expire token, and loses a race against
+    # a broker that invalidates a refresh token the instant it is used.
+    with _refresh_lock_for(user_id):
+        # Re-read: the lock's previous holder, if any, may have just
+        # refreshed and saved — this caller's `rec` above is now stale, and
+        # retrying the staleness check against the current record is what
+        # lets it return the WINNING refresh's token instead of spending a
+        # second broker call (and a second rotated-out refresh token) on
+        # work that already happened.
+        rec = _read_conn(user_id)
+        exp = rec.get("expiresAt")
+        fresh_enough = exp is None or float(exp) - now > skew_s
+        if fresh_enough:
+            tokv = user_store.decrypt_value(rec.get("accessToken") or "", fail_closed=True)
+            if tokv:
+                return tokv
+        refresh = user_store.decrypt_value(rec.get("refreshToken") or "", fail_closed=True)
+        if not refresh:
+            raise LinkError("REFRESH_UNAVAILABLE",
+                            "the access token has expired and there is no refresh "
+                            "token — reconnect the account")
+        if refresher is None:
+            from apex.brokers import ctrader as _ct
+            refresher = _ct.refresh_access_token
+        try:
+            tok = refresher(refresh)
+        except Exception as e:  # noqa: BLE001
+            raise LinkError("REFRESH_FAILED",
+                            f"the access token could not be refreshed ({e})")
+        access = tok.get("accessToken") or tok.get("access_token")
+        if not access:
+            raise LinkError("REFRESH_FAILED",
+                            "the refresh returned no access token")
+        rec["accessToken"] = user_store.encrypt_value(access)
+        new_refresh = tok.get("refreshToken") or tok.get("refresh_token")
+        if new_refresh:
+            rec["refreshToken"] = user_store.encrypt_value(new_refresh)
+        ein = tok.get("expiresIn") or tok.get("expires_in")
+        rec["expiresAt"] = (float(now) + float(ein)) if ein else None
+        _save_link(_k_conn(str(user_id)), rec)
+        return access
 
 
 def get_ctrader_connection(user_id, *, ctid=None, now=None, refresher=None,
