@@ -287,7 +287,7 @@ describe("the minimum-size warning", () => {
   const MIN_LOT = (over: Record<string, unknown> = {}) => ok({
     connected: true, status: "ok", accountId: 7, mode: "demo",
     minLot: {
-      symbol: "XAUUSD", timeframe: "1h", minUnits: 1, unitLabel: "oz", units: 1,
+      symbol: "XAUUSD", timeframe: "1h", minUnits: 1, unitLabel: "oz", units: 1, lots: null,
       stopDistance: 100, targetUsd: 38.17, targetPct: 1, riskUsd: 97.4, riskPct: 2.55,
       exceeds: true, basis: "2.5 x ATR(14) on the last bars", ...over,
     },
@@ -347,7 +347,7 @@ describe("the starting stop and target", () => {
   const READ = (atrPips: number, over: Record<string, unknown> = {}) => ok({
     connected: true, status: "ok", accountId: 7, mode: "demo",
     minLot: {
-      symbol: "XAUUSD", timeframe: "1h", minUnits: 1, unitLabel: "oz", units: 1,
+      symbol: "XAUUSD", timeframe: "1h", minUnits: 1, unitLabel: "oz", units: 1, lots: null,
       stopDistance: 100, targetUsd: 38.17, targetPct: 1, riskUsd: 30, riskPct: 0.8,
       exceeds: false, basis: "2.5 x ATR(14) on the last bars", atrPips, ...over,
     },

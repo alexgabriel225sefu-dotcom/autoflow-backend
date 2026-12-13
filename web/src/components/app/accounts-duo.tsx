@@ -11,7 +11,7 @@
  */
 import Link from "next/link";
 import { FlaskConical, Radio } from "lucide-react";
-import type { AutomationState, CtAccount, Execution } from "@/lib/api";
+import type { AutomationState, CtAccount, Execution, Mt5Status } from "@/lib/api";
 import { liveCleared, liveNotice } from "@/components/app/live-access";
 import { BorderBeam } from "@/components/ui/border-beam";
 
@@ -33,6 +33,11 @@ type Props = {
   figures?: AccountFigure[] | null;
   /** The balance read is still on its way. Not the same as an unknown balance. */
   figuresLoading?: boolean;
+  /** When set, MT5 is the active broker — the demo card must show the EA's
+   *  own account, not a stale cTrader selection, and the live card (MT5
+   *  never activates live on this deployment) must never read as
+   *  automating just because a stale cTrader `selected.mode` says "live". */
+  mt5?: Mt5Status | null;
 };
 
 function money(value: number | null | undefined): string {
@@ -73,27 +78,48 @@ function ReadLines({ figure, loading }: { figure: AccountFigure | null; loading:
   );
 }
 
-export function AccountsDuo({ accounts, selected, execution, running, figures = null, figuresLoading = false }: Props) {
+export function AccountsDuo({
+  accounts, selected, execution, running, figures = null, figuresLoading = false,
+  mt5 = null,
+}: Props) {
+  const mt5Active = mt5?.isCurrentBroker === true;
   const demo = accounts?.find((a) => a.mode === "demo") ?? null;
   const live = accounts?.find((a) => a.mode === "live") ?? null;
   const figureFor = (account: CtAccount | null) =>
     account && figures ? figures.find((f) => String(f.ctid) === String(account.ctid)) ?? null : null;
   const automating = running?.state === "running" || running?.state === "paused";
-  const demoActive = automating && selected?.mode === "demo";
-  const liveActive = automating && selected?.mode === "live";
+  // MT5 never activates live on this deployment, so once it is the active
+  // broker the demo card follows IT, not a possibly-stale cTrader
+  // selection, and the live card can never read as automating from a
+  // leftover `selected.mode === "live"`.
+  const demoActive = mt5Active ? automating : automating && selected?.mode === "demo";
+  const liveActive = !mt5Active && automating && selected?.mode === "live";
   const cleared = liveCleared(execution);
   const notice = liveNotice(execution);
+  const mt5Label = mt5?.login
+    ? `MT5 #${mt5.login}${mt5.server ? ` · ${mt5.server}` : ""}`
+    : "MT5 account";
 
   return (
     <section className="duo" aria-label="Demo and live accounts">
       <article className="duo-card" data-active={demoActive ? "true" : undefined} data-kind="demo">
         {demoActive ? <BorderBeam size={160} duration={9} colorFrom="#3ddc97" colorTo="#ff9484" /> : null}
         <header><FlaskConical size={16} aria-hidden /> <span>Demo account</span>
-          <em data-tone={demoActive ? "on" : "idle"}>{demoActive ? "Automating" : demo ? "Ready" : "Not chosen"}</em>
+          <em data-tone={demoActive ? "on" : "idle"}>
+            {demoActive ? "Automating" : mt5Active ? "Linked" : demo ? "Ready" : "Not chosen"}
+          </em>
         </header>
-        <strong>{demo ? `#${demo.ctid}` : "No demo account yet"}</strong>
-        {demo ? <ReadLines figure={figureFor(demo)} loading={figuresLoading} /> : <p>Free for 14 days. Test a rule with no real money.</p>}
-        <Link href={demo ? "/trade" : "/accounts"}>{demoActive ? "Manage automation" : demo ? "Start on demo" : "Choose a demo account"}</Link>
+        <strong>{mt5Active ? mt5Label : demo ? `#${demo.ctid}` : "No demo account yet"}</strong>
+        {mt5Active ? (
+          <p>{mt5.connected ? "EA connected." : "EA has not synced recently — is it running?"}</p>
+        ) : demo ? (
+          <ReadLines figure={figureFor(demo)} loading={figuresLoading} />
+        ) : (
+          <p>Free for 14 days. Test a rule with no real money.</p>
+        )}
+        <Link href={mt5Active ? "/trade" : demo ? "/trade" : "/accounts"}>
+          {demoActive ? "Manage automation" : mt5Active ? "Manage automation" : demo ? "Start on demo" : "Choose a demo account"}
+        </Link>
       </article>
 
       <article className="duo-card" data-active={liveActive ? "true" : undefined} data-kind="live">

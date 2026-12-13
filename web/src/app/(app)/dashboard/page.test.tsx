@@ -629,11 +629,15 @@ describe("dashboard — Start / Pause / Resume / Stop reload the read and say wh
     routes.rules = { ok: true, data: { rules: [RULE] } };
   }
 
-  it("the Stop question says open positions stay at the broker and are not closed", async () => {
+  it("the Stop dialog offers stop-only (default) and stop-and-close-all", async () => {
     running();
     await renderDash();
     fireEvent.click(await screen.findByRole("button", { name: "Stop" }));
-    expect(screen.getByText(/Anything already open stays at your broker — this closes nothing/)).toBeDefined();
+    expect(screen.getByText(/Stop only \(open trades stay at your broker\)/)).toBeDefined();
+    expect(screen.getByText(/Stop and close ALL open positions on this demo account/)).toBeDefined();
+    // Stop-only is the pre-selected, default choice.
+    const stopOnly = screen.getByRole("radio", { name: /Stop only/ }) as HTMLInputElement;
+    expect(stopOnly.checked).toBe(true);
   });
 
   it("REGRESSION: after Stop's POST the automation read is reloaded, immediately", async () => {
@@ -663,6 +667,34 @@ describe("dashboard — Start / Pause / Resume / Stop reload the read and say wh
     await waitFor(() => expect(document.querySelector('[data-control-result="ok"]')).not.toBeNull());
     expect(document.querySelector('[data-control-result="ok"]')!.textContent).toContain(STOP_SENTENCE);
     expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+  });
+
+  it("stop-and-close-all reports pending separately from closed, never folding a QUEUED MT5 close into the closed count", async () => {
+    running();
+    let stopped = false;
+    routes.automation = () => ({ ok: true, data: { state: stopped ? "stopped" : "running", ruleDocId: "r1", mode: "demo", startedAt: 0 } });
+    routes["automation/stop"] = () => {
+      stopped = true;
+      return {
+        ok: true,
+        data: {
+          state: "stopped", stopped: true, flattened: false, flattenDeclined: true,
+          flattenReason: STOP_SENTENCE,
+          closeAll: { closedCount: 1, pendingCount: 1, failedCount: 1, totalCount: 3 },
+        },
+      };
+    };
+    await renderDash();
+    fireEvent.click(await screen.findByRole("button", { name: "Stop" }));
+    fireEvent.click(screen.getByRole("radio", { name: /close ALL open positions/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Yes" }));
+    await waitFor(() => expect(document.querySelector('[data-control-result="ok"]')).not.toBeNull());
+    const text = document.querySelector('[data-control-result="ok"]')!.textContent ?? "";
+    expect(text).toContain("Closed 1 of 3 open position(s)");
+    expect(text).toContain("1 pending confirmation");
+    expect(text).toContain("1 failed");
+    // The closed count on its own must never read as though all 3 closed.
+    expect(text).not.toMatch(/Closed 3 of 3/);
   });
 
   it("a failed Stop shows the API's code and message, and the state stays what the server says", async () => {
@@ -759,5 +791,28 @@ describe("dashboard — the Emergency control is demo-only and opens two separat
     await waitFor(() => expect(screen.getAllByText(/Live trading is not available in this release/).length).toBeGreaterThan(0));
     expect(screen.queryByRole("button", { name: /Emergency/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /Stop and close positions/ })).toBeNull();
+  });
+
+  it("with MT5 active, Stop and close positions sends MT5's own sentinel "
+     + "ctid, never the stale cTrader selection", async () => {
+    routes["mt5/status"] = { ok: true, data: {
+      status: "ok", provider: "mt5", linked: true, connected: true,
+      lastSyncAgoSec: 4, mode: "demo", isCurrentBroker: true, canActivate: false,
+      eaTimeframeMinutes: 15, login: "12345", server: "Demo-Server",
+    } };
+    routes["emergency/stop"] = { ok: true, data: {
+      status: "ok", automation: { stopped: true, alreadyStopped: false, error: null },
+      positions: { readable: true, reason: null, found: 0 }, closes: [],
+      verified: { readable: true, stillOpen: 0 }, allFlat: true,
+      sentence: "Automation stopped. Confirmed: no positions are open.",
+    } };
+    await renderDash();
+    fireEvent.click(await screen.findByRole("button", { name: /Emergency/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Stop and close positions" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Yes, stop and close" }));
+    await act(async () => { await Promise.resolve(); });
+    const sent = calls.find((c) => c.path === "emergency/stop" && c.init?.method === "POST");
+    expect(sent).toBeDefined();
+    expect((sent?.init?.body as { ctid?: string })?.ctid).toBe("mt5");
   });
 });

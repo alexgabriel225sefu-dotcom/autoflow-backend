@@ -3,7 +3,7 @@ import { RefreshCw } from "lucide-react";
 import { useRead, whenSynced } from "@/lib/use-api";
 import { ErrorNotice, ReadPanel, Spinner, StatusPill } from "@/components/app/state";
 import { DataTable, Num, Side } from "@/components/app/table";
-import type { CtraderStatus, Order, OrdersRead } from "@/lib/api";
+import type { CtraderStatus, Mt5Status, Order, OrdersRead } from "@/lib/api";
 
 function OrdersBook({ path, title }: { path: string; title?: string }) {
   const r = useRead<OrdersRead>(path, 60_000);
@@ -61,7 +61,15 @@ function OrdersBook({ path, title }: { path: string; title?: string }) {
 }
 
 export default function OrdersPage() {
+  const mt5 = useRead<Mt5Status>("mt5/status", 60_000);
   const ct = useRead<CtraderStatus>("ctrader/status", 60_000);
+  // MT5 is the active broker whenever it reports so — always check this
+  // first, regardless of how many cTrader accounts are linked. Mirrors
+  // positions/page.tsx's own fix for the same bug.
+  if (mt5.result?.ok && mt5.result.data.isCurrentBroker) {
+    const m = mt5.result.data;
+    return <OrdersBook path="orders" title={`MT5 · ${m.mode === "live" ? "Live" : m.mode === "demo" ? "Demo" : "Account"}`} />;
+  }
   const accounts = ct.result?.ok && Array.isArray(ct.result.data.accounts)
     ? ct.result.data.accounts : [];
   if (accounts.length) {

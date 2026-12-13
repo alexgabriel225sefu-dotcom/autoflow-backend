@@ -93,6 +93,7 @@ so mt5_link.activate() and place_order() both refuse (MODE_UNVERIFIED /
 MT5_ACCOUNT_REFUSED) until it upgrades, rather than binding a command to
 the login alone.
 """
+from decimal import Decimal
 import math
 import re
 import hashlib
@@ -766,6 +767,45 @@ def _merge_mt5_close_row(prev: dict, new: dict) -> dict:
     return out
 
 
+def _open_stopped(user_id, symbol):
+    """Read stop intent even before the loop has persisted active=False."""
+    from apex.platform import automation, emergency
+    from apex import user_loop
+
+    try:
+        emergency.check(user_id=user_id, symbol=symbol, mode="demo")
+    except emergency.Halted:
+        return True
+    state = automation._read(user_id)
+    guard = user_loop.get_dash(user_id).get("riskGuard") or {}
+    return (not user_store.load(user_id).get("active")
+            or state.get("state") == "stopping"
+            or (state.get("updatedAt") is not None and state.get("state") != automation.RUNNING)
+            or guard.get("halted", False))
+
+
+def _queued_open_stopped(user_id, cmd):
+    return (cmd.get("engine_order") and cmd["line"].partition("|")[2].startswith("OPEN|")
+            and _open_stopped(user_id, _to_bot_symbol(cmd.get("symbol"))))
+
+
+def _open_lots(st, units):
+    # Legacy EAs without SPEC retain the original FX grid.
+    if st.get("invalid_spec"):
+        raise RuntimeError("MT5 bridge: invalid broker volume limits")
+    contract = Decimal(str(_contract_size(st)))
+    step = Decimal(str(st.get("vol_step") or 0.01))
+    minimum = Decimal(str(st.get("vol_min") or 0.01))
+    amount = Decimal(str(units))
+    if not all(v.is_finite() and v > 0 for v in (contract, step, minimum, amount)):
+        raise RuntimeError("MT5 bridge: invalid order volume")
+    lots = (amount // (contract * step)) * step
+    if lots < minimum:
+        raise RuntimeError(f"MT5 bridge: {lots} lots is below this symbol's broker minimum "
+                           f"of {minimum:.{max(2, -minimum.as_tuple().exponent)}f} — refusing to round up")
+    return lots
+
+
 def _contract_size(st: dict) -> float:
     """Real units-per-lot for the EA's attached symbol — ounces for metals,
     100,000 for standard FX, whatever the broker's own
@@ -990,12 +1030,15 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
         st["mode"] = mode
         st["symbol"] = _to_bot_symbol(fields.get("SYMBOL", ""))
         st["raw_symbol"] = fields.get("SYMBOL") or st.get("raw_symbol")
+        # A partial sync must not refresh old equity for the next order.
+        st["account_values_current"] = "BALANCE" in fields and "EQUITY" in fields
         for src, dst in (("BID", "bid"), ("ASK", "ask"),
                          ("BALANCE", "balance"), ("EQUITY", "equity")):
             try:
                 st[dst] = float(fields.get(src, st[dst]))
             except ValueError:
-                pass
+                if src in ("BALANCE", "EQUITY"):
+                    st["account_values_current"] = False
         pos = fields.get("POSITION", "NONE")
         if pos == "NONE" or not pos:
             st["position"] = None
@@ -1022,10 +1065,22 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                 entry_s = p[2] if len(p) > 2 else "0"
                 sl = tp = 0.0
                 profit = None
+            # first_seen_at: the moment THIS PLATFORM first observed this
+            # ticket, carried forward across every later sync of the same
+            # ticket — not the EA's own open time (the wire protocol has no
+            # such field; a wire change to add one is out of scope here).
+            # It is a close approximation (within one sync interval of the
+            # real open, typically a few seconds) and is surfaced as
+            # `openTime` with that honesty, not claimed as exact.
+            _prev = st.get("position") or {}
+            first_seen_at = (_prev.get("first_seen_at")
+                             if _prev.get("ticket") == ticket else None) \
+                or time.time()
             st["position"] = {
                 "ticket": ticket, "side": side,
                 "lots": float(lots_s or 0), "entry": float(entry_s or 0),
                 "sl": sl or None, "tp": tp or None, "profit": profit,
+                "first_seen_at": first_seen_at,
             }
         if candles:
             st["candles"] = candles
@@ -1050,6 +1105,9 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
         st["deals"] = rows
 
         spec = fields.get("SPEC") or ""
+        # Never size a new chart using the previous chart's contract.
+        st.update(contract_size=None, vol_min=None, vol_step=None, vol_max=None,
+                  digits=None, invalid_spec=bool(spec))
         parts = spec.split("|")
         if len(parts) == 5:
             try:
@@ -1058,6 +1116,9 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                 st["vol_step"] = float(parts[2]) or None
                 st["vol_max"] = float(parts[3]) or None
                 st["digits"] = int(parts[4])
+                st["invalid_spec"] = not all(
+                    v and math.isfinite(v) and v > 0
+                    for v in (st["contract_size"], st["vol_min"], st["vol_step"]))
             except (ValueError, TypeError):
                 pass
 
@@ -1195,7 +1256,8 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                         # and drop, same as EXPIRED.
                         record_outcome(user_id, command_id, "MT5_ACCOUNT_REFUSED")
                     continue
-                if cmd.get("engine_order") and rec.get("active") is False:
+                if ((cmd.get("engine_order") and rec.get("active") is False)
+                        or _queued_open_stopped(user_id, cmd)):
                     refused[command_id] = ("STOP_REQUESTED", 0)
                     if _ever_delivered(cmd):
                         # Same reasoning as the delivered MT5_ACCOUNT_
@@ -1281,7 +1343,8 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                            and (not cmd.get("symbol")
                                 or _normalize_symbol(cmd.get("symbol"))
                                    == _normalize_symbol(raw_symbol_now))
-                           and (_cmd_expires_at(cmd["line"]) or 0) >= now)
+                           and (_cmd_expires_at(cmd["line"]) or 0) >= now
+                           and not _queued_open_stopped(user_id, cmd))
             # Only for commands that can no longer be (re)delivered — a
             # purely time-based test, never "refused" on its own. Codex
             # round 6: sending CHECK= for a command that is merely marked
@@ -1506,7 +1569,10 @@ class MT5Broker:
         Same row shape as CtraderBroker.get_all_positions, with the fields
         the EA actually reports and nothing invented for the rest: no swap,
         commission, margin or label, because mt5/ApexBridge.mq5's POSITION=
-        line does not carry them."""
+        line does not carry them. `openTime` is this platform's own
+        first-observed timestamp for the ticket (see _sync_account's
+        `first_seen_at`) — a close approximation of the real open time,
+        not the EA's own, since the wire protocol has none."""
         if cfg.PAPER_TRADING:
             return []
         self._fresh()
@@ -1521,7 +1587,22 @@ class MT5Broker:
             "entryPrice": pos["entry"] or None,
             "stopLoss": pos.get("sl"), "takeProfit": pos.get("tp"),
             "positionId": pos.get("ticket"),
+            "openTime": pos.get("first_seen_at"),
         }]
+
+    def mt5_order_units(self, units):
+        self._fresh()
+        st = self._state()
+        return float(_open_lots(st, units) * Decimal(str(_contract_size(st))))
+
+    def floating_loss(self):
+        self._fresh()
+        st = self._state()
+        balance, equity = st["balance"], st["equity"]
+        if not (st.get("account_values_current") and math.isfinite(balance)
+                and balance > 0 and math.isfinite(equity)):
+            raise RuntimeError("MT5 bridge: invalid account equity")
+        return min(0.0, equity - balance)
 
     def get_positions_pnl(self):
         """MT5's own per-position unrealized P&L (already net of swap and
@@ -1710,6 +1791,81 @@ class MT5Broker:
                                 intent_id=intent_id, expected_ticket=expected_ticket,
                                 expected_account=expected_account, automated=automated)
 
+    def close_position_by_id(self, position_id, *, request_id=None, expected_account=None):
+        """CtraderBroker's own interface, mirrored for the web platform's
+        manual close route (apex/platform/position_close.py): close ONE
+        position by ticket and return a result dict — never raise for an
+        expected outcome (unknown ticket, already a close in flight) — the
+        same contract close_position_by_id already has on cTrader.
+
+        MT5 holds at most one position at a time, so "by id" means
+        confirming the requested ticket IS the one the EA currently
+        reports, then enqueueing a CLOSE the same way an automated exit
+        does. Returns QUEUED, never FILLED — there is no synchronous close
+        RPC, only an EA sync cycle; the caller must treat QUEUED as
+        pending, not closed.
+
+        `expected_account` is the (generation, login, server) the caller
+        believed was active when it read the position it is now closing —
+        the same convention apex/user_loop.py's force_close/_mt5_close_args
+        already uses for a chat-confirmed close. _enqueue_order enforces it
+        against the CURRENT bound account, so a broker/account switch that
+        happened between the caller's read and this call is refused
+        (MT5_CLOSE_TARGET_CHANGED) rather than silently closing whatever
+        position now happens to hold this ticket number.
+
+        `request_id` keys the command id to the CALLER's own close request,
+        not to the bare ticket — two different close requests against the
+        same ticket (e.g. a first attempt that reached a terminal outcome,
+        then a later, separate request after reconnecting) get different
+        command ids, while retries of the SAME request (same request_id)
+        stay idempotent. Falls back to the ticket alone only for callers
+        that don't have a request id of their own.
+        """
+        ticket = str(position_id)
+        positions = self.get_all_positions()
+        match = next((p for p in positions if str(p.get("positionId")) == ticket), None)
+        if match is None:
+            # Nothing to close, and a ticket is never reused.
+            return {"status": "ALREADY_CLOSED",
+                    "sentence": "This position is no longer open."}
+        cmd_key = f"close-{ticket}-{request_id}" if request_id else f"close-{ticket}"
+        try:
+            result = self.close_position(
+                match["symbol"], client_order_id=cmd_key,
+                intent_id=cmd_key, expected_ticket=ticket,
+                expected_account=expected_account)
+        except RuntimeError as e:
+            msg = str(e)
+            if "MT5_CLOSE_PENDING" in msg:
+                return {"status": "REJECTED",
+                        "sentence": "A close for this position is already "
+                                    "queued — wait for the EA to confirm it "
+                                    "before retrying."}
+            if "no longer matches the position ticket" in msg:
+                return {"status": "ALREADY_CLOSED",
+                        "sentence": "This position no longer matches what "
+                                    "the EA is reporting — it may already "
+                                    "be closed."}
+            if "MT5_CLOSE_TARGET_CHANGED" in msg:
+                return {"status": "REJECTED",
+                        "sentence": "The active MT5 account changed since "
+                                    "this position was read — nothing was "
+                                    "sent. Refresh and try again."}
+            raise
+        status = str((result or {}).get("status") or "").upper()
+        if status and status != "QUEUED":
+            # decision_result's own replay of an already-resolved intent (or
+            # any other terminal ack) must be reported as what it actually
+            # is — FILLED, REJECTED, STOP_REQUESTED, MT5_ACCOUNT_REFUSED,
+            # NOT_SEEN, whatever the record holds — never papered over as a
+            # fresh QUEUED just because this call happened to reach a
+            # terminal result instead of a new queue append.
+            return result
+        return {"status": "QUEUED",
+                "sentence": "Close sent — waiting for the EA to confirm it.",
+                "orderId": result.get("orderId")}
+
     def amend_sltp(self, position_id, sl=None, tp=None, instrument=None):
         """MT5 analogue of CtraderBroker.amend_sltp — same contract: BOTH
         sl and tp are always written (an amend REPLACES the pair; passing
@@ -1796,9 +1952,8 @@ class MT5Broker:
     def place_order(self, side, units, instrument=None, sl=None, tp=None,
                      client_order_id=None, *, intent_id=None, expected_ticket=None,
                      expected_account=None, automated=False):
-        # client_order_id is accepted for backward-compatible call-site
-        # shape (user_loop.py's real callers still pass one) but no
-        # longer determines the MT5 command id on its own — Codex round 6:
+        # Engine opens pass their stable decision as both client_order_id
+        # and intent_id. Only intent_id drives durable replay because
         # a caller's own id (apex.ledger's time-bucketed rid) still
         # changes once its dedup window elapses, so using it directly
         # could not survive a retry authorized after that window. The id
@@ -1872,37 +2027,10 @@ class MT5Broker:
                     durable_decision=intent_id is not None)
                 line = f"{cmd_id}|CLOSE|{ticket}|{login}|{server}|{expires_at}"
             else:
-                vol_min = st.get("vol_min")
-                # Floor, never round-to-nearest: the risk this size carries
-                # was already computed and approved (floor_risk_ok/_at in
-                # apex/forex.py) against the UNROUNDED units figure, so any
-                # rounding that goes UP, even by half a cent of lot size,
-                # can push the real order past the risk that was approved
-                # for it. A 1% target on a $1,701 balance with a 10-pip stop
-                # computed 0.197 lots (~$17 of risk); round()-to-nearest
-                # gave 0.2 lots, which that stop and pip value puts at about
-                # $20 of risk — 18% over target on every single trade this
-                # sizing produced, silently. Flooring to the 0.01-lot grid
-                # this platform already sizes in means the broker-executed
-                # risk is always at or under the target, never over it.
-                lots = max(0.01, math.floor(units / _contract_size(st) * 100) / 100)
-                # Reject rather than let the EA round UP past what was
-                # approved. The EA's own NormalizeLots() clamps up to the
-                # broker's REAL minimum, which can be well above the 0.01
-                # floor just applied — silently inflating an
-                # already-risk-approved order size with no re-check against
-                # that approval. Refusing here, before anything is queued,
-                # is the point where the real minimum (from a 2.10+ EA's
-                # SPEC=) is actually known; a pre-2.10 EA that has never
-                # reported one leaves `vol_min` None and this is skipped,
-                # same residual gap the legacy UNITS_PER_LOT fallback
-                # already has everywhere else in this file.
-                if vol_min and lots < vol_min:
-                    raise RuntimeError(
-                        f"MT5 bridge: {lots:.2f} lots is below this "
-                        f"symbol's broker minimum of {vol_min:.2f} — "
-                        f"refusing to send an order the EA would have to "
-                        f"round up past the size that was approved")
+                if self.engine_account and _open_stopped(self.user_id, instrument):
+                    raise RuntimeError("STOP_REQUESTED")
+                lots = _open_lots(st, units)
+                precision = max(2, -lots.as_tuple().exponent)
                 # The EA's own raw symbol name, embedded so it can compare
                 # against its CURRENT `_Symbol` at execution time rather
                 # than trusting that nothing changed since this command was
@@ -1918,7 +2046,7 @@ class MT5Broker:
                 cmd_id = _stable_command_id(
                     self.user_id, intent_id if intent_id is not None else intent_key,
                     durable_decision=intent_id is not None)
-                line = (f"{cmd_id}|OPEN|{side}|{lots:.2f}|"
+                line = (f"{cmd_id}|OPEN|{side}|{lots:.{precision}f}|"
                         f"{(sl or 0):.5f}|{(tp or 0):.5f}|"
                         f"{sym_for_ea}|{login}|{server}|{expires_at}")
             new_cmd = {"id": cmd_id, "line": line, "login": login,

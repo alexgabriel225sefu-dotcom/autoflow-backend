@@ -138,16 +138,29 @@ def lots_to_units(lots: float, instrument: str) -> float:
 
 
 def unit_label(instrument: str) -> str:
-    """Human label for a manual-trade size, matching what lots_to_units actually
-    does: 'lot' for FX (100,000 units each), 'oz' for metals, 'unit' for
-    anything else a client names — those pass straight through as raw
-    quantities, not classic 100-unit-style lots."""
+    """Human label for a size expressed in broker UNITS (the shape every
+    real caller actually pairs this with — see `units_to_lots` below for
+    the separate lot-equivalent figure): 'units' for FX (100,000 units make
+    one lot, but the number itself is units, never a lot count), 'oz' for
+    metals (one unit already is one ounce), 'unit' for anything else a
+    client names."""
     s = _norm(instrument)
     if _is_fx(s) or s.endswith("JPY"):
-        return "lot"
+        return "units"
     if s[:3] in _METALS:
         return "oz"
     return "unit"
+
+
+def units_to_lots(units: float, instrument: str):
+    """The lot-equivalent of a broker-units size, or None where "lot" is not
+    a meaningful second figure (metals/other, where the unit IS the lot-like
+    quantity already and showing both would just repeat the same number).
+    Inverse of `lots_to_units`."""
+    s = _norm(instrument)
+    if _is_fx(s) or s.endswith("JPY"):
+        return float(units) / 100_000
+    return None
 
 
 def to_pips(price_distance: float, instrument: str, price: float = None) -> float:

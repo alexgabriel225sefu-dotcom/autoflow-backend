@@ -173,10 +173,12 @@ try:
     mb.handle_sync(ea_sync(tok_b2, position="BUY|0.10|1.08400"))
     check("get_bid_ask", bc.get_bid_ask() == (1.08500, 1.08512), bc.get_bid_ask())
     check("get_price is the midpoint", abs(bc.get_price() - 1.085060) < 1e-6, bc.get_price())
+    v1_pos = bc.position_reported()
     check("position_reported (v1 EA shape)",
-          bc.position_reported() == {"ticket": None, "side": "BUY", "lots": 0.10,
-                                     "entry": 1.08400, "sl": None, "tp": None,
-                                     "profit": None})
+          {k: v for k, v in v1_pos.items() if k != "first_seen_at"}
+          == {"ticket": None, "side": "BUY", "lots": 0.10,
+              "entry": 1.08400, "sl": None, "tp": None, "profit": None}
+          and isinstance(v1_pos.get("first_seen_at"), float), v1_pos)
     check("is_connected is true right after a sync", bc.is_connected())
     candles = bc.get_candles(limit=5)
     check("get_candles returns the trailing window", len(candles) == 5, len(candles))
@@ -189,8 +191,9 @@ try:
     check("close_position queues a ticket-bound CLOSE", result["status"] == "QUEUED")
     pos = bc.position_reported()
     check("v2 ticket/sl/tp parsed",
-          pos == {"ticket": "555", "side": "SELL", "lots": 0.20, "entry": 1.09000,
-                  "sl": 1.09500, "tp": 1.08000, "profit": None}, pos)
+          {k: v for k, v in pos.items() if k != "first_seen_at"}
+          == {"ticket": "555", "side": "SELL", "lots": 0.20, "entry": 1.09000,
+              "sl": 1.09500, "tp": 1.08000, "profit": None}, pos)
     positions = bc.get_all_positions()
     check("get_all_positions has exactly the open position", len(positions) == 1, positions)
     check("units are lots * 100_000", positions[0]["units"] == 20_000.0, positions[0])

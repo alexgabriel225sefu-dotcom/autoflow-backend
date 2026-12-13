@@ -461,6 +461,11 @@ export type Mt5Status = {
    *  mismatch against the chosen strategy's timeframe is refused outright
    *  by MT5Broker.get_candles, so this is for warning before that happens. */
   eaTimeframeMinutes: number | null;
+  /** The active binding's login/server once isCurrentBroker is true,
+   *  otherwise the EA's current live sync (for Connect MT5's own preview
+   *  before activating). Null when neither is known yet. */
+  login: string | number | null;
+  server: string | null;
 };
 
 /**
@@ -558,8 +563,10 @@ export type Position = {
   hasStop?: boolean; warning?: string; openTime?: number | null;
 };
 export type ClosePositionRead = {
-  close: { status: "FILLED" | "PARTIAL" | "ALREADY_CLOSED"; sentence: string;
-    remainingVolume?: number | null; positionId?: number | string };
+  // QUEUED is MT5-only: there is no synchronous close RPC, only an EA sync
+  // cycle, so a close is enqueued and confirmed later by the EA's own ack.
+  close: { status: "FILLED" | "PARTIAL" | "ALREADY_CLOSED" | "QUEUED"; sentence: string;
+    remainingVolume?: number | null; positionId?: number | string; orderId?: string };
   sentence: string;
 };
 export type ClosedTrade = {
@@ -616,6 +623,11 @@ export type MinLot = {
   minUnits: number;
   unitLabel: string;
   units: number;
+  /** The same size in lots (FX only — null for metals/other, where a
+   *  separate lot figure would just repeat `units`). `unitLabel` always
+   *  names what `units` itself is ("units"/"oz"/"unit"), never "lot" — a
+   *  lot count, when there is one, is this field. */
+  lots: number | null;
   stopDistance: number;
   /** One typical candle's range (ATR 14), in pips. */
   atrPips?: number;
@@ -646,9 +658,18 @@ export type MinLotRead = {
 export type RiskPreview = {
   symbol: string; timeframe: string; account: "demo" | "live";
   balance: number;
+  /** The basis sizing actually used: `balance`, or the client's own
+   *  capitalAllocated when that is smaller. Equal to `balance` whenever no
+   *  cap applied. */
+  sizingBasis: number;
+  /** Echoes the cap sizing was asked to respect, or null when none was sent
+   *  (the preview then sizes against the whole balance, as it always did). */
+  capitalAllocated: number | null;
   stopSource: "default" | "client"; stopLossPips: number;
   atrPips: number | null;
   units: number; unitLabel: string;
+  /** Same size in lots, FX only — see MinLot.lots. */
+  lots: number | null;
   minUnits: number; minLotSource: "broker" | "estimate";
   minLotExceedsTarget: boolean;
   riskPerTradeUsd: number; riskPerTradePct: number | null;
