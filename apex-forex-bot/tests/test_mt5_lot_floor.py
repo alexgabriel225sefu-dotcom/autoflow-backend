@@ -117,14 +117,14 @@ try:
     check("0.15 lots exactly, unchanged by flooring",
           abs(lots2 - 0.15) < 1e-9, lots2)
 
-    print("\n3. below the 0.01 floor still clamps up to the minimum, not down to zero")
-    broker.place_order("BUY", 100, "EURUSD", sl=1.07, tp=1.10)
-    cmds3 = [c for c in mb._state_for("floor-user")["commands"]
-             if c["id"] not in (cmds[0]["id"], cmds2[0]["id"])]
-    check("exactly one new command", len(cmds3) == 1, cmds3)
-    lots3 = float(cmds3[0]["line"].split("|")[3])
-    check("clamped to the 0.01 floor, not floored to 0.00",
-          abs(lots3 - 0.01) < 1e-9, lots3)
+    print("\n3. refuse a sub-minimum order even on the legacy grid")
+    try:
+        broker.place_order("BUY", 100, "EURUSD", sl=1.07, tp=1.10)
+    except RuntimeError as exc:
+        check("reported the minimum", "minimum" in str(exc), exc)
+    else:
+        raise AssertionError("sub-minimum order accepted")
+    check("no new command", len(mb._state_for("floor-user")["commands"]) == 2)
 
 finally:
     store.restore()

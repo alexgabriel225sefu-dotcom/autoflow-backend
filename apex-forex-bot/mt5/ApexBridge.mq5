@@ -309,9 +309,9 @@ void OnTimer()
    body += "EQUITY=" + DoubleToString(AccountInfoDouble(ACCOUNT_EQUITY), 2) + "\n";
    body += "MODE=" + AccountModeString() + "\n";
    body += "SPEC=" + DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_TRADE_CONTRACT_SIZE), 2) + "|" +
-           DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN), 2) + "|" +
-           DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP), 2) + "|" +
-           DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX), 2) + "|" +
+           DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN), 8) + "|" +
+           DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP), 8) + "|" +
+           DoubleToString(SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX), 8) + "|" +
            (string)_Digits + "\n";
    body += "TIMEFRAME=" + (string)(PeriodSeconds(Timeframe) / 60) + "\n";
    body += "LEVERAGE=" + (string)AccountInfoInteger(ACCOUNT_LEVERAGE) + "\n";
@@ -950,6 +950,11 @@ void HandleCommand(string cmd)
          AckCommand(id, "MT5_ACCOUNT_REFUSED");
          return;
       }
+      if(lots <= 0)
+      {
+         AckCommand(id, "INVALID_VOLUME");
+         return;
+      }
       if(p[2] == "BUY")
          ok = trade.Buy(lots, _Symbol, 0.0, sl, tp, "ApexBot");
       else
@@ -1023,7 +1028,13 @@ double NormalizeLots(double lots)
    double minLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
    double maxLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
    double step   = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
-   if(step > 0) lots = MathFloor(lots / step) * step;
-   return(MathMin(MathMax(lots, minLot), maxLot));
+   if(!MathIsValidNumber(lots) || step <= 0 || minLot <= 0 || lots < minLot)
+      return 0;
+   // Work on the same eight-decimal grid as SPEC. Reject any upward drift.
+   long grid = (long)MathRound(step * 1e8);
+   if(grid <= 0) return 0;
+   long volume = (long)MathRound(MathMin(lots, maxLot) * 1e8);
+   double result = (volume / grid * grid) / 1e8;
+   return (result >= minLot && result <= lots) ? result : 0;
 }
 //+------------------------------------------------------------------+
