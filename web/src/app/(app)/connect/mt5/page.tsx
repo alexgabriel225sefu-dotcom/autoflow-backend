@@ -54,6 +54,7 @@ export default function ConnectMt5Page() {
   const [copied, setCopied] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState<"connect" | "activate" | "disconnect" | null>(null);
+  const [confirmingDisconnect, setConfirmingDisconnect] = useState(false);
 
   const isLive = data?.mode === "live";
   // The server's own flag, untouched — see this file's own note above for
@@ -84,6 +85,7 @@ export default function ConnectMt5Page() {
     setBusy("disconnect"); setErr(null);
     const r = await api("mt5/disconnect", { method: "POST" });
     setBusy(null);
+    setConfirmingDisconnect(false);
     if (!r.ok) return setErr(plainError(r));
     // A disconnect revokes the secret server-side; nothing still on screen
     // is valid, so the once-shown copy must not linger as if it still were.
@@ -134,10 +136,28 @@ export default function ConnectMt5Page() {
           : ""}. Refused while automation is running through MT5 — stop it
         first.
       </p>
-      <button className="btn btn-danger btn-sm" onClick={() => void disconnect()}
-              disabled={busy !== null}>
-        {busy === "disconnect" ? "Disconnecting…" : "Disconnect MT5"}
-      </button>
+      {!confirmingDisconnect ? (
+        <button className="btn btn-danger btn-sm" onClick={() => setConfirmingDisconnect(true)}
+                disabled={busy !== null}>
+          Disconnect MT5
+        </button>
+      ) : (
+        <div className="btn-row">
+          <span className="muted" style={{ fontSize: ".85rem" }}>
+            This revokes the EA&apos;s link — the EA will no longer be able to
+            sync, and the platform will stop tracking any open MT5 positions
+            until you reconnect. Continue?
+          </span>
+          <button className="btn btn-danger btn-sm" onClick={() => void disconnect()}
+                  disabled={busy !== null}>
+            {busy === "disconnect" ? "Disconnecting…" : "Yes, disconnect"}
+          </button>
+          <button className="btn btn-ghost btn-sm" onClick={() => setConfirmingDisconnect(false)}
+                  disabled={busy !== null}>
+            Cancel
+          </button>
+        </div>
+      )}
     </section>
   ) : null;
 

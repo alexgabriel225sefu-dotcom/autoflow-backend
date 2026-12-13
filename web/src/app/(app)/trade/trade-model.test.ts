@@ -248,7 +248,7 @@ describe("a method of your own", () => {
 describe("the broker's minimum size against the chosen risk", () => {
   const GOLD: TradeChoice = { ...EMPTY_CHOICE, symbol: "XAUUSD", timeframe: "1h", riskPercent: "1" };
   const lot = (over: Partial<MinLot> = {}): MinLot => ({
-    symbol: "XAUUSD", timeframe: "1h", minUnits: 1, unitLabel: "oz", units: 1,
+    symbol: "XAUUSD", timeframe: "1h", minUnits: 1, unitLabel: "oz", units: 1, lots: null,
     stopDistance: 100, targetUsd: 38.17, targetPct: 1, riskUsd: 97.4, riskPct: 2.55,
     exceeds: true, basis: "2.5 x ATR(14) on the last bars", ...over,
   });
@@ -307,8 +307,9 @@ describe("the server-side risk preview (Review step)", () => {
   };
   const preview = (over: Partial<RiskPreview> = {}): RiskPreview => ({
     symbol: "EURUSD", timeframe: "1h", account: "demo", balance: 10000,
+    sizingBasis: 10000, capitalAllocated: null,
     stopSource: "default", stopLossPips: 25, atrPips: 10,
-    units: 4000, unitLabel: "units", minUnits: 1000, minLotSource: "broker",
+    units: 4000, unitLabel: "units", lots: 0.04, minUnits: 1000, minLotSource: "broker",
     minLotExceedsTarget: false, riskPerTradeUsd: 100, riskPerTradePct: 1,
     targetRiskUsd: 100, targetRiskPct: 1, maxOpenPositions: 2,
     worstCaseExposureUsd: 200, worstCaseExposurePct: 2,
@@ -366,6 +367,30 @@ describe("the server-side risk preview (Review step)", () => {
     expect(riskPreviewView({ connected: true, status: "unavailable", reason: "x" })).toBeNull();
     expect(riskPreviewView(null)).toBeNull();
   });
+
+  it("sends capitalAllocated only when the client typed a usable one", () => {
+    expect(riskPreviewPath(BASE, "default")).not.toContain("capitalAllocated");
+    expect(riskPreviewPath({ ...BASE, capitalAllocated: "100" }, "default"))
+      .toContain("capitalAllocated=100");
+    expect(riskPreviewPath({ ...BASE, capitalAllocated: "0" }, "default"))
+      .not.toContain("capitalAllocated");
+  });
+
+  it("says 'capital allocated', not 'balance', once the server sized against "
+     + "the smaller figure", () => {
+    const v = riskPreviewView(read({ sizingBasis: 100, capitalAllocated: 100,
+                                     riskPerTradeUsd: 0.25, riskPerTradePct: 0.25,
+                                     maxDailyLossUsd: 0.50, maxDailyLossPct: 0.5 }))!;
+    const text = v.lines.join(" ");
+    expect(text).toContain("of the $100.00 allocated");
+    expect(text).not.toMatch(/% of balance/);
+  });
+
+  it("still says 'of balance' when the account itself holds less than the "
+     + "cap, so the cap never applied", () => {
+    const v = riskPreviewView(read({ sizingBasis: 10000, capitalAllocated: 50000 }))!;
+    expect(v.lines.join(" ")).toContain("1% of balance");
+  });
 });
 
 describe("a stop smaller than one typical candle", () => {
@@ -373,7 +398,7 @@ describe("a stop smaller than one typical candle", () => {
   const rd = (atrPips?: number, over: Partial<MinLot> = {}): MinLotRead => ({
     connected: true, status: "ok",
     minLot: {
-      symbol: "XAUUSD", timeframe: "1h", minUnits: 1, unitLabel: "oz", units: 1,
+      symbol: "XAUUSD", timeframe: "1h", minUnits: 1, unitLabel: "oz", units: 1, lots: null,
       stopDistance: 100, targetUsd: 38, targetPct: 1, riskUsd: 38, riskPct: 1,
       exceeds: false, basis: "x", atrPips, ...over,
     },
@@ -409,7 +434,7 @@ describe("the stop and target the wizard starts from", () => {
   const rd = (atrPips?: number, over: Partial<MinLot> = {}): MinLotRead => ({
     connected: true, status: "ok",
     minLot: {
-      symbol: "XAUUSD", timeframe: "1h", minUnits: 1, unitLabel: "oz", units: 1,
+      symbol: "XAUUSD", timeframe: "1h", minUnits: 1, unitLabel: "oz", units: 1, lots: null,
       stopDistance: 100, targetUsd: 38, targetPct: 1, riskUsd: 38, riskPct: 1,
       exceeds: false, basis: "x", atrPips, ...over,
     },
@@ -425,8 +450,11 @@ describe("the stop and target the wizard starts from", () => {
     expect(atrDefaults(rd(8, { symbol: "EURUSD" }), { symbol: "EURUSD", timeframe: "1h" })?.stop).toBe(20);
     expect(atrDefaults(rd(140), C)?.stop).toBeGreaterThan(300);
   });
-  it("never goes below one pip", () => {
-    expect(atrDefaults(rd(0.1), C)?.stop).toBe(1);
+  it("never offers a default stop below the server's own 20-pip floor", () => {
+    const d = atrDefaults(rd(0.1), C);
+    expect(d?.stop).toBe(20);
+    expect(d?.target).toBe(40);
+    expect(d?.text).toContain("the least a default stop may be");
   });
   it("caps the stop at the input maximum of 500, and the target at 2000", () => {
     const d = atrDefaults(rd(900), C);
@@ -476,7 +504,7 @@ describe("accountAction, when MT5 is the active broker", () => {
   const mt5 = (over: Partial<Mt5Status> = {}): Mt5Status => ({
     status: "ok", provider: "mt5", linked: true, connected: true,
     lastSyncAgoSec: 2, mode: "demo", isCurrentBroker: true, canActivate: false,
-    eaTimeframeMinutes: null, ...over,
+    eaTimeframeMinutes: null, login: null, server: null, ...over,
   });
 
   it("never looks at cTrader's account list — demo starts straight from MT5", () => {

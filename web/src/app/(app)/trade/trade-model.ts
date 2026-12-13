@@ -262,7 +262,8 @@ export function minLotNotice(
   return {
     tone: "warn",
     text:
-      `The broker's smallest order for ${m.symbol} is ${m.minUnits} ${m.unitLabel}. ` +
+      `The broker's smallest order for ${m.symbol} is ${m.minUnits} ${m.unitLabel}` +
+      (m.lots !== null ? ` (${m.lots} lot)` : "") + `. ` +
       `With a typical stop (${m.basis}) that risks about ${usd(m.riskUsd)} ` +
       `(${m.riskPct}% of the account), more than the ${usd(m.targetUsd)} ` +
       `(${m.targetPct}%) you chose. An estimate: a rule with its own stop will differ. ` +
@@ -314,7 +315,7 @@ export function stopNotice(
  */
 export function riskPreviewPath(
   c: Pick<TradeChoice, "symbol" | "timeframe" | "account" | "riskPercent"
-    | "dailyLossPercent" | "maxOpenPositions" | "stopLossPips">,
+    | "dailyLossPercent" | "maxOpenPositions" | "stopLossPips" | "capitalAllocated">,
   stopSource: StopSource,
 ): string | null {
   const risk = num(c.riskPercent);
@@ -333,6 +334,11 @@ export function riskPreviewPath(
     if (stop === null || stop <= 0) return null;
     q.set("stopLossPips", String(stop));
   }
+  // Caps the sizing basis at min(capitalAllocated, balance) server-side —
+  // omitted (not sent as 0 or empty) when the client hasn't typed one, so
+  // the preview still sizes against the whole balance exactly as before.
+  const capital = num(c.capitalAllocated);
+  if (capital !== null && capital > 0) q.set("capitalAllocated", String(capital));
   return `automation/setup/risk-preview?${q.toString()}`;
 }
 
@@ -351,16 +357,22 @@ export function riskPreviewView(
   // Stale answer: the choice moved on while this was in flight.
   if (asked && (p.symbol !== asked.symbol || p.timeframe !== asked.timeframe
       || p.account !== asked.account)) return null;
+  // Capital allocated caps the sizing basis below the real balance: say so,
+  // rather than naming "balance" for a percentage that was never taken of
+  // the whole account.
+  const capped = p.capitalAllocated !== null && p.sizingBasis < p.balance;
+  const ofWhat = capped ? `of the ${usd(p.sizingBasis)} allocated` : "of balance";
   const lines = [
     `Per trade: about ${usd(p.riskPerTradeUsd)}` +
-      (p.riskPerTradePct !== null ? ` (${p.riskPerTradePct}% of balance)` : ""),
+      (p.riskPerTradePct !== null ? ` (${p.riskPerTradePct}% ${ofWhat})` : ""),
     `Size: ${p.units} ${p.unitLabel}` +
+      (p.lots !== null ? ` (${p.lots} lot)` : "") +
       (p.minLotExceedsTarget
         ? ` — the broker's minimum order size for this instrument` : ""),
     `If every allowed position (${p.maxOpenPositions}) were sized the same: ` +
       `up to ${usd(p.worstCaseExposureUsd)}` +
       (p.worstCaseExposurePct !== null ? ` (${p.worstCaseExposurePct}%)` : ""),
-    `Day's loss limit: ${usd(p.maxDailyLossUsd)} (${p.maxDailyLossPct}% of balance)`,
+    `Day's loss limit: ${usd(p.maxDailyLossUsd)} (${p.maxDailyLossPct}% ${ofWhat})`,
   ];
   return {
     lines, note: p.note,
@@ -373,6 +385,15 @@ export const STOP_MAX_PIPS = 500;
 export const TARGET_MAX_PIPS = 2000;
 /** The default stop is this many typical candles; the target is twice the stop. */
 export const DEFAULT_STOP_CANDLES = 2.5;
+/**
+ * The server's own floor for a default (not client-chosen) stop \u2014
+ * automation_setup.STOP_FLOOR_PIPS. A default below this is refused outright
+ * (SETUP_INVALID) rather than silently widened, so the wizard must never
+ * offer one: on a calm pair/timeframe the candle-based number can come out
+ * under 20, and that used to reach Review as a default the server would
+ * then reject.
+ */
+export const MIN_DEFAULT_STOP_PIPS = 20;
 
 /**
  * The stop and target the wizard prefills for the chosen instrument and
@@ -383,9 +404,10 @@ export const DEFAULT_STOP_CANDLES = 2.5;
  * against hourly candles of about $14, so the starting point was inside the
  * market's noise for the one client who never touched it. This is a starting
  * point and nothing more: the page applies it only while neither field has
- * been edited, and the server holds a stop that arrives marked as the default
- * to the engine's own floor. The numbers come from candle size, not from any
- * result, and the note says so.
+ * been edited, and it never offers a default narrower than the server's own
+ * floor (MIN_DEFAULT_STOP_PIPS) \u2014 the server does not widen a default stop,
+ * it refuses it. The numbers come from candle size, not from any result, and
+ * the note says so.
  */
 export function atrDefaults(
   r: MinLotRead | null | undefined,
@@ -397,15 +419,17 @@ export function atrDefaults(
   if (typeof atr !== "number" || !(atr > 0)) return null;
   if (m.symbol !== c.symbol || m.timeframe !== c.timeframe) return null;
   const raw = Math.max(1, Math.round(DEFAULT_STOP_CANDLES * atr));
-  const stop = Math.min(STOP_MAX_PIPS, raw);
+  const stop = Math.min(STOP_MAX_PIPS, Math.max(MIN_DEFAULT_STOP_PIPS, raw));
   const target = Math.min(TARGET_MAX_PIPS, stop * 2);
   const capped = raw > STOP_MAX_PIPS;
+  const floored = raw < MIN_DEFAULT_STOP_PIPS;
   return {
     stop, target, atrPips: atr, capped,
     text:
       `Starting numbers for ${m.symbol} on ${m.timeframe}: one typical candle is ` +
       `about ${atr} pips, so the stop starts at ${DEFAULT_STOP_CANDLES}\u00d7 that ` +
-      `(${stop} pips${capped ? `, the most the field allows` : ""}) and the target ` +
+      `(${stop} pips${capped ? `, the most the field allows`
+        : floored ? `, the least a default stop may be` : ""}) and the target ` +
       `at twice the stop (${target} pips). They come from candle size, not from ` +
       `any result. Change either box and the numbers are yours.`,
   };

@@ -230,7 +230,10 @@ def should_stop(balance, start_balance, max_daily_loss_pct=3.0,
                        f"(${abs(_day):.2f}{_incl}) — daily stop")
     peak_dd = ((balance - s["peakBalance"]) / s["peakBalance"]) * 100 if s["peakBalance"] else 0
     if peak_dd < -abs(max_dd_pct):
-        reasons.append(f"Drawdown from peak: {peak_dd:.1f}% (limit {abs(max_dd_pct):g}%) — capital protection stop")
+        reasons.append(
+            f"Drawdown from peak: {peak_dd:.1f}% (limit {abs(max_dd_pct):g}%) "
+            f"— balance ${balance:,.2f} vs peak ${s['peakBalance']:,.2f} "
+            f"— capital protection stop")
     if balance < 1:
         reasons.append("Balance under $1 — cannot trade")
     return {"stop": len(reasons) > 0, "reasons": reasons}

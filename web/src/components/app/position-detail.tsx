@@ -12,20 +12,22 @@ import { Num, Side } from "./table";
  * - A close is by POSITION ID, in the path of the demo-only close route. Never
  *   by symbol: two positions on one instrument are two positions, and a close
  *   by symbol would take whichever the broker found first.
- * - The close button exists only for a DEMO account. For anything else the
- *   page says closing from here is not available and to close it in cTrader.
- *   There is no live close path in this file to be reached by accident.
+ * - The close button exists only for a DEMO account, on EITHER broker —
+ *   cTrader or MT5 (the server dispatches by the active broker; see
+ *   apex/platform/position_close.py). For anything else (a live account, or
+ *   no demo account at all) the page says so and sends nothing.
  * - Nothing is sent on the first click. Confirmation is in the page, not in a
  *   native dialog: a dialog is invisible to automated checks and easy to dismiss
  *   by reflex on a phone, and a dismissed one used to leave the button looking
  *   dead.
- * - The result is the server's: its status (FILLED, PARTIAL, ALREADY_CLOSED) and
- *   its sentence, verbatim. Only FILLED and ALREADY_CLOSED mean the position is
- *   closed. PARTIAL says the remainder is still open.
+ * - The result is the server's: its status, verbatim, and its sentence. FILLED
+ *   and ALREADY_CLOSED mean the position is closed; PARTIAL means the remainder
+ *   is still open; QUEUED (MT5 only — there is no synchronous close RPC, only
+ *   an EA sync cycle) means pending, not closed, until a later read confirms it.
  */
 /** How long to wait for a close; the server allows the broker longer than a read. */
 export const CLOSE_TIMEOUT_MS = 90_000;
-const NOT_AVAILABLE = "Closing from here is not available yet. Close it in cTrader.";
+const NOT_AVAILABLE = "Closing from here is only available for a demo account.";
 
 type Stage = "idle" | "confirm" | "sending";
 
@@ -77,6 +79,7 @@ export function PositionDetail({
   const status = result?.ok ? result.data.close?.status : undefined;
   const sentence = result?.ok ? (result.data.close?.sentence ?? result.data.sentence) : undefined;
   const isClosed = status === "FILLED" || status === "ALREADY_CLOSED";
+  const isPending = status === "QUEUED";
 
   return (
     <section className="card" aria-label={`Position ${id}`}>
@@ -95,13 +98,13 @@ export function PositionDetail({
         <p className="sub" role="status">This position is no longer listed as open.</p>
       ) : null}
 
-      {canClose && !isClosed ? (
+      {canClose && !isClosed && !isPending ? (
         stage === "idle" ? (
           <button className="btn btn-danger" onClick={() => setStage("confirm")}>Close position</button>
         ) : (
           <div className="btn-row">
             <span className="muted" style={{ fontSize: ".85rem" }}>
-              Close {position.symbol} position {id} at market now? This cannot be undone.
+              Close {position.side} <Num value={position.units} /> units of {position.symbol} (position {id}) at market now? This cannot be undone.
             </span>
             <button className="btn btn-danger" disabled={stage === "sending"} onClick={() => void close()}>
               {stage === "sending" ? "Closing…" : "Yes, close it"}
@@ -115,12 +118,18 @@ export function PositionDetail({
 
       {result?.ok ? (
         <div role="status" data-close-status={status ?? "unknown"} style={{ marginTop: "var(--sp-2)" }}>
-          <p><strong>{status ?? "Answer received"}</strong>{sentence ? ` — ${sentence}` : ""}</p>
+          <p><strong>{isPending ? "Pending" : status ?? "Answer received"}</strong>{sentence ? ` — ${sentence}` : ""}</p>
           {status === "PARTIAL" ? (
             <p className="muted">
               Only part of the position was closed
               {result.data.close?.remainingVolume != null ? ` (${result.data.close.remainingVolume} still open)` : ""}.
               The rest is still open at your broker.
+            </p>
+          ) : null}
+          {isPending ? (
+            <p className="muted">
+              Sent to the EA — it confirms on its next sync. Refresh Positions
+              in a moment to see the result.
             </p>
           ) : null}
         </div>
