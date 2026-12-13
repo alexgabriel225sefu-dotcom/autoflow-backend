@@ -282,7 +282,16 @@ def public_status(user_id: str) -> dict:
                 "login": None, "server": None}
     st = mt5_bridge._by_user.get(user_id)
     last_sync = st["last_sync"] if st else 0.0
-    ago = (time.time() - last_sync) if last_sync else None
+    now = time.time()
+    ago = (now - last_sync) if last_sync else None
+    queue, _ = mt5_bridge._load_durable_queue(user_id, rec.get("mt5_generation"))
+    needs_review = any(
+        mt5_bridge._ever_delivered(cmd)
+        and (cmd.get("refused") == "UNCERTAIN"
+             or (mt5_bridge._cmd_expires_at(cmd["line"]) or 0) < int(now))
+        and not mt5_bridge._outcome_for(user_id, cmd["id"])
+        for cmd in queue or ()
+    )
     mode = mt5_bridge.account_mode(user_id)
     automation_running = _auto._read(user_id).get("state") == _auto.RUNNING
     is_current = broker_kind(user_id) == "mt5"
@@ -296,6 +305,12 @@ def public_status(user_id: str) -> dict:
         "status": "ok", "provider": PROVIDER, "linked": True,
         "connected": bool(ago is not None and ago <= STALE_AFTER),
         "lastSyncAgoSec": ago,
+        "lastSyncAt": last_sync or None,
+        "eaVersion": st.get("ea_version") if st else None,
+        "expectedEaVersion": "2.21",
+        "needsReconciliation": needs_review,
+        "accountMismatch": bool(is_current and st and last_sync and (
+            st.get("mode") != "demo" or (login, server) != (st.get("login"), st.get("server")))),
         "mode": mode,
         "isCurrentBroker": is_current,
         "login": login, "server": server,

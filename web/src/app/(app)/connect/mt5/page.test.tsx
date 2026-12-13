@@ -64,6 +64,7 @@ describe("not linked yet", () => {
     await mount();
     fireEvent.click(await screen.findByRole("button", { name: /generate bridge secret/i }));
     expect(await screen.findByText("s3cr3t-abc")).toBeTruthy();
+    expect(screen.getByText("ApexBridge 2.21")).toBeTruthy();
     expect(screen.getByText(/open market watch/i).textContent).toContain("once to any chart");
     expect(screen.getByText(/shown only once/i)).toBeTruthy();
     expect(screen.getByRole("button", { name: /regenerate/i })).toBeTruthy();
@@ -169,4 +170,21 @@ describe("already the active broker", () => {
     await act(async () => { await Promise.resolve(); });
     expect(calls.some((c) => c.path === "mt5/disconnect" && c.method === "POST")).toBe(true);
   });
+});
+
+it("shows stale sync time, upgrade guidance and unconfirmed execution", async () => {
+  routes["mt5/status"] = { ok: true, data: { ...ACTIVE_DEMO.data, connected: false,
+    lastSyncAgoSec: 91, lastSyncAt: 1000, eaVersion: "2.20", expectedEaVersion: "2.21",
+    needsReconciliation: true, accountMismatch: true } };
+  await mount();
+  for (const label of [/^Stale$/, /00:16:40 GMT/, /reattach version 2.21/,
+    /check positions and deal history/, /activated demo login/, /Experts log/]) {
+    expect(screen.getByText(label)).toBeTruthy();
+  }
+});
+
+it("distinguishes a linked terminal with no heartbeat", async () => {
+  routes["mt5/status"] = { ok: true, data: { ...NOT_LINKED.data, linked: true } };
+  await mount();
+  expect(screen.getByText("Disconnected")).toBeTruthy();
 });

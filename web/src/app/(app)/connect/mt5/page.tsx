@@ -212,7 +212,7 @@ export default function ConnectMt5Page() {
                   : "pill pill-warn"}>
                   {data.connected ? "Connected"
                     : data.lastSyncAgoSec != null && data.lastSyncAgoSec < 90
-                      ? "Reconnecting…" : "EA offline"}
+                      ? "Reconnecting…" : data.lastSyncAgoSec != null ? "Stale" : "Disconnected"}
                 </span>{" "}
                 {data.mode ? (
                   <span className="pill pill-accent">{data.mode.toUpperCase()}</span>
@@ -246,6 +246,9 @@ export default function ConnectMt5Page() {
               </p>
               <p className="muted" style={{ marginTop: ".4rem" }}>
                 Last synced {syncedText(data.lastSyncAgoSec)}.
+                {data.lastSyncAt ? <time dateTime={new Date(data.lastSyncAt * 1000).toISOString()}>
+                  {" "}{new Date(data.lastSyncAt * 1000).toUTCString()}
+                </time> : null}
                 {!data.connected && data.lastSyncAgoSec != null && data.lastSyncAgoSec < 90
                   ? " Restarting the EA can take up to 90 seconds to reconnect — this is expected, not an error."
                   : ""}
@@ -253,6 +256,18 @@ export default function ConnectMt5Page() {
                   ? ` EA timeframe: ${eaTimeframeLabel(data.eaTimeframeMinutes)}.`
                   : ""}
               </p>
+              {!data.connected && (
+                <p>Check that MT5 is online, ApexBridge is attached to one chart and the bridge URL is allowed under Tools → Options → Expert Advisors. Check the Experts log for sync errors.</p>
+              )}
+              {data.lastSyncAgoSec != null && data.expectedEaVersion && data.eaVersion !== data.expectedEaVersion && (
+                <p role="alert">ApexBridge {data.eaVersion || "(version unknown)"} detected. Download and reattach version {data.expectedEaVersion} for reliable sync.</p>
+              )}
+              {data.accountMismatch && (
+                <p role="alert">Switch MT5 back to the activated demo login and server before restarting automation.</p>
+              )}
+              {data.needsReconciliation && (
+                <p role="alert">A trade command is unconfirmed. Keep the original terminal online and check positions and deal history before retrying. Contact support if it stays unresolved.</p>
+              )}
               {/* The EA's TIMEFRAME input defaults to M5
                   (mt5/ApexBridge.mq5), independent of whatever timeframe a
                   client's strategy picks in the Trade wizard — nothing
@@ -358,7 +373,7 @@ export default function ConnectMt5Page() {
               </li>
               <li style={{ marginBottom: ".5rem" }}>
                 Open Market Watch (Ctrl+M) and add the instruments you want to trade.
-                Attach <strong>ApexBridge 2.20</strong> once to any chart.
+                Attach <strong>ApexBridge 2.21</strong> once to any chart.
                 Set the EA timeframe to match your strategy (M5 by default). Paste the bridge secret from Step 1 into
                 the EA&rsquo;s <code className="mono">Secret</code> input.
               </li>

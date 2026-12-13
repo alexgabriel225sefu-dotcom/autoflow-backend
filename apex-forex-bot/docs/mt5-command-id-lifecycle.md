@@ -126,7 +126,19 @@ delivered row has a confirmed terminal outcome. Command expiry by itself
 never proves non-execution. A blocked candidate gets HTTP 409
 `session_reconciliation_required` and cannot reconcile the previous EA's
 state using its own terminal globals. The old session, if still available,
-can renew and report its result. If it is gone, leave automation stopped
+can renew and report its result.
+
+ApexBridge 2.21 writes each final result and the submitting session nonce
+to a receipt under the terminal's local MQL5/Files/ApexReceipts folder.
+Treat these files as sensitive and keep them on the original terminal.
+After lease expiry, the server can request receipts by command ID using
+`RECOVER`. The EA returns one saved result per sync. The server requires
+the bound installation, original session nonce, matching demo login and
+server, and an unresolved delivery. A new session cannot claim NOT_SEEN
+or DUPLICATE through this path. Admission still requires a successful
+queue CAS after all deliveries are accounted for.
+
+If the EA crashed before saving a result, leave automation stopped
 and have an operator reconcile against the original terminal and broker
 history. The operator must establish that the old session cannot still
 execute and verify the outcome before recording it with the bridge's

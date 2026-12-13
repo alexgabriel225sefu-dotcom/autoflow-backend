@@ -111,7 +111,7 @@
 // v2.19 adds `profit` (POSITION_PROFIT) to the POSITION= line below — all
 // three wire additions carried forward together.
 // v2.20 reports Market Watch and routes by exact symbol or ticket.
-#property version   "2.20"
+#property version   "2.21"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -266,6 +266,7 @@ int OnInit()
       Alert("ApexBridge: this terminal could not persist its installation ID.");
       return(INIT_FAILED);
    }
+   if(CandleCount < 1 || CandleCount > 2000) return(INIT_PARAMETERS_INCORRECT);
    if(SyncSeconds < 1 || SyncSeconds > 60)
    {
       Alert("ApexBridge: set SyncSeconds between 1 and 60 for the session lease.");
@@ -288,6 +289,7 @@ void OnDeinit(const int reason) { EventKillTimer(); }
 //| Build the snapshot and exchange it with the bot                  |
 //+------------------------------------------------------------------+
 string requestedBars[];
+int barCursor = 0;
 
 bool Watched(string name)
 {
@@ -296,9 +298,49 @@ bool Watched(string name)
           SymbolInfoInteger(name, SYMBOL_TRADE_MODE) != SYMBOL_TRADE_MODE_DISABLED;
 }
 
+ulong nextAttempt = 0;
+int retryDelay = 0;
+string recovery = "";
+
+bool FreshTick(string name, MqlTick &tick)
+{
+   if(!SymbolInfoTick(name, tick) || tick.bid <= 0 || tick.ask < tick.bid)
+      return false;
+   long age = TimeTradeServer() - tick.time;
+   return age >= -5 && age <= 90;
+}
+
+// Terminal-local, never FILE_COMMON. Preserve the exact result and the
+// attachment that submitted it, even if the next HTTP exchange is lost.
+string ReceiptPath(string id)
+{
+   return "ApexReceipts\\" + g_installId + "_" + id + ".txt";
+}
+
+string ReadReceipt(string id, bool recovering)
+{
+   if(id == "" || (string)StringToInteger(id) != id) return "";
+   int h = FileOpen(ReceiptPath(id), FILE_READ | FILE_TXT | FILE_ANSI | FILE_SHARE_READ);
+   if(h == INVALID_HANDLE) return "";
+   string owner = FileReadString(h);
+   string ack = FileReadString(h);
+   string endMarker = FileReadString(h);
+   FileClose(h);
+   if(endMarker != "END" || StringFind(ack, id + "|") != 0) return "";
+   if(recovering) return "RECOVERY_SESSION=" + owner + "\nRECOVERY_ACK=" + ack + "\n";
+   return "ACK=" + ack + "\n";
+}
+
 void OnTimer()
 {
+   if(GetTickCount64() < nextAttempt || !TerminalInfoInteger(TERMINAL_CONNECTED))
+      return;
+   // Schedule before any early return. A good response resets this below.
+   retryDelay = (int)MathMin(60, MathMax(2, retryDelay * 2));
+   nextAttempt = GetTickCount64() + (ulong)retryDelay * 1000;
    string body = "SECRET=" + Secret + "\n";
+   body += "EA_VERSION=2.21\nBROKER_TIME=" + (string)(long)TimeTradeServer() + "\n";
+   body += recovery;
    body += "INSTALL=" + g_installId + "\n";
    body += "SESSION=" + g_sessionId + "\n";
    body += "LOGIN=" + (string)AccountInfoInteger(ACCOUNT_LOGIN) + "\n";
@@ -324,13 +366,14 @@ void OnTimer()
       if(!Watched(name)) continue;
       int digits = DigitsOf(name);
       MqlTick tick = {};
-      SymbolInfoTick(name, tick);
+      if(!FreshTick(name, tick)) { tick.bid = 0; tick.ask = 0; }
       body += "WATCH=" + name + "|" + DoubleToString(tick.bid, digits) + "|" +
            DoubleToString(tick.ask, digits) + "|" + DoubleToString(SymbolInfoDouble(name, SYMBOL_TRADE_CONTRACT_SIZE), 8) + "|" +
            DoubleToString(SymbolInfoDouble(name, SYMBOL_VOLUME_MIN), 8) + "|" +
            DoubleToString(SymbolInfoDouble(name, SYMBOL_VOLUME_STEP), 8) + "|" +
            DoubleToString(SymbolInfoDouble(name, SYMBOL_VOLUME_MAX), 8) + "|" +
-           (string)digits + "|" + (string)SymbolInfoInteger(name, SYMBOL_TRADE_MODE) + "\n";
+           (string)digits + "|" + (string)SymbolInfoInteger(name, SYMBOL_TRADE_MODE) + "|" +
+           (string)(long)MathMax(0, TimeTradeServer() - tick.time) + "\n";
    }
 
    for(int j = PositionsTotal()-1; j >= 0; j--)
@@ -345,19 +388,32 @@ void OnTimer()
               DoubleToString(PositionGetDouble(POSITION_PRICE_OPEN), digits) + "|" +
               DoubleToString(PositionGetDouble(POSITION_SL), digits) + "|" +
               DoubleToString(PositionGetDouble(POSITION_TP), digits) + "|" +
-              DoubleToString(PositionGetDouble(POSITION_PROFIT), 2) + "\n";
+              DoubleToString(PositionGetDouble(POSITION_PROFIT), 2) + "|" +
+              DoubleToString(SymbolInfoDouble(name, SYMBOL_TRADE_CONTRACT_SIZE), 8) + "\n";
    }
    body += BuildDealHistory();
    body += g_acks;
 
    // Only stream requested windows so a large watch list fits the sync limit.
-   for(int j = 0; j < ArraySize(requestedBars); j++)
+   int windows = ArraySize(requestedBars);
+   ulong windowStart = GetTickCount64();
+   for(int j = 0; j < windows; j++)
    {
-      string name = requestedBars[j];
+      // Resume at the next window when the previous sync hit its budget.
+      if(GetTickCount64() - windowStart >= 1500) break;
+      barCursor %= windows;
+      string name = requestedBars[barCursor];
+      barCursor = (barCursor + 1) % windows;
       if(!Watched(name)) continue;
       int digits = DigitsOf(name);
       string window = "";
       MqlRates rates[];
+      if(!SeriesInfoInteger(name, Timeframe, SERIES_SYNCHRONIZED))
+      {
+         // Initiate history download without waiting in CopyRates.
+         Bars(name, Timeframe);
+         continue;
+      }
       int n = CopyRates(name, Timeframe, 0, CandleCount, rates);
       for(int i = 0; i < n; i++)
       {
@@ -368,7 +424,11 @@ void OnTimer()
                  DoubleToString(rates[i].close, digits) + "|" +
                  (string)rates[i].tick_volume + "\n";
       }
-      if(StringLen(body) + StringLen(window) > 950000) break;
+      if(StringLen(body) + StringLen(window) > 950000)
+      {
+         if(j > 0) barCursor = (barCursor + windows - 1) % windows;
+         break;
+      }
       body += window;
    }
 
@@ -376,15 +436,27 @@ void OnTimer()
    string headers;
    int bytes = StringToCharArray(body, data, 0, WHOLE_ARRAY, CP_UTF8);
    if(bytes <= 1) return;
+   if(bytes > 1000001)
+   {
+      ArrayResize(requestedBars, 0);
+      if(retryDelay == 2) Print("ApexBridge: snapshot too large. Reduce Market Watch or CandleCount.");
+      return;
+   }
    ArrayResize(data, bytes-1); // exclude the UTF-8 terminator
 
    ResetLastError();
    int status = WebRequest("POST", BotURL + "/api/mt/sync",
                            "Content-Type: text/plain\r\n", 10000,
                            data, result, headers);
-   if(status != 200)
+   string resp = CharArrayToString(result, 0, WHOLE_ARRAY, CP_UTF8);
+   if(status != 200 || StringFind(resp, "OK\n") != 0)
    {
-      string errBody = CharArrayToString(result, 0, WHOLE_ARRAY, CP_UTF8);
+      string errBody = resp;
+      if(status == 429 && StringFind(errBody, "ERR=rate_limited|") == 0)
+      {
+         int waitSeconds = (int)MathMin(60, MathMax(retryDelay, StringToInteger(StringSubstr(errBody, 17))));
+         nextAttempt = GetTickCount64() + (ulong)waitSeconds * 1000;
+      }
       // These two refusals are permanent until a human acts (regenerate the
       // secret from the dashboard, or update this EA) — resending the same
       // body on the next timer tick would just be refused again. Logged
@@ -404,11 +476,20 @@ void OnTimer()
          g_installBlocked++;
          if(g_installBlocked == 1 || g_installBlocked % 30 == 0)
             Print("ApexBridge: the server refused this sync — update to the latest ",
-                  "ApexBridge.mq5 (2.20 recommended) and reattach it.");
+                  "ApexBridge.mq5 (2.21 recommended) and reattach it.");
          return;
       }
       bool sessionConflict = StringFind(errBody, "ERR=session_conflict") == 0;
       bool needsReconciliation = StringFind(errBody, "ERR=session_reconciliation_required") == 0;
+      if(needsReconciliation && status == 409)
+      {
+         string rows[];
+         int count = StringSplit(errBody, '\n', rows);
+         recovery = "";
+         for(int r = 1; r < count && recovery == ""; r++)
+            if(StringFind(rows[r], "RECOVER=") == 0)
+               recovery = ReadReceipt(StringSubstr(rows[r], 8), true);
+      }
       if(sessionConflict || needsReconciliation)
       {
          g_installBlocked++;
@@ -438,8 +519,9 @@ void OnTimer()
    g_installBlocked = 0;
    if(g_failures > 0) { Print("ApexBridge: reconnected."); g_failures = 0; }
    g_acks = "";
-
-   string resp = CharArrayToString(result, 0, WHOLE_ARRAY, CP_UTF8);
+   recovery = "";
+   retryDelay = 0;
+   nextAttempt = 0;
    string lines[];
    ArrayResize(requestedBars, 0);
    int k = StringSplit(resp, '\n', lines);
@@ -479,7 +561,10 @@ void OnTimer()
          if(GlobalVariableSetOnCondition(GV_EXECUTION_LOCK, 1, 0))
          {
             if(AlreadyHandled(id))
-               g_acks += "ACK=" + id + "|DUPLICATE|0\n";
+            {
+               string saved = ReadReceipt(id, false);
+               g_acks += (saved != "" ? saved : "ACK=" + id + "|DUPLICATE|0\n");
+            }
             // GlobalVariable state is TERMINAL-wide, not per-chart, so
             // this answers for every EA instance sharing this
             // installation, not just the one replying: if neither the
@@ -827,7 +912,11 @@ void PruneOldHandled()
          continue;
       datetime ts = (datetime)GlobalVariableGet(name);
       if(now - ts > GV_TTL_S)
+      {
+         if(StringFind(name, GV_PREFIX) == 0)
+            FileDelete(ReceiptPath(StringSubstr(name, StringLen(GV_PREFIX))));
          GlobalVariableDel(name);
+      }
    }
 }
 
@@ -849,13 +938,21 @@ bool IsCommandAccount(string login, string server)
 
 void AckCommand(string id, string status, double price = 0, ulong deal = 0)
 {
+   string ack = id + "|" + status + "|" + DoubleToString(price, 8);
+   if(deal > 0) ack += "|" + (string)deal;
+   int h = FileOpen(ReceiptPath(id), FILE_WRITE | FILE_TXT | FILE_ANSI);
+   if(h != INVALID_HANDLE)
+   {
+      FileWriteString(h, g_sessionId + "\r\n" + ack + "\r\nEND\r\n");
+      FileFlush(h);
+      FileClose(h);
+   }
+   else Print("ApexBridge: could not save receipt for ", id);
    MarkHandled(id);
    GlobalVariablesFlush();
    if(AlreadyHandled(id))
       GlobalVariableDel(GV_IN_FLIGHT + id);
-   g_acks += "ACK=" + id + "|" + status + "|" + DoubleToString(price, 8);
-   if(deal > 0) g_acks += "|" + (string)deal;
-   g_acks += "\n";
+   g_acks += "ACK=" + ack + "\n";
 }
 
 //+------------------------------------------------------------------+
@@ -909,7 +1006,8 @@ void HandleCommand(string cmd)
 
    if(AlreadyHandled(id))
    {
-      g_acks += "ACK=" + id + "|DUPLICATE|0\n";
+      string saved = ReadReceipt(id, false);
+      g_acks += (saved != "" ? saved : "ACK=" + id + "|DUPLICATE|0\n");
       return;
    }
 
@@ -944,7 +1042,8 @@ void HandleCommand(string cmd)
    bool ok;
    if(open)
    {
-      if(!Watched(p[6]))
+      MqlTick currentTick = {};
+      if(!Watched(p[6]) || !FreshTick(p[6], currentTick))
       {
          AckRedeliverable(id, "WRONG_SYMBOL");
          return;
@@ -966,7 +1065,7 @@ void HandleCommand(string cmd)
          AckCommand(id, "MT5_ACCOUNT_REFUSED");
          return;
       }
-      if(lots <= 0)
+      if(lots <= 0 || lots != StringToDouble(p[3]))
       {
          AckCommand(id, "INVALID_VOLUME");
          return;
@@ -1016,7 +1115,8 @@ void HandleCommand(string cmd)
    }
    uint code = trade.ResultRetcode();
    bool done = ok && (code == TRADE_RETCODE_DONE || code == TRADE_RETCODE_DONE_PARTIAL);
-   if(code == TRADE_RETCODE_TIMEOUT || code == TRADE_RETCODE_PLACED)
+   if(code == TRADE_RETCODE_TIMEOUT || code == TRADE_RETCODE_PLACED ||
+      code == TRADE_RETCODE_CONNECTION)
    {
       // The broker may still complete the request. Retain the reservation
       // and report uncertainty rather than acknowledge it as rejected.
@@ -1043,7 +1143,7 @@ double NormalizeLots(string name, double lots)
    double minLot = SymbolInfoDouble(name, SYMBOL_VOLUME_MIN);
    double maxLot = SymbolInfoDouble(name, SYMBOL_VOLUME_MAX);
    double step   = SymbolInfoDouble(name, SYMBOL_VOLUME_STEP);
-   if(!MathIsValidNumber(lots) || step <= 0 || minLot <= 0 || lots < minLot)
+   if(!MathIsValidNumber(lots) || step <= 0 || minLot <= 0 || lots < minLot || lots > maxLot)
       return 0;
    // Work on the same eight-decimal grid as SPEC. Reject any upward drift.
    long grid = (long)MathRound(step * 1e8);
