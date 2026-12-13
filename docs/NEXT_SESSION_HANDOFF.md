@@ -1,5 +1,13 @@
 # Apex4Traders — handoff
 
+## MT5 order safety (2026-12-13)
+
+Implementation `c64e06ed` on `codex/mt5-order-safety` targets `claude/apex4traders-platform-v1`.
+
+- Under `apex-forex-bot/`, `apex/user_loop.py` checks daily headroom and passes stable open IDs. `apex/brokers/mt5_bridge.py` floors volume and checks stop and emergency state before queueing and delivery. `mt5/ApexBridge.mq5` reports finer steps and rejects undersized opens.
+- `tests/test_mt5_order_safety.py` covers the four protections. `tests/test_mt5_lot_floor.py` now requires rejection below minimum. The full runner passed all 308 files. MT5 pytest passed 34 with 274 deselected and one AnyIO deprecation warning. No failures.
+- A stop cannot recall a command already sent to the terminal. The EA has not been compiled or exercised against a broker here. Next, a reviewer with MetaEditor and an isolated demo terminal should verify the updated EA on a fractional-step symbol. No backend test blockers.
+
 ## MT5 pre-merge review fixes (2026-12-06)
 
 - Branch: `claude/apex4traders-platform-v1`, based on `e7c870f3`.
