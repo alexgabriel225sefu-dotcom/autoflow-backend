@@ -1956,6 +1956,22 @@ def _manage_trailing(broker, cfg, pos, symbol, price, initial_risk=None,
     return None
 
 
+def _mt5_signal_id(timeframe, symbol, action, bar):
+    if bar is None or not str(bar).strip():
+        raise RuntimeError("MT5 signal has no stable bar identity")
+    return f"signal:{timeframe}:{symbol}:{action}:{bar}"
+
+
+def _mt5_open_ok(broker, user_id, dash, balance, limit_pct, units, symbol, price, stop):
+    """A daily ceiling is binding even inside the per-trade sizing tolerance."""
+    realised = float(strategies.get_session(user_id).get("dailyPnL") or 0)
+    # Use the larger loss from account equity or the dashboard. Ignore open gains.
+    floating = min(0.0, broker.floating_loss(), float((dash or {}).get("floatingPnl") or 0))
+    remaining = forex.daily_loss_headroom_usd(balance, limit_pct, realised + floating)
+    return bool(units > 0 and stop and stop > 0 and
+                0 < forex.floor_risk_at(units, symbol, price, stop) <= remaining)
+
+
 def _mt5_decision_args(broker, intent_id):
     """Use a stable decision identity on MT5, without changing cTrader's API."""
     return {"intent_id": intent_id} if hasattr(broker, "decision_result") else {}
@@ -5085,7 +5101,15 @@ def _loop(user_id, alert_fn, gen=None):
                     # This has to be decided HERE, before the branch below that
                     # actually places the order — setting entry_ok inside that
                     # branch would be read too late to stop anything.
-                    units = forex.round_units(max(units, floor), symbol)
+                    if hasattr(broker, "mt5_order_units"):
+                        try:
+                            units = broker.mt5_order_units(units)
+                        except RuntimeError as exc:
+                            _skip(str(exc))
+                            entry_ok = False
+                            units = 0
+                    else:
+                        units = forex.round_units(max(units, floor), symbol)
                     _budget = sizing_balance * per_trade_risk
                     # The client's OWN hard limit, not a multiple of the sizing
                     # target. A broker minimum is not negotiable, so refusing
@@ -5124,6 +5148,12 @@ def _loop(user_id, alert_fn, gen=None):
                         print(f"[UserLoop:{user_id}] LIVE REFUSED {action} "
                               f"{symbol}: {_live_why}")
                         _skip(_live_why)
+                        entry_ok = False
+                    elif hasattr(broker, "mt5_order_units") and not _mt5_open_ok(
+                            broker, user_id, dash, sizing_balance, cfg.MAX_DAILY_LOSS_PCT,
+                            units, symbol, price, stop_pips_eff):
+                        if units:
+                            _skip("MT5 order exceeds remaining daily loss limit")
                         entry_ok = False
                     elif not forex.floor_risk_ok(units, symbol, price,
                                                stop_pips_eff, _budget,
@@ -5375,14 +5405,15 @@ def _loop(user_id, alert_fn, gen=None):
                                     raise _IntentNotRecorded()
                                 if hasattr(broker, "decision_result"):
                                     bar = candles[-1].get("time") if candles else None
-                                    if bar is None:
-                                        raise RuntimeError("MT5 signal has no stable bar identity")
-                                    _signal_intent = f"signal:{cfg.TIMEFRAME}:{symbol}:{action}:{bar}"
+                                    _signal_intent = _mt5_signal_id(cfg.TIMEFRAME, symbol, action, bar)
+                                    if _stop_requested(user_id):
+                                        _persist_open_snapshot(_prev_snap)
+                                        raise _StopBeforeSend()
                                 else:
                                     _signal_intent = None
                                 _order_res = broker.place_order(
                                     action, units, symbol, sl=sl_price, tp=tp_price,
-                                    client_order_id=_rid,
+                                    client_order_id=_signal_intent or _rid,
                                     **_mt5_decision_args(broker, _signal_intent))
                                 ledger.record(_rid, _order_res)
                                 if (_order_res or {}).get("replayed"):
@@ -6409,7 +6440,12 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
 
     balance = user.get("paper_balance") or cfg.PAPER_BALANCE
     dash = get_dash(user_id)
-    if dash:
+    if hasattr(broker, "mt5_order_units"):
+        try:
+            balance = broker.get_balance()
+        except RuntimeError as exc:
+            return {"ok": False, "error": str(exc)}
+    elif dash:
         balance = dash.get("balance", balance)
     # Size off the SAME baseline the automatic path uses. Reading the live
     # balance here meant a manual /buy compounded: the identical setup produced
@@ -6431,7 +6467,18 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
                                   else cfg.RISK_PER_TRADE),
                                  stop_pips_eff, sym, price,
                                  leverage=_lev)
-    units = forex.round_units(max(units, forex.min_units(sym)), sym)
+    if hasattr(broker, "mt5_order_units"):
+        try:
+            if lots is not None and lots <= 0:
+                raise RuntimeError("MT5 volume must be positive")
+            units = broker.mt5_order_units(units)
+            if not _mt5_open_ok(broker, user_id, dash, sizing_balance, cfg.MAX_DAILY_LOSS_PCT,
+                                units, sym, price, stop_pips_eff):
+                raise RuntimeError("MT5 order exceeds remaining daily loss limit")
+        except RuntimeError as exc:
+            return {"ok": False, "side": side, "symbol": sym, "error": str(exc)}
+    else:
+        units = forex.round_units(max(units, forex.min_units(sym)), sym)
     # Same unbounded-floor defect the automatic path had: when the risk-correct
     # size lands below the minimum lot, taking the lot anyway spends more than
     # the configured risk, without limit. An explicit `lots` is the client
@@ -6533,7 +6580,7 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
                 "side": side, "symbol": sym}
     try:
         _res = broker.place_order(side, units, sym, sl=sl_price, tp=tp_price,
-                                   client_order_id=_rid,
+                                   client_order_id=intent_id or _rid,
                                    **_mt5_decision_args(broker, intent_id))
         ledger.record(_rid, _res)
     except Exception as e:

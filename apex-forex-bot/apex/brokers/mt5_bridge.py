@@ -93,6 +93,7 @@ so mt5_link.activate() and place_order() both refuse (MODE_UNVERIFIED /
 MT5_ACCOUNT_REFUSED) until it upgrades, rather than binding a command to
 the login alone.
 """
+from decimal import Decimal
 import math
 import re
 import hashlib
@@ -766,6 +767,45 @@ def _merge_mt5_close_row(prev: dict, new: dict) -> dict:
     return out
 
 
+def _open_stopped(user_id, symbol):
+    """Read stop intent even before the loop has persisted active=False."""
+    from apex.platform import automation, emergency
+    from apex import user_loop
+
+    try:
+        emergency.check(user_id=user_id, symbol=symbol, mode="demo")
+    except emergency.Halted:
+        return True
+    state = automation._read(user_id)
+    guard = user_loop.get_dash(user_id).get("riskGuard") or {}
+    return (not user_store.load(user_id).get("active")
+            or state.get("state") == "stopping"
+            or (state.get("updatedAt") is not None and state.get("state") != automation.RUNNING)
+            or guard.get("halted", False))
+
+
+def _queued_open_stopped(user_id, cmd):
+    return (cmd.get("engine_order") and cmd["line"].partition("|")[2].startswith("OPEN|")
+            and _open_stopped(user_id, _to_bot_symbol(cmd.get("symbol"))))
+
+
+def _open_lots(st, units):
+    # Legacy EAs without SPEC retain the original FX grid.
+    if st.get("invalid_spec"):
+        raise RuntimeError("MT5 bridge: invalid broker volume limits")
+    contract = Decimal(str(_contract_size(st)))
+    step = Decimal(str(st.get("vol_step") or 0.01))
+    minimum = Decimal(str(st.get("vol_min") or 0.01))
+    amount = Decimal(str(units))
+    if not all(v.is_finite() and v > 0 for v in (contract, step, minimum, amount)):
+        raise RuntimeError("MT5 bridge: invalid order volume")
+    lots = (amount // (contract * step)) * step
+    if lots < minimum:
+        raise RuntimeError(f"MT5 bridge: {lots} lots is below this symbol's broker minimum "
+                           f"of {minimum:.{max(2, -minimum.as_tuple().exponent)}f} — refusing to round up")
+    return lots
+
+
 def _contract_size(st: dict) -> float:
     """Real units-per-lot for the EA's attached symbol — ounces for metals,
     100,000 for standard FX, whatever the broker's own
@@ -990,12 +1030,15 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
         st["mode"] = mode
         st["symbol"] = _to_bot_symbol(fields.get("SYMBOL", ""))
         st["raw_symbol"] = fields.get("SYMBOL") or st.get("raw_symbol")
+        # A partial sync must not refresh old equity for the next order.
+        st["account_values_current"] = "BALANCE" in fields and "EQUITY" in fields
         for src, dst in (("BID", "bid"), ("ASK", "ask"),
                          ("BALANCE", "balance"), ("EQUITY", "equity")):
             try:
                 st[dst] = float(fields.get(src, st[dst]))
             except ValueError:
-                pass
+                if src in ("BALANCE", "EQUITY"):
+                    st["account_values_current"] = False
         pos = fields.get("POSITION", "NONE")
         if pos == "NONE" or not pos:
             st["position"] = None
@@ -1062,6 +1105,9 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
         st["deals"] = rows
 
         spec = fields.get("SPEC") or ""
+        # Never size a new chart using the previous chart's contract.
+        st.update(contract_size=None, vol_min=None, vol_step=None, vol_max=None,
+                  digits=None, invalid_spec=bool(spec))
         parts = spec.split("|")
         if len(parts) == 5:
             try:
@@ -1070,6 +1116,9 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                 st["vol_step"] = float(parts[2]) or None
                 st["vol_max"] = float(parts[3]) or None
                 st["digits"] = int(parts[4])
+                st["invalid_spec"] = not all(
+                    v and math.isfinite(v) and v > 0
+                    for v in (st["contract_size"], st["vol_min"], st["vol_step"]))
             except (ValueError, TypeError):
                 pass
 
@@ -1207,7 +1256,8 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                         # and drop, same as EXPIRED.
                         record_outcome(user_id, command_id, "MT5_ACCOUNT_REFUSED")
                     continue
-                if cmd.get("engine_order") and rec.get("active") is False:
+                if ((cmd.get("engine_order") and rec.get("active") is False)
+                        or _queued_open_stopped(user_id, cmd)):
                     refused[command_id] = ("STOP_REQUESTED", 0)
                     if _ever_delivered(cmd):
                         # Same reasoning as the delivered MT5_ACCOUNT_
@@ -1293,7 +1343,8 @@ def _sync_account(user_id, token, fields, candles, deals, acks):
                            and (not cmd.get("symbol")
                                 or _normalize_symbol(cmd.get("symbol"))
                                    == _normalize_symbol(raw_symbol_now))
-                           and (_cmd_expires_at(cmd["line"]) or 0) >= now)
+                           and (_cmd_expires_at(cmd["line"]) or 0) >= now
+                           and not _queued_open_stopped(user_id, cmd))
             # Only for commands that can no longer be (re)delivered — a
             # purely time-based test, never "refused" on its own. Codex
             # round 6: sending CHECK= for a command that is merely marked
@@ -1538,6 +1589,20 @@ class MT5Broker:
             "positionId": pos.get("ticket"),
             "openTime": pos.get("first_seen_at"),
         }]
+
+    def mt5_order_units(self, units):
+        self._fresh()
+        st = self._state()
+        return float(_open_lots(st, units) * Decimal(str(_contract_size(st))))
+
+    def floating_loss(self):
+        self._fresh()
+        st = self._state()
+        balance, equity = st["balance"], st["equity"]
+        if not (st.get("account_values_current") and math.isfinite(balance)
+                and balance > 0 and math.isfinite(equity)):
+            raise RuntimeError("MT5 bridge: invalid account equity")
+        return min(0.0, equity - balance)
 
     def get_positions_pnl(self):
         """MT5's own per-position unrealized P&L (already net of swap and
@@ -1887,9 +1952,8 @@ class MT5Broker:
     def place_order(self, side, units, instrument=None, sl=None, tp=None,
                      client_order_id=None, *, intent_id=None, expected_ticket=None,
                      expected_account=None, automated=False):
-        # client_order_id is accepted for backward-compatible call-site
-        # shape (user_loop.py's real callers still pass one) but no
-        # longer determines the MT5 command id on its own — Codex round 6:
+        # Engine opens pass their stable decision as both client_order_id
+        # and intent_id. Only intent_id drives durable replay because
         # a caller's own id (apex.ledger's time-bucketed rid) still
         # changes once its dedup window elapses, so using it directly
         # could not survive a retry authorized after that window. The id
@@ -1963,37 +2027,10 @@ class MT5Broker:
                     durable_decision=intent_id is not None)
                 line = f"{cmd_id}|CLOSE|{ticket}|{login}|{server}|{expires_at}"
             else:
-                vol_min = st.get("vol_min")
-                # Floor, never round-to-nearest: the risk this size carries
-                # was already computed and approved (floor_risk_ok/_at in
-                # apex/forex.py) against the UNROUNDED units figure, so any
-                # rounding that goes UP, even by half a cent of lot size,
-                # can push the real order past the risk that was approved
-                # for it. A 1% target on a $1,701 balance with a 10-pip stop
-                # computed 0.197 lots (~$17 of risk); round()-to-nearest
-                # gave 0.2 lots, which that stop and pip value puts at about
-                # $20 of risk — 18% over target on every single trade this
-                # sizing produced, silently. Flooring to the 0.01-lot grid
-                # this platform already sizes in means the broker-executed
-                # risk is always at or under the target, never over it.
-                lots = max(0.01, math.floor(units / _contract_size(st) * 100) / 100)
-                # Reject rather than let the EA round UP past what was
-                # approved. The EA's own NormalizeLots() clamps up to the
-                # broker's REAL minimum, which can be well above the 0.01
-                # floor just applied — silently inflating an
-                # already-risk-approved order size with no re-check against
-                # that approval. Refusing here, before anything is queued,
-                # is the point where the real minimum (from a 2.10+ EA's
-                # SPEC=) is actually known; a pre-2.10 EA that has never
-                # reported one leaves `vol_min` None and this is skipped,
-                # same residual gap the legacy UNITS_PER_LOT fallback
-                # already has everywhere else in this file.
-                if vol_min and lots < vol_min:
-                    raise RuntimeError(
-                        f"MT5 bridge: {lots:.2f} lots is below this "
-                        f"symbol's broker minimum of {vol_min:.2f} — "
-                        f"refusing to send an order the EA would have to "
-                        f"round up past the size that was approved")
+                if self.engine_account and _open_stopped(self.user_id, instrument):
+                    raise RuntimeError("STOP_REQUESTED")
+                lots = _open_lots(st, units)
+                precision = max(2, -lots.as_tuple().exponent)
                 # The EA's own raw symbol name, embedded so it can compare
                 # against its CURRENT `_Symbol` at execution time rather
                 # than trusting that nothing changed since this command was
@@ -2009,7 +2046,7 @@ class MT5Broker:
                 cmd_id = _stable_command_id(
                     self.user_id, intent_id if intent_id is not None else intent_key,
                     durable_decision=intent_id is not None)
-                line = (f"{cmd_id}|OPEN|{side}|{lots:.2f}|"
+                line = (f"{cmd_id}|OPEN|{side}|{lots:.{precision}f}|"
                         f"{(sl or 0):.5f}|{(tp or 0):.5f}|"
                         f"{sym_for_ea}|{login}|{server}|{expires_at}")
             new_cmd = {"id": cmd_id, "line": line, "login": login,
