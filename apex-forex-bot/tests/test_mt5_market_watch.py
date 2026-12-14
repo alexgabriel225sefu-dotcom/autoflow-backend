@@ -1,4 +1,6 @@
 """One authenticated EA snapshot serves different contracts and tickets."""
+import contextlib
+import io
 import sys
 import tempfile
 from pathlib import Path
@@ -139,6 +141,13 @@ with tempfile.TemporaryDirectory() as directory, patch.object(user_store, "_DIR"
     got = broker.get_candles("EURUSD", "5m")
     assert [c["time"] for c in got] == [1000, 1060, 1120]
     assert got[0]["close"] == 1.05 and got[-1]["close"] == 1.25
+    # A sync that still WATCHes this symbol but carries no BAR= line for
+    # it at all (a quiet cycle, a brief CopyRates skip) must not wipe a
+    # previously-good window to empty — that used to happen on every such
+    # cycle and masked a working feed as "no candle data received".
+    poll(fx)
+    kept = broker.get_candles("EURUSD", "5m")
+    assert [c["time"] for c in kept] == [1000, 1060, 1120], "no-BAR sync wiped a good window"
     # The SAME window sent newest-first (what an EA without the
     # ArraySetAsSeries fix would send) is exactly what the strictly-
     # increasing check exists to catch, and must still discard it.
@@ -176,12 +185,70 @@ with tempfile.TemporaryDirectory() as directory, patch.object(user_store, "_DIR"
     # read — that must still void the whole sync, exactly as before.
     assert poll(fx + fx)[0] == 400
 
+    # A dropped candle window — bad ordering, a stale/out-of-window last
+    # bar, or a malformed BAR= record — must print a WARNING naming the
+    # symbol and the reason, not fail silently. It is also rate-limited:
+    # the same symbol dropping again moments later must not log twice.
+    # A fresh symbol (never used in an earlier candle-drop case above)
+    # keeps this independent of that rate limit's own state.
+    gbp = "WATCH=GBPUSD.a|1.25|1.26|100000|0.01|0.01|50|5|4\n"
+    stale_bar = "BAR=GBPUSD.a|1000|1|2|1|2|10\n"
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        poll(gbp + "BROKER_TIME=50000\n" + stale_bar)
+    out = buf.getvalue()
+    assert "[MT5][WARN]" in out and "GBPUSD.a" in out, out
+    try:
+        broker.get_candles("GBPUSD", "5m")
+    except RuntimeError as exc:
+        assert "no candle" in str(exc)
+    else:
+        raise AssertionError("stale window should still be dropped")
+    buf2 = io.StringIO()
+    with contextlib.redirect_stdout(buf2):
+        poll(gbp + "BROKER_TIME=50001\n" + stale_bar)
+    assert "[MT5][WARN]" not in buf2.getvalue(), "the same drop must be rate-limited per symbol"
+
+    # A malformed BAR= record (here: a non-finite value) is dropped as a
+    # single bad record and must warn too, independently of the above
+    # (a different symbol, so its own rate-limit window is untouched).
+    buf3 = io.StringIO()
+    with contextlib.redirect_stdout(buf3):
+        poll(gold + "BAR=XAUUSD.a|1000|nan|2301|2299|2300|10\n")
+    out3 = buf3.getvalue()
+    assert "[MT5][WARN]" in out3 and "XAUUSD.a" in out3, out3
+
+    # Every sync that carries Market Watch data also logs one summary line
+    # with the BAR= line count and how many watched symbols kept a window.
+    buf4 = io.StringIO()
+    with contextlib.redirect_stdout(buf4):
+        poll(fx + gold + holds)
+    assert "[MT5][INFO] sync parsed" in buf4.getvalue()
+
+    # The EA version the server receives is logged once per connect (i.e.
+    # once per new/changed EA_VERSION on a session), not on every sync.
+    buf5 = io.StringIO()
+    with contextlib.redirect_stdout(buf5):
+        bridge.handle_sync(f"SECRET={secret}\nSESSION=session\nINSTALL=instance\nMODE=DEMO\n"
+                           "LOGIN=42\nSERVER=Demo-A\nSYMBOL=EURUSD\nEA_VERSION=2.23\n")
+    assert "EA v2.23 connected" in buf5.getvalue()
+    buf6 = io.StringIO()
+    with contextlib.redirect_stdout(buf6):
+        bridge.handle_sync(f"SECRET={secret}\nSESSION=session\nINSTALL=instance\nMODE=DEMO\n"
+                           "LOGIN=42\nSERVER=Demo-A\nSYMBOL=EURUSD\nEA_VERSION=2.23\n")
+    assert "connected" not in buf6.getvalue(), "an unchanged EA_VERSION must not re-log on every sync"
+
 ea = (Path(__file__).resolve().parents[1] / "mt5" / "ApexBridge.mq5").read_text()
 for fragment in ("SymbolsTotal(true)", "SYMBOL_VISIBLE", "SYMBOL_TRADE_MODE_DISABLED",
                  'body += "WATCH="', "PositionGetSymbol(j)", "CopyRates(name,",
                  "ArraySetAsSeries(rates, false)",
                  "NormalizeLots(p[6],", "trade.Buy(lots, p[6]", "trade.Sell(lots, p[6]",
-                 "trade.PositionModify(ticket,", "trade.PositionClose(ticket)"):
+                 "trade.PositionModify(ticket,", "trade.PositionClose(ticket)",
+                 # v2.23.1 diagnostics: a non-synchronized symbol, an
+                 # empty CopyRates() result and an actually-sent window
+                 # each print a rate-limited line naming the symbol.
+                 "SERIES_SYNCHRONIZED", "DiagShouldPrint", "GetLastError()",
+                 "SymbolSelect(name, true)"):
     assert fragment in ea, fragment
 
 assert "FreshTick(name, tick)" in ea and "FreshTick(p[6], currentTick)" in ea

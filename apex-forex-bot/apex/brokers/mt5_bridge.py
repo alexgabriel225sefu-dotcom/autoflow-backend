@@ -986,6 +986,28 @@ def _quote_available(market):
             and ("tick_at" not in market or time.time() - market["tick_at"] <= STALE_AFTER))
 
 
+# Below this, "no candle data received from the EA yet" used to be the
+# only visible symptom of a dropped Market Watch candle window — the drop
+# itself (bad ordering, a stale last bar, a malformed BAR= line) happened
+# silently, every ~10s, with nothing in the logs to say which symbol or
+# why. _warn_candle_drop rate-limits one WARNING line per raw symbol so a
+# live deploy's logs show the actual reason instead of just the absence.
+_CANDLE_WARN_INTERVAL = 300.0  # seconds: at most one drop WARNING per symbol
+
+
+def _warn_candle_drop(previous, raw, reason, **context):
+    if not isinstance(previous, dict):
+        return
+    warn_at = previous.setdefault("_candle_warn_at", {})
+    now = time.time()
+    if now - warn_at.get(raw, 0.0) < _CANDLE_WARN_INTERVAL:
+        return
+    warn_at[raw] = now
+    details = " ".join(f"{k}={v}" for k, v in context.items())
+    print(f"[MT5][WARN] dropped candle window for {raw!r}: {reason}" +
+          (f" ({details})" if details else ""))
+
+
 def _market_watch(records, previous, clock=None, minutes=None):
     """Replace the entire snapshot. Only carry ticket age and recent bar subscriptions."""
     markets, positions, bars = {}, {}, {}
@@ -1038,8 +1060,13 @@ def _market_watch(records, previous, clock=None, minutes=None):
                                          entry=entry, sl=sl or None, tp=tp or None, profit=profit,
                                          first_seen_at=old.get("first_seen_at") or time.time())
             else:
-                stamp, op, high, low, close, volume = map(float, parts)
+                try:
+                    stamp, op, high, low, close, volume = map(float, parts)
+                except ValueError:
+                    _warn_candle_drop(previous, raw, "malformed BAR fields")
+                    raise
                 if not all(map(math.isfinite, (stamp, op, high, low, close, volume))):
+                    _warn_candle_drop(previous, raw, "non-finite BAR values")
                     raise _SkippableRecord("invalid candle")
                 bars.setdefault(raw, []).append(dict(time=int(stamp), open=op, high=high,
                                                      low=low, close=close, volume=volume))
@@ -1063,15 +1090,40 @@ def _market_watch(records, previous, clock=None, minutes=None):
         size = markets.get(pos["raw_symbol"], {}).get("contract_size")
         if size and size > 0:
             pos["contract_size"] = size
+    prev_markets = previous.get("markets", {}) if isinstance(previous, dict) else {}
+    kept_symbols = 0
     for raw, market in markets.items():
         market["ambiguous"] = counts[_normalize_symbol(market["symbol"])] > 1
-        window = bars.get(raw, [])
+        if raw not in bars:
+            # The EA sent no BAR= lines for this symbol this sync (a quiet
+            # cycle, a transient CopyRates hiccup, or it briefly dropped out
+            # of Market Watch) — not the same as a bad window. Keep the
+            # last good candles instead of wiping a working window to empty
+            # every time a sync happens to carry no BAR= for it.
+            market["candles"] = prev_markets.get(raw, {}).get("candles", [])
+            if market["candles"]:
+                kept_symbols += 1
+            continue
+        window = bars[raw]
         # BAR times use broker time, not UTC. Never reuse an earlier window.
-        if (any(a["time"] >= b["time"] for a, b in zip(window, window[1:]))
-                or (window and clock is not None and
-                    (not minutes or not 0 <= clock - window[-1]["time"] < minutes * 60 + 90))):
+        bad_order = any(a["time"] >= b["time"] for a, b in zip(window, window[1:]))
+        age = (clock - window[-1]["time"]) if clock is not None else None
+        out_of_window = clock is not None and (not minutes or not 0 <= age < minutes * 60 + 90)
+        if bad_order or out_of_window:
+            _warn_candle_drop(previous, raw,
+                               "non-ascending bar order" if bad_order else
+                               "last bar outside [0, timeframe+90s) of BROKER_TIME",
+                               bars=len(window), first=window[0]["time"], last=window[-1]["time"],
+                               broker_time=clock, timeframe_min=minutes, age=age)
             window = []
         market["candles"] = window
+        if window:
+            kept_symbols += 1
+    bar_line_count = sum(len(w) for w in bars.values())
+    if markets or bars:
+        print(f"[MT5][INFO] sync parsed {bar_line_count} BAR line(s) across "
+              f"{len(bars)} symbol(s) with candles; {kept_symbols}/{len(markets)} "
+              f"watched symbol(s) kept a candle window")
     return markets, positions
 
 
@@ -1229,8 +1281,12 @@ def _sync_account(user_id, token, fields, candles, deals, acks, records):
             st.pop("tickets", None)
         st["generation"] = generation
         st["session"] = session
+        prior_ea_version = st.get("ea_version")
         version = fields.get("EA_VERSION", "")
         st["ea_version"] = version if re.fullmatch(r"[0-9]{1,3}\.[0-9]{2}", version) else None
+        if st["ea_version"] and st["ea_version"] != prior_ea_version:
+            print(f"[MT5][INFO] user={user_id}: EA v{st['ea_version']} connected "
+                  f"(login={login or '?'} server={server or '?'} session={session})")
         st["login"] = login
         st["server"] = server
         st["mode"] = mode
