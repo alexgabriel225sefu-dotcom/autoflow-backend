@@ -932,6 +932,14 @@ class InvalidSync(ValueError):
     pass
 
 
+class _SkippableRecord(ValueError):
+    """One Market Watch record (a single symbol's tick, one position, one
+    bar) is malformed in a way a momentarily bad broker read can cause —
+    e.g. a non-finite quote during a spread freeze — rather than a sign the
+    wire protocol itself is corrupt. Dropped on its own; see _market_watch.
+    """
+
+
 def parse_sync(body):
     fields = {}
     records = []
@@ -985,52 +993,71 @@ def _market_watch(records, previous, clock=None, minutes=None):
         if key not in ("WATCH", "HOLD", "BAR"):
             continue
         raw, *parts = value.split("|")
-        if not raw or len(raw) > 64 or not raw.isprintable():
-            raise InvalidSync("invalid symbol")
-        if key == "WATCH":
-            # MT5 ENUM_SYMBOL_TRADE_MODE. Disabled symbols are omitted.
-            age = int(parts.pop()) if len(parts) == 9 else 0
-            if age < 0:
-                raise InvalidSync("invalid tick age")
-            trade_mode = int(parts.pop()) if len(parts) == 8 else 4
-            if trade_mode not in (1, 2, 3, 4):
-                raise InvalidSync("invalid trade mode")
-            bid, ask, contract, minimum, step, maximum, digits = map(float, parts)
-            values = (bid, ask, contract, minimum, step, maximum)
-            if digits not in range(9) or raw in markets or not all(map(math.isfinite, values)):
-                raise InvalidSync("invalid instrument")
-            symbol = _watch_symbol(raw)
-            markets[raw] = dict(raw_symbol=raw, symbol=symbol, bid=bid, ask=ask,
-                                contract_size=contract, vol_min=minimum, vol_step=step,
-                                vol_max=maximum, digits=int(digits), trade_mode=trade_mode, tick_at=time.time() - age,
-                                invalid_spec=min(contract, minimum, step) <= 0 or maximum < minimum,
-                                requested=previous.get("markets", {}).get(raw, {}).get("requested", 0))
-        elif key == "HOLD":
-            ticket, side, *numbers = parts
-            contract = float(numbers.pop()) if len(numbers) == 6 else None
-            if contract is not None and (not math.isfinite(contract) or contract < 0):
-                raise InvalidSync("invalid position contract")
-            lots, entry, sl, tp, profit = map(float, numbers)
-            if (not ticket.isdecimal() or ticket in positions or side not in ("BUY", "SELL")
-                    or lots <= 0 or not all(map(math.isfinite, (lots, entry, sl, tp, profit)))):
-                raise InvalidSync("invalid position")
-            old = previous.get("tickets", {}).get(ticket, {})
-            if old.get("raw_symbol") != raw:
-                old = {}
-            # Removed instruments still own real positions. Preserve their
-            # identity and size without making them available for entry.
-            size = (contract or previous.get("markets", {}).get(raw, {}).get("contract_size")
-                    or old.get("contract_size"))
-            positions[ticket] = dict(raw_symbol=raw, ticket=ticket, side=side, lots=lots,
-                                     contract_size=size,
-                                     entry=entry, sl=sl or None, tp=tp or None, profit=profit,
-                                     first_seen_at=old.get("first_seen_at") or time.time())
-        else:
-            stamp, op, high, low, close, volume = map(float, parts)
-            if not all(map(math.isfinite, (stamp, op, high, low, close, volume))):
-                raise InvalidSync("invalid candle")
-            bars.setdefault(raw, []).append(dict(time=int(stamp), open=op, high=high,
-                                                 low=low, close=close, volume=volume))
+        try:
+            if not raw or len(raw) > 64 or not raw.isprintable():
+                raise InvalidSync("invalid symbol")
+            if key == "WATCH":
+                # MT5 ENUM_SYMBOL_TRADE_MODE. Disabled symbols are omitted.
+                age = int(parts.pop()) if len(parts) == 9 else 0
+                if age < 0:
+                    raise InvalidSync("invalid tick age")
+                trade_mode = int(parts.pop()) if len(parts) == 8 else 4
+                if trade_mode not in (1, 2, 3, 4):
+                    raise InvalidSync("invalid trade mode")
+                bid, ask, contract, minimum, step, maximum, digits = map(float, parts)
+                values = (bid, ask, contract, minimum, step, maximum)
+                if digits not in range(9) or raw in markets:
+                    raise InvalidSync("invalid instrument")
+                if not all(map(math.isfinite, values)):
+                    raise _SkippableRecord("invalid instrument quote")
+                symbol = _watch_symbol(raw)
+                markets[raw] = dict(raw_symbol=raw, symbol=symbol, bid=bid, ask=ask,
+                                    contract_size=contract, vol_min=minimum, vol_step=step,
+                                    vol_max=maximum, digits=int(digits), trade_mode=trade_mode, tick_at=time.time() - age,
+                                    invalid_spec=min(contract, minimum, step) <= 0 or maximum < minimum,
+                                    requested=previous.get("markets", {}).get(raw, {}).get("requested", 0))
+            elif key == "HOLD":
+                ticket, side, *numbers = parts
+                contract = float(numbers.pop()) if len(numbers) == 6 else None
+                if contract is not None and (not math.isfinite(contract) or contract < 0):
+                    raise _SkippableRecord("invalid position contract")
+                lots, entry, sl, tp, profit = map(float, numbers)
+                if not ticket.isdecimal() or ticket in positions or side not in ("BUY", "SELL"):
+                    raise InvalidSync("invalid position")
+                if lots <= 0 or not all(map(math.isfinite, (lots, entry, sl, tp, profit))):
+                    raise _SkippableRecord("invalid position quote")
+                old = previous.get("tickets", {}).get(ticket, {})
+                if old.get("raw_symbol") != raw:
+                    old = {}
+                # Removed instruments still own real positions. Preserve their
+                # identity and size without making them available for entry.
+                size = (contract or previous.get("markets", {}).get(raw, {}).get("contract_size")
+                        or old.get("contract_size"))
+                positions[ticket] = dict(raw_symbol=raw, ticket=ticket, side=side, lots=lots,
+                                         contract_size=size,
+                                         entry=entry, sl=sl or None, tp=tp or None, profit=profit,
+                                         first_seen_at=old.get("first_seen_at") or time.time())
+            else:
+                stamp, op, high, low, close, volume = map(float, parts)
+                if not all(map(math.isfinite, (stamp, op, high, low, close, volume))):
+                    raise _SkippableRecord("invalid candle")
+                bars.setdefault(raw, []).append(dict(time=int(stamp), open=op, high=high,
+                                                     low=low, close=close, volume=volume))
+        except InvalidSync:
+            raise
+        except (_SkippableRecord, ValueError, OverflowError):
+            # One symbol's momentarily bad tick (a spread freeze, a disabled
+            # instrument, a broker-side hiccup) used to void this ENTIRE
+            # sync — every OTHER symbol's quotes, candles and open
+            # positions along with it, every ~10s until that one symbol
+            # recovered. A single such record is now just dropped; the rest
+            # of the snapshot it arrived with is still ingested. A
+            # structurally invalid record (see the InvalidSync raises
+            # above — an empty/duplicate symbol, an out-of-range trade mode
+            # or digits, a malformed ticket) still voids the whole sync:
+            # those indicate the wire protocol itself is wrong, not a
+            # momentary broker read.
+            continue
     counts = Counter(_normalize_symbol(m["symbol"]) for m in markets.values())
     for pos in positions.values():
         size = markets.get(pos["raw_symbol"], {}).get("contract_size")
@@ -1171,7 +1198,8 @@ def _sync_account(user_id, token, fields, candles, deals, acks, records):
                                        ticket=ack[2] if len(ack) > 2 else None)
             _check_session(user_id, queue, lease, session, time.time())
         except SessionConflict as exc:
-            if str(exc).startswith("session_reconciliation_required") and fields.get("EA_VERSION") == "2.21":
+            if (str(exc).startswith("session_reconciliation_required")
+                    and fields.get("EA_VERSION") in ("2.21", "2.22", "2.23")):
                 ids = [str(c["id"]) for c in queue if _ever_delivered(c)
                        and not _outcome_for(user_id, c["id"])]
                 return 409, f"ERR={exc}\n" + "".join(f"RECOVER={i}\n" for i in ids)
