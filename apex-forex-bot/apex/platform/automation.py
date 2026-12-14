@@ -374,7 +374,9 @@ def why(user_id, *, loop_reader=None, declines_reader=None,
     try:
         if declines_reader is None:
             from apex import trade_events
-            rows = trade_events.declines(str(user_id), limit=10)
+            active_broker = (rec.get("broker_kind") or "ctrader")
+            rows = trade_events.declines(str(user_id), limit=10,
+                                         broker=active_broker)
         else:
             rows = declines_reader(str(user_id))
         for r in rows or []:

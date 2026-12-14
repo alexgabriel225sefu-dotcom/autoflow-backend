@@ -84,11 +84,25 @@ with patch.object(bridge.time, "time", side_effect=lambda: clock[0]):
         assert sync("session-loser")[1].startswith("ERR=session_conflict")
     assert f"CMD={command}|" in sync("session-winner")[1]
 
+    # A clean deinitialization releases the lease immediately for a new
+    # attachment using the same install id.
+    clean_uid = "clean-restart"
+    clean_secret = bridge.generate_secret(clean_uid)
+    def clean_sync(session, extra=""):
+        return bridge.handle_sync(
+            f"SECRET={clean_secret}\nINSTALL=clean-slot\nSESSION={session}\n"
+            "MODE=DEMO\nLOGIN=43\nSERVER=Demo-A\nSYMBOL=EURUSD\n" + extra)
+    assert clean_sync("old")[0] == 200
+    assert clean_sync("new")[0] == 409
+    assert clean_sync("old", "RELEASE=1\n") == (200, "OK\n")
+    assert clean_sync("new")[0] == 200
+
 ea = (Path(__file__).resolve().parents[1] / "mt5" / "ApexBridge.mq5").read_text()
 init = ea.split("int OnInit()", 1)[1].split("void OnDeinit", 1)[0]
 assert 'g_sessionId = NewSessionId();' in init and 'if(g_sessionId == "")' in init
 assert 'body += "SESSION=" + g_sessionId' in ea
-assert '#property version   "2.21"' in ea
+assert '#property version   "2.22"' in ea
+assert 'RELEASE=1' in ea and 'ReleaseSession();' in ea
 
 print("MT5 atomic session admission, takeover and in-flight fencing passed")
 

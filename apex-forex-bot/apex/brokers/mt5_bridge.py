@@ -289,6 +289,25 @@ def _check_session(user_id, queue, lease, session, now):
         raise SessionConflict("session_reconciliation_required|previous delivery still has no confirmed outcome")
 
 
+def _release_session(user_id, generation, session):
+    """Release only the lease owned by this attachment.
+
+    The EA sends this on a normal OnDeinit before a parameter/timeframe
+    restart.  The compare-and-set is important: an old terminal must never
+    be able to release a replacement terminal's lease.
+    """
+    key = _cmdq_key(user_id, generation)
+    for _ in range(5):
+        queue, lease, raw = _load_queue_state(user_id, generation)
+        if raw is None or not lease or lease.get("session") != session:
+            return False
+        # Return to the legacy lease-free queue shape; `_load_queue_state`
+        # accepts it for v2.21 compatibility.
+        if _store.replace_if_unchanged(key, raw, json.dumps(queue)) == "written":
+            return True
+    return False
+
+
 def _cas_queue(user_id, mutate, generation=None, *, session=None):
     # The lease and delivery marks share one CAS. A stale contender cannot
     # win admission based on a snapshot from before another worker dispatched.
@@ -1134,6 +1153,9 @@ def _sync_account(user_id, token, fields, candles, deals, acks, records):
             queue, lease, _ = _load_queue_state(user_id, generation)
             if queue is None:
                 return 503, "ERR=queue_unavailable"
+            if fields.get("RELEASE") == "1":
+                _release_session(user_id, generation, session)
+                return 200, "OK\n"
             # A restarted EA can prove an exact saved result using the
             # original attachment nonce. Never trust a new terminal's
             # absence of journal entries as evidence of non-execution.

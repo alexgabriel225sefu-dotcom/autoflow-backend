@@ -167,6 +167,7 @@ def record(user_id, event_type, *, symbol=None, payload=None, trade_id=None,
             "user_id": uid,
             "symbol": (str(symbol).upper() if symbol else None),
             "environment": _environment(uid, user),
+            "broker": ((user or user_store.load(uid)).get("broker_kind") or "unknown"),
             "strategy_id": (str(strategy_id)[:40] if strategy_id else None),
             "strategy_version": (str(strategy_version)[:20] if strategy_version else None),
             "risk_version": RISK_VERSION,
@@ -254,14 +255,17 @@ def timeline(user_id, *, trade_id=None, position_id=None,
     return uniq
 
 
-def declines(user_id, *, symbol=None, limit=30):
+def declines(user_id, *, symbol=None, limit=30, broker=None):
     """Recorded refusals — the source for "why didn't APEX trade".
 
     Returns [] when nothing was recorded. The caller must render that as "no
     recorded decision for this period", never as "there was no reason".
     """
-    return recent(user_id, limit=limit, event_type=DECISION_DECLINED,
+    rows = recent(user_id, limit=limit * 3, event_type=DECISION_DECLINED,
                   symbol=symbol)["events"]
+    if broker:
+        rows = [r for r in rows if r.get("broker") == broker]
+    return rows[:limit]
 
 
 def stats(user_id):
