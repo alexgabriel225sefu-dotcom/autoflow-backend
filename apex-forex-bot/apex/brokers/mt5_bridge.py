@@ -1060,13 +1060,16 @@ def _market_watch(records, previous, clock=None, minutes=None):
                                          entry=entry, sl=sl or None, tp=tp or None, profit=profit,
                                          first_seen_at=old.get("first_seen_at") or time.time())
             else:
-                try:
-                    stamp, op, high, low, close, volume = map(float, parts)
-                except ValueError:
-                    _warn_candle_drop(previous, raw, "malformed BAR fields")
-                    raise
+                stamp, op, high, low, close, volume = map(float, parts)
                 if not all(map(math.isfinite, (stamp, op, high, low, close, volume))):
-                    _warn_candle_drop(previous, raw, "non-finite BAR values")
+                    # A single malformed BAR= record is dropped here without
+                    # its own log line: if every BAR= record for this raw
+                    # symbol turns out malformed, raw never makes it into
+                    # bars{} and falls to the "no BAR= this sync" branch
+                    # below, which decides — and logs — whether the window
+                    # is kept or has expired. Logging here too would claim
+                    # an outcome ("window dropped") before that decision is
+                    # actually made.
                     raise _SkippableRecord("invalid candle")
                 bars.setdefault(raw, []).append(dict(time=int(stamp), open=op, high=high,
                                                      low=low, close=close, volume=volume))
@@ -1097,12 +1100,27 @@ def _market_watch(records, previous, clock=None, minutes=None):
         if raw not in bars:
             # The EA sent no BAR= lines for this symbol this sync (a quiet
             # cycle, a transient CopyRates hiccup, or it briefly dropped out
-            # of Market Watch) — not the same as a bad window. Keep the
+            # of Market Watch) — not the same as a bad window, so keep the
             # last good candles instead of wiping a working window to empty
-            # every time a sync happens to carry no BAR= for it.
-            market["candles"] = prev_markets.get(raw, {}).get("candles", [])
-            if market["candles"]:
-                kept_symbols += 1
+            # every time this happens. But only while that window is still
+            # plausibly live: past max(2*timeframe, 300s) with no new bar,
+            # it is stale, and get_candles() should raise its normal "no
+            # candle data" error rather than serve data this old forever.
+            prev_candles = prev_markets.get(raw, {}).get("candles", [])
+            if prev_candles:
+                now_ref = clock if clock is not None else time.time()
+                threshold = max(2 * (minutes * 60 if minutes else 0), 300)
+                kept_age = now_ref - prev_candles[-1]["time"]
+                if kept_age < threshold:
+                    market["candles"] = prev_candles
+                    kept_symbols += 1
+                else:
+                    _warn_candle_drop(previous, raw, "kept window expired (no BAR= for too long)",
+                                       kept_age=kept_age, threshold=threshold,
+                                       bars=len(prev_candles), last=prev_candles[-1]["time"])
+                    market["candles"] = []
+            else:
+                market["candles"] = []
             continue
         window = bars[raw]
         # BAR times use broker time, not UTC. Never reuse an earlier window.
@@ -1120,10 +1138,18 @@ def _market_watch(records, previous, clock=None, minutes=None):
         if window:
             kept_symbols += 1
     bar_line_count = sum(len(w) for w in bars.values())
-    if markets or bars:
-        print(f"[MT5][INFO] sync parsed {bar_line_count} BAR line(s) across "
-              f"{len(bars)} symbol(s) with candles; {kept_symbols}/{len(markets)} "
-              f"watched symbol(s) kept a candle window")
+    if (markets or bars) and isinstance(previous, dict):
+        # Rate-limited the same way as the per-symbol drop warnings: once
+        # per 5 minutes, except an immediate print whenever the BAR= line
+        # count itself changes, so a feed actually starting or stopping is
+        # never hidden behind the throttle.
+        last_info = previous.get("_sync_info_at")
+        now = time.time()
+        if last_info is None or last_info[1] != bar_line_count or now - last_info[0] >= _CANDLE_WARN_INTERVAL:
+            previous["_sync_info_at"] = (now, bar_line_count)
+            print(f"[MT5][INFO] sync parsed {bar_line_count} BAR line(s) across "
+                  f"{len(bars)} symbol(s) with candles; {kept_symbols}/{len(markets)} "
+                  f"watched symbol(s) kept a candle window")
     return markets, positions
 
 
@@ -1251,7 +1277,7 @@ def _sync_account(user_id, token, fields, candles, deals, acks, records):
             _check_session(user_id, queue, lease, session, time.time())
         except SessionConflict as exc:
             if (str(exc).startswith("session_reconciliation_required")
-                    and fields.get("EA_VERSION") in ("2.21", "2.22", "2.23")):
+                    and fields.get("EA_VERSION") in ("2.21", "2.22", "2.23", "2.23.1")):
                 ids = [str(c["id"]) for c in queue if _ever_delivered(c)
                        and not _outcome_for(user_id, c["id"])]
                 return 409, f"ERR={exc}\n" + "".join(f"RECOVER={i}\n" for i in ids)
@@ -1283,7 +1309,7 @@ def _sync_account(user_id, token, fields, candles, deals, acks, records):
         st["session"] = session
         prior_ea_version = st.get("ea_version")
         version = fields.get("EA_VERSION", "")
-        st["ea_version"] = version if re.fullmatch(r"[0-9]{1,3}\.[0-9]{2}", version) else None
+        st["ea_version"] = version if re.fullmatch(r"[0-9]{1,3}\.[0-9]{2}(\.[0-9]{1,2})?", version) else None
         if st["ea_version"] and st["ea_version"] != prior_ea_version:
             print(f"[MT5][INFO] user={user_id}: EA v{st['ea_version']} connected "
                   f"(login={login or '?'} server={server or '?'} session={session})")

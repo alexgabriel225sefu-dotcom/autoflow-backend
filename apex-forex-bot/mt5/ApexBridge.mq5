@@ -399,7 +399,7 @@ void OnTimer()
    retryDelay = (int)MathMin(60, MathMax(2, retryDelay * 2));
    nextAttempt = GetTickCount64() + (ulong)retryDelay * 1000;
    string body = "SECRET=" + Secret + "\n";
-   body += "EA_VERSION=2.23\nBROKER_TIME=" + (string)(long)TimeTradeServer() + "\n";
+   body += "EA_VERSION=2.23.1\nBROKER_TIME=" + (string)(long)TimeTradeServer() + "\n";
    body += recovery;
    body += "INSTALL=" + g_installId + "\n";
    body += "SESSION=" + g_sessionId + "\n";

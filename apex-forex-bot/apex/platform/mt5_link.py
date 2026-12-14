@@ -307,7 +307,7 @@ def public_status(user_id: str) -> dict:
         "lastSyncAgoSec": ago,
         "lastSyncAt": last_sync or None,
         "eaVersion": st.get("ea_version") if st else None,
-        "expectedEaVersion": "2.23",
+        "expectedEaVersion": "2.23.1",
         "needsReconciliation": needs_review,
         "accountMismatch": bool(is_current and st and last_sync and (
             st.get("mode") != "demo" or (login, server) != (st.get("login"), st.get("server")))),

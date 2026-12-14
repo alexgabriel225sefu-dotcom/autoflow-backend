@@ -110,7 +110,7 @@ print("MT5 atomic session admission, takeover and in-flight fencing passed")
 # terminal's local receipt, after lease expiry. No inference from absence.
 from apex.platform import mt5_link
 with patch.object(bridge.time, "time", side_effect=lambda: clock[0]):
-    info = "EA_VERSION=2.23\n"
+    info = "EA_VERSION=2.23.1\n"
     recovery = info + f"RECOVERY_SESSION=session-winner\nRECOVERY_ACK={command}|FILLED|1.2|77\n"
     assert sync("restart", recovery)[0] == 409
     assert not bridge._outcome_for(uid, command)
