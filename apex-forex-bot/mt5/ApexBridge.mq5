@@ -118,7 +118,14 @@
 // array newest-first; the backend discarded every v2.21 window because it
 // never was). Developed in parallel with v2.22 from the same v2.20 base;
 // this version carries both additions forward together.
-#property version   "2.23"
+// v2.23.1 is diagnostic-only: rate-limited Print() lines (once per symbol
+// per 5 min) for a symbol skipped because SERIES_SYNCHRONIZED is false, a
+// CopyRates() call that returns <= 0 (with GetLastError()), and a window
+// actually sent (bar count, first/last time) — so a live deploy's EA
+// journal says WHY no candle data reaches the server, instead of nothing.
+// It also now kicks a history download for a non-synchronized symbol
+// (SymbolSelect + a 1-bar CopyRates) instead of only waiting for one.
+#property version   "2.23.1"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -320,6 +327,30 @@ void OnDeinit(const int reason)
 string requestedBars[];
 int barCursor = 0;
 
+// Diagnostics: at most one Print() per symbol per 5 minutes for each of
+// the candle-sync skip/empty/sent cases below, so a bad feed is visible
+// in the EA journal without flooding it every SyncSeconds.
+string   diagNames[];
+datetime diagLastAt[];
+
+bool DiagShouldPrint(string name)
+{
+   datetime now = TimeCurrent();
+   for(int i = 0; i < ArraySize(diagNames); i++)
+   {
+      if(diagNames[i] != name) continue;
+      if(now - diagLastAt[i] < 300) return false;
+      diagLastAt[i] = now;
+      return true;
+   }
+   int n = ArraySize(diagNames);
+   ArrayResize(diagNames, n + 1);
+   ArrayResize(diagLastAt, n + 1);
+   diagNames[n] = name;
+   diagLastAt[n] = now;
+   return true;
+}
+
 bool Watched(string name)
 {
    return name != "" && StringFind(name, "|") < 0 &&
@@ -368,7 +399,7 @@ void OnTimer()
    retryDelay = (int)MathMin(60, MathMax(2, retryDelay * 2));
    nextAttempt = GetTickCount64() + (ulong)retryDelay * 1000;
    string body = "SECRET=" + Secret + "\n";
-   body += "EA_VERSION=2.23\nBROKER_TIME=" + (string)(long)TimeTradeServer() + "\n";
+   body += "EA_VERSION=2.23.1\nBROKER_TIME=" + (string)(long)TimeTradeServer() + "\n";
    body += recovery;
    body += "INSTALL=" + g_installId + "\n";
    body += "SESSION=" + g_sessionId + "\n";
@@ -439,11 +470,28 @@ void OnTimer()
       MqlRates rates[];
       if(!SeriesInfoInteger(name, Timeframe, SERIES_SYNCHRONIZED))
       {
-         // Initiate history download without waiting in CopyRates.
+         // Initiate history download without waiting in CopyRates. Make
+         // sure the symbol is actually selected first, then ask for one
+         // bar — either can be what starts the background download that
+         // flips SERIES_SYNCHRONIZED true for the next sync; Bars() alone
+         // does not always trigger it.
+         SymbolSelect(name, true);
+         MqlRates warm[];
+         CopyRates(name, Timeframe, 0, 1, warm);
          Bars(name, Timeframe);
+         if(DiagShouldPrint(name))
+            Print("ApexBridge: ", name, " not SERIES_SYNCHRONIZED yet — "
+                  "requested its history, no candles sent this sync");
          continue;
       }
       int n = CopyRates(name, Timeframe, 0, CandleCount, rates);
+      if(n <= 0)
+      {
+         if(DiagShouldPrint(name))
+            Print("ApexBridge: CopyRates(", name, ") returned ", n,
+                  " GetLastError=", GetLastError());
+         continue;
+      }
       // CopyRates fills rates[] as a timeseries (index 0 = the newest bar).
       // The backend's sync validator requires BAR= lines oldest-to-newest
       // per symbol (it discards the whole window otherwise, since it must
@@ -459,6 +507,9 @@ void OnTimer()
                  DoubleToString(rates[i].close, digits) + "|" +
                  (string)rates[i].tick_volume + "\n";
       }
+      if(DiagShouldPrint(name))
+         Print("ApexBridge: ", name, " sent ", n, " bar(s) first=",
+               (long)rates[0].time, " last=", (long)rates[n-1].time);
       if(StringLen(body) + StringLen(window) > 950000)
       {
          if(j > 0) barCursor = (barCursor + windows - 1) % windows;

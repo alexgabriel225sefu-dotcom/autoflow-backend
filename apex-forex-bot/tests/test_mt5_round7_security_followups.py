@@ -311,7 +311,7 @@ try:
           "actually returns true — otherwise it stays silent for the "
           "next sync to ask again",
           "if(Tombstone(id))" in EA_SRC)
-    check("EA reports v2.23", '#property version   "2.23"' in EA_SRC)
+    check("EA reports v2.23", '#property version   "2.23.1"' in EA_SRC)
 
 finally:
     store.restore()
