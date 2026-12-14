@@ -111,7 +111,7 @@
 // v2.19 adds `profit` (POSITION_PROFIT) to the POSITION= line below — all
 // three wire additions carried forward together.
 // v2.20 reports Market Watch and routes by exact symbol or ticket.
-#property version   "2.21"
+#property version   "2.22"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -283,7 +283,29 @@ int OnInit()
    return(INIT_SUCCEEDED);
 }
 
-void OnDeinit(const int reason) { EventKillTimer(); }
+void ReleaseSession()
+{
+   if(Secret == "" || g_installId == "" || g_sessionId == "") return;
+   string body = "SECRET=" + Secret + "\nINSTALL=" + g_installId +
+                 "\nSESSION=" + g_sessionId + "\nRELEASE=1\n";
+   char data[], result[];
+   string headers;
+   int bytes = StringToCharArray(body, data, 0, WHOLE_ARRAY, CP_UTF8);
+   if(bytes <= 1) return;
+   ArrayResize(data, bytes - 1);
+   WebRequest("POST", BotURL + "/api/mt/sync",
+              "Content-Type: text/plain\r\n", 2000,
+              data, result, headers);
+}
+
+void OnDeinit(const int reason)
+{
+   EventKillTimer();
+   // A parameter/timeframe change calls OnDeinit before the new attachment
+   // starts. Release only our own server lease so the replacement can enter
+   // immediately; the server's session compare protects another terminal.
+   ReleaseSession();
+}
 
 //+------------------------------------------------------------------+
 //| Build the snapshot and exchange it with the bot                  |
