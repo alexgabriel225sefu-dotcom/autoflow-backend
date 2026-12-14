@@ -127,9 +127,59 @@ with tempfile.TemporaryDirectory() as directory, patch.object(user_store, "_DIR"
         else:
             raise AssertionError("partial sync re-used stale data")
 
+    # A real multi-symbol Market Watch snapshot (v2.20+) carries several
+    # bars per symbol, not just one — CopyRates fills its array newest
+    # bar first, so the wire must carry them oldest-to-newest after the
+    # EA's ArraySetAsSeries(rates, false) fix, or this window (and every
+    # later one, forever) gets silently discarded by the check above.
+    multi_bar = ("BAR=EURUSD.a|1000|1|1.1|0.9|1.05|10\n"
+                 "BAR=EURUSD.a|1060|1.05|1.2|1.0|1.15|11\n"
+                 "BAR=EURUSD.a|1120|1.15|1.3|1.1|1.25|12\n")
+    poll(fx + "BROKER_TIME=1121\n" + multi_bar)
+    got = broker.get_candles("EURUSD", "5m")
+    assert [c["time"] for c in got] == [1000, 1060, 1120]
+    assert got[0]["close"] == 1.05 and got[-1]["close"] == 1.25
+    # The SAME window sent newest-first (what an EA without the
+    # ArraySetAsSeries fix would send) is exactly what the strictly-
+    # increasing check exists to catch, and must still discard it.
+    reversed_bar = ("BAR=EURUSD.a|1120|1.15|1.3|1.1|1.25|12\n"
+                     "BAR=EURUSD.a|1060|1.05|1.2|1.0|1.15|11\n"
+                     "BAR=EURUSD.a|1000|1|1.1|0.9|1.05|10\n")
+    poll(fx + "BROKER_TIME=1121\n" + reversed_bar)
+    try:
+        broker.get_candles("EURUSD", "5m")
+    except RuntimeError as exc:
+        assert "no candle" in str(exc)
+    else:
+        raise AssertionError("newest-first bars accepted as a valid window")
+
+    # One symbol's momentarily bad tick (a spread freeze, a disabled
+    # instrument) must not take the whole sync down with it — every OTHER
+    # symbol's quotes, candles and open positions used to vanish right
+    # along with it, every ~10s, until that one symbol's feed recovered.
+    poll(fx + gold + holds)
+    bad_tick = fx.replace("1.1|1.2", "nan|nan")
+    status, body = poll(bad_tick + gold + holds)
+    assert status == 200, (status, body)
+    assert broker.get_open_position("XAUUSD")["positionId"] == "22"
+    assert broker.get_bid_ask("XAUUSD.a") == (2300, 2301)
+    try:
+        broker.get_bid_ask("EURUSD")
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("the symbol with the bad tick should not have a quote")
+    # Restored on the next good sync, same as any other quote going stale.
+    poll(fx + gold + holds)
+    assert broker.get_bid_ask("EUR_USD") == (1.1, 1.2)
+    # A duplicate symbol is a protocol-level error, not a momentary broker
+    # read — that must still void the whole sync, exactly as before.
+    assert poll(fx + fx)[0] == 400
+
 ea = (Path(__file__).resolve().parents[1] / "mt5" / "ApexBridge.mq5").read_text()
 for fragment in ("SymbolsTotal(true)", "SYMBOL_VISIBLE", "SYMBOL_TRADE_MODE_DISABLED",
                  'body += "WATCH="', "PositionGetSymbol(j)", "CopyRates(name,",
+                 "ArraySetAsSeries(rates, false)",
                  "NormalizeLots(p[6],", "trade.Buy(lots, p[6]", "trade.Sell(lots, p[6]",
                  "trade.PositionModify(ticket,", "trade.PositionClose(ticket)"):
     assert fragment in ea, fragment

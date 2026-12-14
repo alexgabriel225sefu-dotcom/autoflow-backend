@@ -111,7 +111,14 @@
 // v2.19 adds `profit` (POSITION_PROFIT) to the POSITION= line below — all
 // three wire additions carried forward together.
 // v2.20 reports Market Watch and routes by exact symbol or ticket.
-#property version   "2.22"
+// v2.21 split the server's per-symbol candle windows (WATCH=/HOLD=/BAR=).
+// v2.22 adds RELEASE=1 (OnDeinit releases this terminal's own session lease
+// on a parameter/timeframe change, PR #255).
+// v2.23 fixes BAR= so it is actually oldest-to-newest (CopyRates fills its
+// array newest-first; the backend discarded every v2.21 window because it
+// never was). Developed in parallel with v2.22 from the same v2.20 base;
+// this version carries both additions forward together.
+#property version   "2.23"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -361,7 +368,7 @@ void OnTimer()
    retryDelay = (int)MathMin(60, MathMax(2, retryDelay * 2));
    nextAttempt = GetTickCount64() + (ulong)retryDelay * 1000;
    string body = "SECRET=" + Secret + "\n";
-   body += "EA_VERSION=2.21\nBROKER_TIME=" + (string)(long)TimeTradeServer() + "\n";
+   body += "EA_VERSION=2.23\nBROKER_TIME=" + (string)(long)TimeTradeServer() + "\n";
    body += recovery;
    body += "INSTALL=" + g_installId + "\n";
    body += "SESSION=" + g_sessionId + "\n";
@@ -437,6 +444,12 @@ void OnTimer()
          continue;
       }
       int n = CopyRates(name, Timeframe, 0, CandleCount, rates);
+      // CopyRates fills rates[] as a timeseries (index 0 = the newest bar).
+      // The backend's sync validator requires BAR= lines oldest-to-newest
+      // per symbol (it discards the whole window otherwise, since it must
+      // tell a genuinely out-of-order/corrupt window from a good one) —
+      // force chronological order so index 0 really is the oldest bar.
+      ArraySetAsSeries(rates, false);
       for(int i = 0; i < n; i++)
       {
          window += "BAR=" + name + "|" + (string)(long)rates[i].time + "|" +
