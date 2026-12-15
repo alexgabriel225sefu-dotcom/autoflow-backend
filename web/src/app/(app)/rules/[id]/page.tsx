@@ -6,8 +6,8 @@ import {
   Check, CircleAlert, Minus, Play, RefreshCw, ShieldCheck, Sparkles,
 } from "lucide-react";
 import { api, type ApiError, type AutomationState, type CandlesRead,
-         type ConditionSpec, type CtraderStatus, type Me, type PreviewResult,
-         type RuleDoc } from "@/lib/api";
+         type ConditionSpec, type CtraderStatus, type Me, type Mt5Status,
+         type PreviewResult, type RuleDoc } from "@/lib/api";
 import { invalidate, useRead } from "@/lib/use-api";
 import { ConfirmAction } from "@/components/app/shell";
 import { ErrorNotice, LicencePill, ReadPanel, Spinner, StatusPill } from "@/components/app/state";
@@ -147,6 +147,7 @@ export default function RuleDetail({ params }: { params: Promise<{ id: string }>
     `rules/${id}`);
   const me = useRead<Me>("me");
   const ct = useRead<CtraderStatus>("ctrader/status");
+  const mt5 = useRead<Mt5Status>("mt5/status");
   const auto = useRead<AutomationState>("automation", 30_000);
 
   const [specs, setSpecs] = useState<Record<string, ConditionSpec> | null>(null);
@@ -180,7 +181,20 @@ export default function RuleDetail({ params }: { params: Promise<{ id: string }>
   // what this account may do, which is the same answer as "still asking".
   const exec = (me.result?.ok ? me.result.data.execution : null) ?? null;
   const activationRefusal = exec?.activationRefusal ?? null;
-  const selected = ct.result?.ok ? ct.result.data.selected : null;
+  // `ctrader/status`'s own `selected` is cTrader-only — it keeps reporting
+  // whatever cTrader account a client selected before switching to MT5,
+  // because activate() never touches that stored selection (see
+  // mt5_link.py). A client whose active broker is MT5 must read the MT5
+  // sentinel instead, exactly like the panic button's own fallback
+  // (api.py's ctid resolution): prefer `mt5/status` whenever it says MT5 is
+  // the current broker, and fall back to the cTrader read otherwise.
+  const mt5Status = mt5.result?.ok ? mt5.result.data : null;
+  const ctSelected = ct.result?.ok ? ct.result.data.selected : null;
+  const selected = mt5Status?.isCurrentBroker
+    ? (mt5Status.mode === "demo" || mt5Status.mode === "live"
+        ? { ctid: "mt5" as const, mode: mt5Status.mode }
+        : null)
+    : ctSelected;
   const isDemo = selected?.mode === "demo";
   const running = auto.result?.ok ? auto.result.data : null;
   const runningThis = running?.state !== "stopped" && running?.ruleDocId === id;

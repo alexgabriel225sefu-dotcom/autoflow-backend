@@ -140,7 +140,8 @@ def activate(user_id: str) -> dict:
     # the peak must restart only on a real switch, not on every successful
     # call to this function. Resetting it on a no-op re-activation would
     # erase a real, still-relevant drawdown on the SAME account.
-    is_switch = (rec.get("broker_kind") != "mt5"
+    was_ctrader = rec.get("broker_kind") != "mt5"
+    is_switch = (was_ctrader
                 or rec.get("mt5_active_login") != login
                 or rec.get("mt5_active_server") != server)
     user_store.update(user_id, {
@@ -154,6 +155,15 @@ def activate(user_id: str) -> dict:
         # which both now check this alongside the login.
         "mt5_active_server": server,
     }, strict=True)
+    if was_ctrader:
+        # Otherwise `ctrader/status`'s `selected` keeps reporting whatever
+        # cTrader account was selected before this switch, forever — this
+        # function never wrote to that record, so nothing else ever clears
+        # it. A reader that trusts `selected` without separately checking
+        # `broker_kind` (there is at least one: the rule page's candle
+        # fetch) would then act on an account that is no longer current.
+        from apex.platform import ctrader_link as _ctrader_link
+        _ctrader_link.clear_selected_account(user_id)
     if is_switch:
         def _mt5_balance():
             import types
@@ -237,6 +247,23 @@ def disconnect(user_id: str) -> None:
     except mt5_bridge.PendingCommands as exc:
         raise DisconnectRefused("MT5_COMMANDS_PENDING", str(exc)) from exc
     if was_mt5:
+        # revoke() above clears mt5_active_login but, same as activate()
+        # leaving cTrader's stale selection in place until this function
+        # existed, left mt5_active_server behind — a login number is only
+        # unique per server (see activate()'s own comment on the same
+        # field), so a stale server paired with whatever login the NEXT
+        # MT5 activation picks could describe an account that was never
+        # actually active. Cleared here, in this module, rather than in
+        # revoke() itself, the same way clear_selected_account() is called
+        # from activate() rather than folded into mt5_bridge. Best-effort,
+        # like the peak reset right below: revoke() above already
+        # committed the actual disconnect, so a store hiccup on this purely
+        # cosmetic field must not make disconnect() look like it failed.
+        try:
+            user_store.update(user_id, {"mt5_active_server": ""})
+        except Exception as e:                               # noqa: BLE001
+            print(f"[BrokerSwitch:{user_id}] could not clear the stale MT5 "
+                  f"server after switching back to cTrader: {e}")
         # Mirrors activate()'s own peak reset for the reverse direction: MT5
         # -> cTrader is just as much a different account as cTrader -> MT5.
         def _ctrader_balance():

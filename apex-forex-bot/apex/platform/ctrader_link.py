@@ -871,6 +871,39 @@ def select_account(user_id, ctid):
     return public_status(user_id)
 
 
+def clear_selected_account(user_id):
+    """Forget which cTrader account is selected, without touching the
+    connection itself (tokens, connected accounts, traded-ctid allowance).
+
+    Called from `mt5_link.activate()` when MT5 becomes this user's active
+    broker: `selectedCtid`/`selectedMode` otherwise keep reporting whatever
+    cTrader account was selected before the switch, forever — `activate()`
+    never wrote to this record, so nothing else ever clears it. A reader of
+    `public_status()` (`ctrader/status`) that does not also check
+    `broker_kind` would then act on a stale, no-longer-active selection
+    (e.g. asking it for candles) exactly as if it were still current.
+
+    Best-effort and silent on "nothing to clear": no cTrader connection at
+    all (`LinkError`) or a store that cannot confirm the write right now
+    (`_save_link`'s own `LinkConfigError`) both leave the broker switch
+    itself — the caller's own write — in place; there is no stale selection
+    to lose either way, and a user with no cTrader connection must never
+    see the broker switch fail over a step that doing nothing already
+    satisfies.
+    """
+    try:
+        rec = _read_conn(user_id)
+    except LinkError:
+        return
+    try:
+        if rec.get("selectedCtid") is not None or rec.get("selectedMode") is not None:
+            rec["selectedCtid"] = None
+            rec["selectedMode"] = None
+            _save_link(_k_conn(str(user_id)), rec)
+    except LinkConfigError:
+        pass
+
+
 def verify_selected_mode(user_id, *, lister=None, now=None, refresher=None):
     """Ask the BROKER what the selected account is, right now.
 
