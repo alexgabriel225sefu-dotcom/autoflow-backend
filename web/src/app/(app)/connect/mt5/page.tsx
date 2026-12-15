@@ -373,7 +373,7 @@ export default function ConnectMt5Page() {
               </li>
               <li style={{ marginBottom: ".5rem" }}>
                 Open Market Watch (Ctrl+M) and add the instruments you want to trade.
-                Attach <strong>ApexBridge 2.21</strong> once to any chart.
+                Attach <strong>ApexBridge {data?.expectedEaVersion ?? "2.23.1"}</strong> once to any chart.
                 Set the EA timeframe to match your strategy (M5 by default). Paste the bridge secret from Step 1 into
                 the EA&rsquo;s <code className="mono">Secret</code> input.
               </li>
