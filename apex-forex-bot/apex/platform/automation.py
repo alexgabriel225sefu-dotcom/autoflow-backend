@@ -243,6 +243,30 @@ def _truthful_state(user_id, rec):
     return RUNNING, None
 
 
+def is_actually_running(user_id):
+    """True only when a loop is both marked RUNNING and truly alive.
+
+    Deliberately narrower than `status()`'s own `_truthful_state`: that
+    also downgrades RUNNING to BLOCKED for a licence that is not active,
+    which is right for what a browser shows, but wrong for the one thing
+    this function exists to answer — is there a live run whose broker it
+    would be unsafe to swap out from under it? A loop that is genuinely
+    still ticking is still a run worth protecting whether or not a licence
+    happens to be active at this exact moment; licence state is checked on
+    its own terms wherever that is the actual question.
+
+    The part this DOES need from `_truthful_state`'s reasoning: never read
+    `_read(user_id)["state"]` on its own. That field is what the client
+    last asked for, not what is actually happening — a container restart
+    (or any other way the in-process loop dies without an explicit stop())
+    leaves it RUNNING forever. Found in mt5_link.py's
+    connect()/activate()/disconnect(), which used to read exactly that raw
+    stored state and so refused to let a client switch to MT5 even once
+    their automation was not really running at all.
+    """
+    return _read(user_id).get("state") == RUNNING and _loop_alive(user_id)
+
+
 def status(user_id, *, weekend_reader=None):
     """Safe to hand a browser. Carries no token and no broker credential."""
     rec = _read(user_id)

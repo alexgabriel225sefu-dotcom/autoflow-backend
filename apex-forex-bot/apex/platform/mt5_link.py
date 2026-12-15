@@ -50,6 +50,44 @@ class ActivationRefused(Exception):
         super().__init__(message)
 
 
+def _automation_blocks_mt5_change(user_id):
+    """True only when swapping broker would disrupt a run that can still
+    do something through the account it currently trades.
+
+    Two ways the raw stored "RUNNING" flag used to lie, both fixed here:
+
+    1. A stored RUNNING whose loop died (a container restart, a crash) —
+       see `automation.is_actually_running`, which this defers to for that
+       half.
+    2. A loop that is genuinely still ticking, but through a cTrader
+       connection that is itself disconnected. Every tick already fails to
+       reach a broker — there is no live cTrader account left to protect
+       by refusing the switch. Only cTrader-broker loops get this extra
+       check: once `broker_kind` is already "mt5", whether the EA's own
+       link is up or down is activate()'s and connect()'s own business,
+       not this one's — a dead EA sync is not a reason to let a second
+       secret or activation through while a genuine MT5 run is in flight.
+
+    Before this, a client whose cTrader connection had failed or been
+    disconnected — exactly when they most need to switch to MT5 — was told
+    forever to "stop automation first", with no automation left to stop.
+    """
+    from apex.platform import automation as _auto
+    if not _auto.is_actually_running(user_id):
+        return False
+    if broker_kind(user_id) != "ctrader":
+        return True
+    from apex.platform import ctrader_link as _ctrader_link
+    try:
+        connected = bool(_ctrader_link.public_status(user_id).get("connected"))
+    except Exception:                                        # noqa: BLE001
+        # Cannot confirm either way — the conservative answer is the one
+        # that still protects a run that may well be live, not the one
+        # that lets the switch through.
+        return True
+    return connected
+
+
 @mt5_transition.serialized(ConnectRefused)
 def connect(user_id: str) -> dict:
     """Issue a fresh bridge secret. Linking is NOT the same as making MT5
@@ -64,9 +102,8 @@ def connect(user_id: str) -> dict:
     queue. A successful rotation requires reactivation on the new login.
     """
     from apex.brokers import mt5_bridge
-    from apex.platform import automation as _auto
     user_id = str(user_id)
-    if _auto._read(user_id).get("state") == _auto.RUNNING:
+    if _automation_blocks_mt5_change(user_id):
         raise ConnectRefused(
             "AUTOMATION_RUNNING",
             "stop automation before generating a new MT5 bridge secret")
@@ -104,13 +141,12 @@ def activate(user_id: str) -> dict:
        deployment activates.
     """
     from apex.brokers import mt5_bridge
-    from apex.platform import automation as _auto
     user_id = str(user_id)
     rec = user_store.load(user_id)
     if not rec.get("mt5_bridge_secret"):
         raise ActivationRefused(
             "NOT_LINKED", "connect MT5 before activating it")
-    if _auto._read(user_id).get("state") == _auto.RUNNING:
+    if _automation_blocks_mt5_change(user_id):
         raise ActivationRefused(
             "AUTOMATION_RUNNING",
             "stop automation before switching which broker it trades "
@@ -233,9 +269,8 @@ def disconnect(user_id: str) -> None:
     the one direction it left open. Found in Codex's review of this PR.
     """
     from apex.brokers import mt5_bridge
-    from apex.platform import automation as _auto
     user_id = str(user_id)
-    if _auto._read(user_id).get("state") == _auto.RUNNING:
+    if _automation_blocks_mt5_change(user_id):
         raise DisconnectRefused(
             "AUTOMATION_RUNNING",
             "stop automation before disconnecting the broker it is trading "
@@ -277,9 +312,14 @@ def disconnect(user_id: str) -> None:
 
 
 def _require_stopped(user_id, refusal):
-    from apex import ownership, user_loop
+    from apex import ownership
 
-    if (user_store.load(user_id).get("active") or user_loop.is_running(user_id)
+    # `_automation_blocks_mt5_change` already covers the loop's own
+    # alive/dead state (and, for a cTrader-broker loop, whether cTrader
+    # itself is still connected) — this adds only the one thing it does
+    # not: a lease another container still holds, which is a fact about
+    # ownership, not about whether a run is doing anything useful.
+    if (_automation_blocks_mt5_change(user_id)
             or ownership.lease_state(user_id) != ownership.LEASE_FREE):
         raise refusal("AUTOMATION_RUNNING", "wait for automation to stop before changing MT5")
 
@@ -297,7 +337,6 @@ def public_status(user_id: str) -> dict:
     but your VPS/EA is down" from "never linked" from "working right now".
     """
     from apex.brokers import mt5_bridge
-    from apex.platform import automation as _auto
     user_id = str(user_id)
     rec = user_store.load(user_id)
     linked = bool(rec.get("mt5_bridge_secret"))
@@ -320,7 +359,7 @@ def public_status(user_id: str) -> dict:
         for cmd in queue or ()
     )
     mode = mt5_bridge.account_mode(user_id)
-    automation_running = _auto._read(user_id).get("state") == _auto.RUNNING
+    automation_running = _automation_blocks_mt5_change(user_id)
     is_current = broker_kind(user_id) == "mt5"
     # The ACTIVE binding's own login/server once MT5 is the active broker
     # (committed at activate() time, and what every page that shows "which

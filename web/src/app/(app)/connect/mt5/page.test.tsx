@@ -64,7 +64,7 @@ describe("not linked yet", () => {
     await mount();
     fireEvent.click(await screen.findByRole("button", { name: /generate bridge secret/i }));
     expect(await screen.findByText("s3cr3t-abc")).toBeTruthy();
-    expect(screen.getByText("ApexBridge 2.21")).toBeTruthy();
+    expect(screen.getByText("ApexBridge 2.23.1")).toBeTruthy();
     expect(screen.getByText(/open market watch/i).textContent).toContain("once to any chart");
     expect(screen.getByText(/shown only once/i)).toBeTruthy();
     expect(screen.getByRole("button", { name: /regenerate/i })).toBeTruthy();

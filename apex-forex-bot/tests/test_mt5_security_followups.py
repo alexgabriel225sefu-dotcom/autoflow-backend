@@ -102,6 +102,7 @@ store = MemStore()
 store.install()
 
 from apex import user_store as us                        # noqa: E402
+from apex import user_loop as _ul                         # noqa: E402
 from apex.platform import mt5_link as _mt5link            # noqa: E402
 from apex.platform import automation as _auto             # noqa: E402
 from apex.brokers import mt5_bridge as mb                  # noqa: E402
@@ -166,6 +167,9 @@ try:
     _mt5link.activate(USER_RUNNING)
     _auto._write(USER_RUNNING, {
         "state": _auto.RUNNING, "ruleDocId": "r1", "mode": "demo"})
+    # The gate now asks whether the loop is genuinely alive, not just
+    # whether the record says RUNNING — see mt5_link._automation_blocks_mt5_change.
+    _ul._loops[str(USER_RUNNING)] = {"running": True}
     try:
         _mt5link.connect(USER_RUNNING)
         check("connect() raised while automation RUNNING", False,
@@ -179,6 +183,7 @@ try:
     print("\n[5] once automation is stopped, regenerating works again")
     _auto._write(USER_RUNNING, {
         "state": _auto.STOPPED, "ruleDocId": "r1", "mode": "demo"})
+    _ul._loops.pop(str(USER_RUNNING), None)
     new_secret = _mt5link.connect(USER_RUNNING)["secret"]
     check("connect() succeeds once automation is stopped",
           new_secret != first_secret)
