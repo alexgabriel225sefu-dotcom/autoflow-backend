@@ -888,7 +888,14 @@ def start(user_id, rule_doc_id, *, starter=None, now=None,
     rec = _read(user_id)
     if rec.get("state") == STOPPING:
         raise AutomationRefused("STOPPED_MEANWHILE", "automation is still stopping")
-    if (rec.get("state") == RUNNING and rec.get("ruleDocId") == rule_doc_id
+    # Both guards below ask `is_actually_running`, not the raw stored state.
+    # The stored state alone can go stale forever: once the loop dies without
+    # an explicit stop() (a container restart, a crash) the record still says
+    # RUNNING, and a raw check would refuse every later Start with a stale
+    # ALREADY_RUNNING that nothing the client does can clear — the record
+    # display already calls this loop dead (`loopActive: false`), so the gate
+    # that blocks Start must agree with what the client is shown.
+    if (is_actually_running(user_id) and rec.get("ruleDocId") == rule_doc_id
             and not revive):
         # Idempotent on purpose: a double-tapped button, a retried request or
         # a second browser tab must not produce a second loop against one
@@ -901,7 +908,7 @@ def start(user_id, rule_doc_id, *, starter=None, now=None,
         # client exactly as stuck as the bug it is there to fix. Only this
         # guard is skipped; every check below still runs.
         return dict(status(user_id), started=False, alreadyRunning=True)
-    if rec.get("state") == RUNNING and not revive:
+    if is_actually_running(user_id) and not revive:
         # The SECOND idempotency guard, and it needs the same exemption as the
         # first. It catches starting a DIFFERENT rule while one runs, which is
         # a real refusal for a client — and it caught `supervise` too, so the
