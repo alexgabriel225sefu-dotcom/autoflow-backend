@@ -794,6 +794,17 @@ describe("dashboard — the Emergency control is demo-only and opens two separat
     expect(screen.queryByRole("button", { name: /Stop and close positions/ })).toBeNull();
   });
 
+  it("shows why MT5 cannot open new trades", async () => {
+    routes["mt5/status"] = { ok: true, data: {
+      status: "ok", provider: "mt5", linked: true, connected: true,
+      lastSyncAgoSec: 4, mode: "demo", isCurrentBroker: true, canActivate: false,
+      eaTimeframeMinutes: 15, login: "12345", server: "Demo-Server",
+      openBlockReason: "Update ApexBridge to v2.24. New trades are paused.",
+    } };
+    await renderDash();
+    expect(await screen.findByText(/Update ApexBridge to v2\.24/)).toBeTruthy();
+  });
+
   it("with MT5 active, Stop and close positions sends MT5's own sentinel "
      + "ctid, never the stale cTrader selection", async () => {
     routes["mt5/status"] = { ok: true, data: {

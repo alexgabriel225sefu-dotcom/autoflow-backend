@@ -451,6 +451,9 @@ export type Mt5Status = {
   lastSyncAt?: number | null;
   eaVersion?: string | null;
   expectedEaVersion?: string;
+  /** Why no new trade may open (outdated EA, broker time zone not confirmed),
+   *  or null. Closing and changing stops still work. */
+  openBlockReason?: string | null;
   needsReconciliation?: boolean;
   accountMismatch?: boolean;
   status: string;

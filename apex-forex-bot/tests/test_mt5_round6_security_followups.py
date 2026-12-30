@@ -148,6 +148,8 @@ from apex import user_store as us                       # noqa: E402
 from apex import ledger                                  # noqa: E402
 from apex.platform import mt5_link as _mt5link           # noqa: E402
 from apex.brokers import mt5_bridge as mb                # noqa: E402
+from mt5_clock import confirmed
+confirmed(mb)
 
 EA_SRC = (Path(ROOT) / "mt5" / "ApexBridge.mq5").read_text()
 
@@ -346,7 +348,7 @@ try:
           "StringFind(name, GV_PREFIX) != 0 && StringFind(name, GV_TOMBSTONE) != 0"
           in EA_SRC)
     check("EA reports v2.16 — round 6 is logic-only",
-          '#property version   "2.23.1"' in EA_SRC)
+          '#property version   "2.24"' in EA_SRC)
 
 finally:
     store.restore()

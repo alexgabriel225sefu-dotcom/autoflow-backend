@@ -10,6 +10,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apex import config, user_store
 from apex.brokers import mt5_bridge as bridge
+from mt5_clock import confirmed
+confirmed(bridge)
 from apex.platform import broker_read
 
 fx = "WATCH=EURUSD.a|1.1|1.2|100000|0.01|0.01|50|5|4\n"

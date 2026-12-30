@@ -8,10 +8,16 @@ was removed at the owner's instruction. The streak is still counted; it just
 no longer stops or shrinks anything. See `should_stop`.
 """
 import time
-from datetime import date
+from datetime import datetime, timezone
 
 _sessions = {}  # user_id → per-user session dict (thread-safe: each user has its own)
 _symbol_sessions = {}  # (user_id, symbol) → per-symbol loss-streak dict
+
+
+def _trading_day():
+    """The trading day is the UTC date: not the server's zone, not the broker's."""
+    return datetime.now(timezone.utc).date().isoformat()
+
 
 def _default_session():
     return {
@@ -20,7 +26,7 @@ def _default_session():
         "dailyTrades": 0,
         "dailyPnL": 0.0,
         "dailyPnLPct": 0.0,
-        "lastResetDay": date.today().isoformat(),
+        "lastResetDay": _trading_day(),
         "peakBalance": None,
         "totalTrades": 0,
         "lastLossAt": 0.0,
@@ -153,7 +159,7 @@ def _roll_day(s, user_id):
     several of its call sites in the tick loop run BEFORE should_stop() — a
     trade that closes early in the first tick after a restart would otherwise
     increment and persist YESTERDAY's stale count instead of today's."""
-    today = date.today().isoformat()
+    today = _trading_day()
     if s["lastResetDay"] != today:
         s["dailyTrades"] = 0
         s["dailyPnL"] = 0.0

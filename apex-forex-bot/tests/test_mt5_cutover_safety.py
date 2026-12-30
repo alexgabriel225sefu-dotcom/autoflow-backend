@@ -15,6 +15,8 @@ os.environ.setdefault("CTRADER_OAUTH_SIGNING_SECRET", "test-oauth-signing-secret
 
 from apex import user_store
 from apex.brokers import mt5_bridge as bridge
+from mt5_clock import confirmed
+confirmed(bridge)
 from apex.platform import automation, mt5_link, mt5_transition
 import platform_server
 
@@ -137,7 +139,7 @@ assert status == 400 and body.startswith("ERR=upgrade_required") and "v2.16" in 
 assert "CMD=" not in body and bridge._load_durable_queue(uid, "")[0] == []
 
 ea = (Path(__file__).resolve().parents[1] / "mt5" / "ApexBridge.mq5").read_text()
-assert '#property version   "2.23.1"' in ea
+assert '#property version   "2.24"' in ea
 assert ea.count("if(!IsCommandAccount(login, server))") == 3
 assert "ACCOUNT_TRADE_MODE_DEMO &&" in ea
 assert "trade.PositionClose(ticket)" in ea

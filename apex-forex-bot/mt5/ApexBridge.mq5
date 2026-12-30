@@ -125,7 +125,11 @@
 // journal says WHY no candle data reaches the server, instead of nothing.
 // It also now kicks a history download for a non-synchronized symbol
 // (SymbolSelect + a 1-bar CopyRates) instead of only waiting for one.
-#property version   "2.23.1"
+// v2.24 adds UTC_OFFSET= (broker clock minus UTC, in seconds). BAR= and DEAL=
+// times stay on the broker's clock; the server converts them. Without this
+// line the server opens no new trades. The offset is printed to the Experts log.
+// NEWS= minutes are now measured from TimeTradeServer(), not the last tick.
+#property version   "2.24"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -358,6 +362,18 @@ bool Watched(string name)
           SymbolInfoInteger(name, SYMBOL_TRADE_MODE) != SYMBOL_TRADE_MODE_DISABLED;
 }
 
+// One line at the start and one per real change (daylight saving). The two
+// clocks are read a moment apart, so ignore differences under a minute.
+long g_loggedOffset = LONG_MAX;
+
+void LogUtcOffset(long offset)
+{
+   if(g_loggedOffset != LONG_MAX && MathAbs(offset - g_loggedOffset) < 60) return;
+   g_loggedOffset = offset;
+   Print("ApexBridge: broker time is UTC", (offset < 0 ? "-" : "+"),
+         DoubleToString(MathAbs(offset) / 3600.0, 2), "h (", offset, "s)");
+}
+
 ulong nextAttempt = 0;
 int retryDelay = 0;
 string recovery = "";
@@ -399,7 +415,11 @@ void OnTimer()
    retryDelay = (int)MathMin(60, MathMax(2, retryDelay * 2));
    nextAttempt = GetTickCount64() + (ulong)retryDelay * 1000;
    string body = "SECRET=" + Secret + "\n";
-   body += "EA_VERSION=2.23.1\nBROKER_TIME=" + (string)(long)TimeTradeServer() + "\n";
+   long brokerTime = (long)TimeTradeServer();
+   long utcOffset = brokerTime - (long)TimeGMT();
+   LogUtcOffset(utcOffset);
+   body += "EA_VERSION=2.24\nBROKER_TIME=" + (string)brokerTime + "\n";
+   body += "UTC_OFFSET=" + (string)utcOffset + "\n";
    body += recovery;
    body += "INSTALL=" + g_installId + "\n";
    body += "SESSION=" + g_sessionId + "\n";
@@ -884,7 +904,7 @@ string BuildDealHistory()
 string BuildNewsEvents()
 {
    // The backend filters the account calendar by each requested pair.
-   datetime now  = TimeCurrent();
+   datetime now  = TimeTradeServer();
    datetime from = now - NewsWindowHours * 3600;
    datetime to   = now + NewsWindowHours * 3600;
 

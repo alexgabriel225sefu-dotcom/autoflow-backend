@@ -47,6 +47,8 @@ from apex import config as cfg          # noqa: E402
 from apex import user_store             # noqa: E402
 from apex.platform import store as _store  # noqa: E402
 from apex.brokers import mt5_bridge as mb   # noqa: E402
+from mt5_clock import confirmed
+confirmed(mb)
 
 cfg.PAPER_TRADING = False
 assert user_store._USE_REDIS is False, (

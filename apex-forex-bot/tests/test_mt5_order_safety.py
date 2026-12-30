@@ -8,6 +8,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from apex import config, user_loop, user_store
 from apex.brokers import mt5_bridge as bridge
+from mt5_clock import confirmed
+confirmed(bridge)
 from apex.platform import automation, emergency
 
 

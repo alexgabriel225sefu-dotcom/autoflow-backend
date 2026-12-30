@@ -2,7 +2,7 @@
 import os
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from apex import user_store, indicators, ai, strategies, forex, news, market
 from apex import access, sentinel, institutional, cot, ledger
 from apex import automation, gates, ownership, news_alerts, regime_gate
@@ -1964,6 +1964,33 @@ def _manage_trailing(broker, cfg, pos, symbol, price, initial_risk=None,
     return None
 
 
+def _bar_id(candle):
+    """A bar's stable identity, never a time to compare with the clock.
+
+    MT5 keeps the broker's raw stamp here: its UTC `time` is None until the
+    offset is confirmed, and an identity that moved with the offset would let
+    one signal be sent twice.
+    """
+    raw = (candle or {}).get("brokerTime")
+    return raw if raw is not None else (candle or {}).get("time")
+
+
+def _bar_label(candle):
+    """The bar's open time for a log line, saying which clock it is on."""
+    utc = (candle or {}).get("time")
+    stamp = utc if utc is not None else _bar_id(candle)
+    if stamp is None:
+        return "unknown"
+    return (datetime.fromtimestamp(stamp, timezone.utc).strftime("%m-%d %H:%M")
+            + ("UTC" if utc is not None else " broker time"))
+
+
+def _open_block(broker):
+    """Why this broker cannot take a new entry right now, or None."""
+    ask = getattr(broker, "open_block_reason", None)
+    return ask() if callable(ask) else None
+
+
 def _mt5_signal_id(timeframe, symbol, action, bar):
     if bar is None or not str(bar).strip():
         raise RuntimeError("MT5 signal has no stable bar identity")
@@ -2146,7 +2173,7 @@ def _loop(user_id, alert_fn, gen=None):
     # Closes since the last known win whose result could not be read. They are
     # counted as possible losses by the brake, never as zero.
     unread_closes = _stored_unread or 0
-    streak_unreadable_day = (datetime.now().strftime("%Y-%m-%d")
+    streak_unreadable_day = (datetime.now(timezone.utc).strftime("%Y-%m-%d")
                              if _stored_streak is None or _stored_unread is None
                              else None)
     brake_alerted = {}  # day -> True once the client was told (fallback when there is no shared store)
@@ -2176,8 +2203,8 @@ def _loop(user_id, alert_fn, gen=None):
         # last close of any kind: the newest of the two is when it last moved.
         anchor = max(last_loss_at if loss_streak else 0,
                      last_close_at if unread_closes else 0)
-        day = datetime.fromtimestamp(anchor).strftime("%Y-%m-%d")
-        if day == datetime.now().strftime("%Y-%m-%d"):
+        day = datetime.fromtimestamp(anchor, timezone.utc).strftime("%Y-%m-%d")
+        if day == datetime.now(timezone.utc).strftime("%Y-%m-%d"):
             return False
         print(f"[UserLoop:{user_id}] loss streak of {loss_streak}"
               f"{f' (+{unread_closes} unread)' if unread_closes else ''} was from "
@@ -2447,7 +2474,7 @@ def _loop(user_id, alert_fn, gen=None):
                           "grossPnl": gross_pnl, "costUsd": cost_usd,
                           "balance": round(paper_balance, 2),
                           "openedAt": _snap.get("openedAt"),
-                          "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                          "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
                           "reasoning": reasoning, "closeReason": "BROKER_CLOSE"}
                 # _snap is the persisted open-position snapshot, which carries
                 # the entry decision fields — so a trade closed during a
@@ -2591,7 +2618,7 @@ def _loop(user_id, alert_fn, gen=None):
         same primitive the order ledger uses. The dict stays as the fallback
         for when there is no Redis configured.
         """
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         if dash.get("skipsDay") != today:
             # Day rolled over. Send yesterday's recap BEFORE the counters are
             # cleared — a summary is only worth sending while the day it
@@ -2607,7 +2634,7 @@ def _loop(user_id, alert_fn, gen=None):
                     print(f"[UserLoop:{user_id}] daily summary failed: {e}")
         dash["skipsToday"] = dash.get("skipsToday", 0) + 1
         lst = dash.setdefault("skips", [])
-        lst.insert(0, {"time": datetime.now().strftime("%H:%M"), "reason": str(reason)[:120]})
+        lst.insert(0, {"time": datetime.now(timezone.utc).strftime("%H:%M"), "reason": str(reason)[:120]})
         del lst[30:]
 
         # The dashboard copy above is in memory, last thirty, and carries no
@@ -2855,7 +2882,7 @@ def _loop(user_id, alert_fn, gen=None):
                         paper_balance = float(_bal_after)
                     elif est_pnl is not None:
                         paper_balance += float(est_pnl)
-                    now2 = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    now2 = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
                     rec = {"action": "CLOSE", "symbol": det.get("symbol", cs),
                            "entryPrice": det.get("entry"), "price": xp,
                            # Direction, from the position we recorded when it
@@ -3079,7 +3106,7 @@ def _loop(user_id, alert_fn, gen=None):
 
             tick += 1
             price = candles[-1]["close"]
-            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
             dash["currentPrice"] = price
             dash["lastTick"] = now_str
             dash["lastTickTs"] = time.time()  # epoch — status shows "Xm ago", timezone-proof
@@ -3090,11 +3117,11 @@ def _loop(user_id, alert_fn, gen=None):
             # A frozen feed never produces a signal, so
             # the bot would sit silent forever. Detect it, mark the symbol so
             # Auto-Pilot rotates to a live one, and tell the user once.
-            _bt = candles[-1]["time"]
+            _bt = _bar_id(candles[-1])
             # Diagnostic: shows whether the newest candle advances (fresh feed)
             # or repeats (frozen feed) — visible in the host logs.
             print(f"[UserLoop:{user_id}] tick {tick} {symbol} px={price} "
-                  f"newest_bar={datetime.utcfromtimestamp(_bt).strftime('%m-%d %H:%M')}UTC "
+                  f"newest_bar={_bar_label(candles[-1])} "
                   f"bars={len(candles)}")
             _bs = bar_seen.get(_nrm(symbol))
             if _bs and _bs[0] == _bt:
@@ -4302,7 +4329,7 @@ def _loop(user_id, alert_fn, gen=None):
                         "price": price, "atr": (ind or {}).get("atr"),
                         "spread_pips": _recent_spread(),
                         "regime": (regime or {}).get("regime"),
-                        "bar_time": candles[-1].get("time") if candles else None,
+                        "bar_time": _bar_id(candles[-1]) if candles else None,
                         "expires_at": time.time() + max(
                             60, sentinel.default_ttl(cfg.TIMEFRAME)),
                     }
@@ -4369,7 +4396,7 @@ def _loop(user_id, alert_fn, gen=None):
             # night is a handful of lines, not one per tick.
             if action == "HOLD" and getattr(cfg, "EXACT_RULE", False) and candles:
                 try:
-                    _hb = candles[-1].get("time")
+                    _hb = _bar_id(candles[-1])
                     if hold_logged.get(_nrm(symbol)) != _hb:
                         hold_logged[_nrm(symbol)] = _hb
                         _hr = (signal.get("reasoning") or signal.get("reason")
@@ -4377,9 +4404,9 @@ def _loop(user_id, alert_fn, gen=None):
                         from apex.platform import signals as _psig
                         _psig.record_hold(
                             user_id, symbol=symbol, reason=_hr, price=price,
-                            bar_time=_hb, regime=(regime or {}).get("regime"))
+                            bar_time=candles[-1].get("time"), regime=(regime or {}).get("regime"))
                         print(f"[UserLoop:{user_id}] HOLD {symbol}: {str(_hr)[:160]} "
-                              f"(bar {datetime.utcfromtimestamp(_hb).strftime('%m-%d %H:%M')}UTC)")
+                              f"(bar {_bar_label(candles[-1])})")
                 except Exception as _e:
                     print(f"[UserLoop:{user_id}] hold record failed: {_e}")
 
@@ -4484,6 +4511,19 @@ def _loop(user_id, alert_fn, gen=None):
             # Real entry quality control lives in the EV gate below, which
             # scores on a measured probability instead of an indicator count.
             entry_ok = action in ("BUY", "SELL") and not open_pos and confidence >= cfg.MIN_CONFIDENCE
+            # Only the entry is refused: closes and stop changes run elsewhere.
+            _blocked = _open_block(broker) if entry_ok else None
+            if _blocked:
+                entry_ok = False
+                _skip(_blocked)
+                # The client's own journal too, once per bar like a HOLD.
+                if hold_logged.get(_nrm(symbol)) != _bar_id(candles[-1]):
+                    hold_logged[_nrm(symbol)] = _bar_id(candles[-1])
+                    from apex.platform import signals as _psig
+                    _psig.record_hold(
+                        user_id, symbol=symbol, reason=_blocked, price=price,
+                        bar_time=candles[-1].get("time"),
+                        regime=(regime or {}).get("regime"))
             # Signal TTL: if analysis took too long the market moved on. The AI
             # confirmation itself takes 2-8s when it runs (only on BUY/SELL
             # candidates) — a 5s TTL made a successful-but-slow AI confirm
@@ -4609,11 +4649,11 @@ def _loop(user_id, alert_fn, gen=None):
                 _lb = loss_brake.decide(
                     loss_streak, unread_closes,
                     unreadable=(streak_unreadable_day
-                                == datetime.now().strftime("%Y-%m-%d")))
+                                == datetime.now(timezone.utc).strftime("%Y-%m-%d")))
                 if _lb["block"]:
                     entry_ok = False
                     _skip(_lb["reason"], alert=False)
-                    _brake_day = datetime.now().strftime("%Y-%m-%d")
+                    _brake_day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
                     if alert_fn and not brake_alerted.get(_brake_day):
                         # One message a day. The shared claim survives a restart
                         # or a second instance; the dict covers no shared store.
@@ -4636,7 +4676,7 @@ def _loop(user_id, alert_fn, gen=None):
             # on purpose. This leaves the rule alone and only stops it from
             # trading one bar's signal more than once.
             if entry_ok and _exact_rule and candles:
-                _eb = candles[-1].get("time")
+                _eb = _bar_id(candles[-1])
                 if _eb is not None and entered_bar.get(_nrm(symbol)) == _eb:
                     entry_ok = False
                     _skip("already entered on this bar: one entry per signal bar",
@@ -5294,7 +5334,7 @@ def _loop(user_id, alert_fn, gen=None):
                             # Marked when the order is attempted, not when it
                             # fills: a rejected or ambiguous submit must not be
                             # retried on the same bar either.
-                            entered_bar[_nrm(symbol)] = candles[-1].get("time")
+                            entered_bar[_nrm(symbol)] = _bar_id(candles[-1])
                         try:
                             from apex import control as _ctl
                             _ctl.event("order", f"{action} {symbol} units={units} @~{price} "
@@ -5403,7 +5443,7 @@ def _loop(user_id, alert_fn, gen=None):
                                         "pending": True}) is False and _is_live_cfg(cfg):
                                     raise _IntentNotRecorded()
                                 if hasattr(broker, "decision_result"):
-                                    bar = candles[-1].get("time") if candles else None
+                                    bar = _bar_id(candles[-1]) if candles else None
                                     _signal_intent = _mt5_signal_id(cfg.TIMEFRAME, symbol, action, bar)
                                 else:
                                     _signal_intent = None
@@ -6267,7 +6307,7 @@ def clear_suggestion(user_id):
 _DEFINITE_REJECTIONS = (
     "insufficient", "not enough", "rejected", "invalid", "not found",
     "no such", "market closed", "not tradeable", "not tradable",
-    "position not open", "forbidden", "unauthor", "denied",
+    "position not open", "new trades are paused", "forbidden", "unauthor", "denied",
 )
 _AMBIGUOUS_MARKERS = (
     "timed out", "timeout", "connection", "reset by peer", "broken pipe",
@@ -6370,6 +6410,9 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
     if hasattr(broker, "decision_result") and intent_id is None:
         return _mt5_intent_error({"broker_kind": "mt5"}, intent_id)
     sym = (symbol or cfg.SYMBOL).upper()
+    blocked = _open_block(broker)
+    if blocked:
+        return {"ok": False, "error": blocked, "side": side, "symbol": sym}
     # Crypto, indices, stocks, ETFs and USD-less FX crosses are all refused,
     # each for a concrete reason — see forex.is_tradeable. Accepting one would
     # not fail loudly: it would size a position in the wrong currency, or trade
@@ -6584,7 +6627,7 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
     _intent = {"side": side, "entryPrice": price, "symbol": sym,
                "units": units, "stopLoss": sl_price, "takeProfit": tp_price,
                "initialStop": sl_price, "entrySpreadPips": spread,
-               "openedAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+               "openedAt": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
                "pending": True}
     if _persist_open_position(user_id, cfg, _intent) is False and _live_acct:
         print(f"[UserLoop:{user_id}] {origin} {side} {sym} refused: the order "
@@ -6663,7 +6706,7 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
             "symbol": sym, "units": units,
             "stopLoss": None, "takeProfit": tp_price, "initialStop": None,
             "entrySpreadPips": spread,
-            "openedAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
+            "openedAt": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")})
         # `force_trade` takes no alert function — Approve and /buy both call
         # it without one — so the sink is resolved the same way a loop's is.
         # For a platform client that reaches the safety notification; for a
@@ -6696,7 +6739,7 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
                            "the broker would not accept a stop-loss, so the "
                            "position was closed again immediately")}
 
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     open_pos = {"side": side, "entryPrice": price, "symbol": sym,
                 "units": units, "stopLoss": sl_price, "takeProfit": tp_price,
                 # Record the original stop so the loop trails this manual trade
@@ -6888,7 +6931,7 @@ def force_close(user_id, origin="manual", emergency=False, *, intent_id=None, mt
                 new_bal = round(broker.get_balance(), 2)
             except Exception:
                 new_bal = round(old_bal + net, 2)
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         result = {"action": "CLOSE", "symbol": sym, "price": price,
                   "entryPrice": open_pos.get("entryPrice"),
                   "grossPnl": round(gross, 2), "costUsd": round(cost_usd, 2),

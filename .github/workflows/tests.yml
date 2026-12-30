@@ -22,6 +22,7 @@ on:
       - claude/arcads-external-api-gExX7
       - claude/arcads-external-api-gexx7-6n4pr9
       - claude/apex4traders-platform-v1
+      - main
   pull_request:
     # Pull requests are matched on their BASE branch, so a claude/issue-* or
     # codex/issue-* branch is checked when its PR targets one of these.
@@ -29,6 +30,7 @@ on:
       - claude/arcads-external-api-gExX7
       - claude/arcads-external-api-gexx7-6n4pr9
       - claude/apex4traders-platform-v1
+      - main
   workflow_dispatch:
 
 permissions:

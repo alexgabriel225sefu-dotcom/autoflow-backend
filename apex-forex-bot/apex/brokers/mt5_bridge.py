@@ -52,6 +52,10 @@ The remaining fields and the legacy single-chart format are below:
     MODE=DEMO|REAL|CONTEST               AccountInfoInteger(ACCOUNT_TRADE_MODE)
     SPEC=contractSize|volMin|volStep|volMax|digits   SymbolInfo* for _Symbol
     TIMEFRAME=5                          minutes per candle the EA samples
+    BROKER_TIME=1718007200               TimeTradeServer(), broker clock
+    UTC_OFFSET=7200                      TimeTradeServer()-TimeGMT(), 2.24+.
+                                          BAR/CANDLE/DEAL times arrive on the
+                                          broker clock and are stored as UTC
     LEVERAGE=100                         AccountInfoInteger(ACCOUNT_LEVERAGE)
     NEWS=currency|impact|minsToEvent;... high-impact-only, ±4h window, from a
                                           2.18+ EA's own CalendarEvent* read —
@@ -142,6 +146,71 @@ UNITS_PER_LOT = 100_000
 # window, even one this server already considered live when it was sent.
 COMMAND_TTL_S = 90
 
+# BAR and DEAL times arrive on the broker's clock. Nothing here may compare them
+# with UTC until the EA (2.24+) has reported the offset between the two.
+EA_CLOCK_VERSION = "2.24"
+_OFFSET_STEP_S = 900           # real offsets are multiples of 15 minutes
+_CLOCK_TOLERANCE_S = 300       # terminal clock drift accepted
+_CLOCK_MESSAGES = {
+    "outdated": f"Update ApexBridge to v{EA_CLOCK_VERSION}. New trades are paused "
+                "until this account reports its time zone.",
+    "invalid": "Sync the clock on the computer running MetaTrader. "
+               "New trades are paused until it matches UTC.",
+    "confirming": "Confirming the broker's time zone. New trades are paused until "
+                  "the next ApexBridge sync.",
+}
+
+
+def _reported_offset(fields, now):
+    """(offset in seconds, issue). The offset is None when it cannot be trusted."""
+    if "UTC_OFFSET" not in fields:
+        return None, "outdated"
+    try:
+        reported, broker_time = int(fields["UTC_OFFSET"]), int(fields["BROKER_TIME"])
+    except (KeyError, ValueError):
+        return None, "invalid"
+    offset = (reported + _OFFSET_STEP_S // 2) // _OFFSET_STEP_S * _OFFSET_STEP_S
+    if (abs(reported - offset) > _CLOCK_TOLERANCE_S
+            or not -12 * 3600 <= offset <= 14 * 3600
+            # A wrong clock on the terminal's computer shows up here.
+            or abs(broker_time - offset - now) > _CLOCK_TOLERANCE_S):
+        return None, "invalid"
+    return offset, None
+
+
+def _clock_state(fields, previous, now):
+    """Accept a new offset only after two consecutive syncs agree on it.
+
+    A changed offset (daylight saving, another broker) withdraws the old one at
+    once: from that moment the old value is known to be wrong.
+    """
+    reported, issue = _reported_offset(fields, now)
+    if reported is not None and reported not in (
+            previous.get("utc_offset"), previous.get("utc_offset_pending")):
+        return {"utc_offset": None, "utc_offset_pending": reported,
+                "clock_issue": "confirming"}
+    return {"utc_offset": reported, "utc_offset_pending": None, "clock_issue": issue}
+
+
+def _open_block_reason(st):
+    if st.get("utc_offset") is not None:
+        return None
+    return _CLOCK_MESSAGES[st.get("clock_issue") or "confirming"]
+
+
+def open_block_reason(user_id):
+    with _lock:
+        return _open_block_reason(_state_for(str(user_id)))
+
+
+def _candle(stamp, offset, **prices):
+    """`time` is UTC, or None while the offset is unknown, so that no reader can
+    judge the bar open or closed. `brokerTime` is the raw stamp: the bar's stable
+    identity, and what broker-clock checks compare."""
+    return {"time": None if offset is None else stamp - offset,
+            "brokerTime": stamp, **prices}
+
+
 _lock = threading.Lock()
 # In-process per-user cache. Market data, the position and deal history are
 # genuinely ephemeral — if the process restarts, the EA's next sync (at most
@@ -191,6 +260,9 @@ def _fresh_user_state() -> dict:
         # 2.10+ EA reports TIMEFRAME=. Used to refuse a timeframe mismatch
         # instead of silently serving the wrong bars as a match.
         "timeframe_min": None,
+        # Broker clock minus UTC in seconds, or None until confirmed. New
+        # entries are refused while it is None. See _clock_state().
+        "utc_offset": None, "utc_offset_pending": None, "clock_issue": None,
         # AccountInfoInteger(ACCOUNT_LEVERAGE) from a 2.12+ EA, or None until
         # it reports one. Account-wide, not per-symbol — MT5 retail accounts
         # cap buying power uniformly across symbols, unlike cTrader's
@@ -1008,7 +1080,7 @@ def _warn_candle_drop(previous, raw, reason, **context):
           (f" ({details})" if details else ""))
 
 
-def _market_watch(records, previous, clock=None, minutes=None):
+def _market_watch(records, previous, clock=None, minutes=None, offset=None):
     """Replace the entire snapshot. Only carry ticket age and recent bar subscriptions."""
     markets, positions, bars = {}, {}, {}
     for key, value in records:
@@ -1071,8 +1143,8 @@ def _market_watch(records, previous, clock=None, minutes=None):
                     # an outcome ("window dropped") before that decision is
                     # actually made.
                     raise _SkippableRecord("invalid candle")
-                bars.setdefault(raw, []).append(dict(time=int(stamp), open=op, high=high,
-                                                     low=low, close=close, volume=volume))
+                bars.setdefault(raw, []).append(_candle(
+                    int(stamp), offset, open=op, high=high, low=low, close=close, volume=volume))
         except InvalidSync:
             raise
         except (_SkippableRecord, ValueError, OverflowError):
@@ -1106,32 +1178,34 @@ def _market_watch(records, previous, clock=None, minutes=None):
             # plausibly live: past max(2*timeframe, 300s) with no new bar,
             # it is stale, and get_candles() should raise its normal "no
             # candle data" error rather than serve data this old forever.
-            prev_candles = prev_markets.get(raw, {}).get("candles", [])
+            # A window converted with another offset is never carried over.
+            prev_candles = (prev_markets.get(raw, {}).get("candles", [])
+                            if previous.get("utc_offset") == offset else [])
             if prev_candles:
                 now_ref = clock if clock is not None else time.time()
                 threshold = max(2 * (minutes * 60 if minutes else 0), 300)
-                kept_age = now_ref - prev_candles[-1]["time"]
+                kept_age = now_ref - prev_candles[-1]["brokerTime"]
                 if kept_age < threshold:
                     market["candles"] = prev_candles
                     kept_symbols += 1
                 else:
                     _warn_candle_drop(previous, raw, "kept window expired (no BAR= for too long)",
                                        kept_age=kept_age, threshold=threshold,
-                                       bars=len(prev_candles), last=prev_candles[-1]["time"])
+                                       bars=len(prev_candles), last=prev_candles[-1]["brokerTime"])
                     market["candles"] = []
             else:
                 market["candles"] = []
             continue
         window = bars[raw]
         # BAR times use broker time, not UTC. Never reuse an earlier window.
-        bad_order = any(a["time"] >= b["time"] for a, b in zip(window, window[1:]))
-        age = (clock - window[-1]["time"]) if clock is not None else None
+        bad_order = any(a["brokerTime"] >= b["brokerTime"] for a, b in zip(window, window[1:]))
+        age = (clock - window[-1]["brokerTime"]) if clock is not None else None
         out_of_window = clock is not None and (not minutes or not 0 <= age < minutes * 60 + 90)
         if bad_order or out_of_window:
             _warn_candle_drop(previous, raw,
                                "non-ascending bar order" if bad_order else
                                "last bar outside [0, timeframe+90s) of BROKER_TIME",
-                               bars=len(window), first=window[0]["time"], last=window[-1]["time"],
+                               bars=len(window), first=window[0]["brokerTime"], last=window[-1]["brokerTime"],
                                broker_time=clock, timeframe_min=minutes, age=age)
             window = []
         market["candles"] = window
@@ -1195,9 +1269,9 @@ def handle_parsed_sync(fields, records):
             p = val.split("|")
             if len(p) >= 6:
                 try:
-                    candles.append({"time": int(float(p[0])), "open": float(p[1]),
-                                    "high": float(p[2]), "low": float(p[3]),
-                                    "close": float(p[4]), "volume": float(p[5])})
+                    candles.append(_candle(int(float(p[0])), None, open=float(p[1]),
+                                           high=float(p[2]), low=float(p[3]),
+                                           close=float(p[4]), volume=float(p[5])))
                 except ValueError:
                     pass
         elif key == "ACK":
@@ -1277,7 +1351,7 @@ def _sync_account(user_id, token, fields, candles, deals, acks, records):
             _check_session(user_id, queue, lease, session, time.time())
         except SessionConflict as exc:
             if (str(exc).startswith("session_reconciliation_required")
-                    and fields.get("EA_VERSION") in ("2.21", "2.22", "2.23", "2.23.1")):
+                    and fields.get("EA_VERSION") in ("2.21", "2.22", "2.23", "2.23.1", "2.24")):
                 ids = [str(c["id"]) for c in queue if _ever_delivered(c)
                        and not _outcome_for(user_id, c["id"])]
                 return 409, f"ERR={exc}\n" + "".join(f"RECOVER={i}\n" for i in ids)
@@ -1293,18 +1367,24 @@ def _sync_account(user_id, token, fields, candles, deals, acks, records):
         if ("MARKET_WATCH" in fields and fields["MARKET_WATCH"] != "1") or (
                 "MARKET_WATCH" not in fields and any(k in ("WATCH", "HOLD", "BAR") for k, _ in records)):
             return 400, "ERR=invalid_market_watch"
+        previous = st if (login, server) == (st.get("login"), st.get("server")) else {}
+        clock_now = _clock_state(fields, previous, time.time())
+        offset = clock_now["utc_offset"]
+        if offset is not None and offset != previous.get("utc_offset"):
+            print(f"[MT5][INFO] user={user_id}: broker time is UTC{offset / 3600:+g}h")
         if "MARKET_WATCH" in fields:
-            previous = st if (login, server) == (st.get("login"), st.get("server")) else {}
             try:
                 clock = int(fields["BROKER_TIME"]) if "BROKER_TIME" in fields else None
                 minutes = int(fields.get("TIMEFRAME", 0))
                 st["timeframe_min"] = minutes or None
-                st["markets"], st["tickets"] = _market_watch(records, previous, clock, minutes)
+                st["markets"], st["tickets"] = _market_watch(
+                    records, previous, clock, minutes, offset)
             except (ValueError, OverflowError):
                 return 400, "ERR=invalid_market_watch"
         else:
             st.pop("markets", None)
             st.pop("tickets", None)
+        st.update(clock_now)
         st["generation"] = generation
         st["session"] = session
         prior_ea_version = st.get("ea_version")
@@ -1371,21 +1451,26 @@ def _sync_account(user_id, token, fields, candles, deals, acks, records):
                 "sl": sl or None, "tp": tp or None, "profit": profit,
                 "first_seen_at": first_seen_at,
             }
-        st["candles"] = candles
+        st["candles"] = [_candle(offset=offset, stamp=c["brokerTime"], **{
+            k: c[k] for k in ("open", "high", "low", "close", "volume")}) for c in candles]
         # Replaced whole, unconditionally — including with an empty list,
         # which honestly means "the EA reported zero closed trades in its
         # window" (or is a v1 EA that never reports any). See
         # _fresh_user_state's comment: there is nothing to merge here, only
         # a most-recent snapshot to hold until the next sync overwrites it.
         rows = []
+        # History stays readable while the offset is being confirmed, or on an
+        # older EA. Those EAs' deals keep the broker's clock, as before.
+        deal_offset = (offset if offset is not None
+                       else clock_now["utc_offset_pending"]) or 0
         for p in deals:
             try:
                 rows.append({
                     "positionId": p[0], "symbol": p[1], "side": p[2],
                     "lots": float(p[3]), "entry": float(p[4]) if p[4] else None,
                     "exit": float(p[5]), "net": float(p[6]),
-                    "openedAt": int(p[7]) if p[7] else None,
-                    "closedAt": int(p[8]),
+                    "openedAt": int(p[7]) - deal_offset if p[7] else None,
+                    "closedAt": int(p[8]) - deal_offset,
                     "swap": float(p[9]), "commission": float(p[10]),
                 })
             except (ValueError, IndexError):
@@ -1457,6 +1542,8 @@ def _sync_account(user_id, token, fields, candles, deals, acks, records):
         raw_symbol_now = fields.get("SYMBOL") or ""
 
         def eligible(cmd):
+            if cmd["line"].split("|")[1] == "OPEN" and _open_block_reason(st):
+                return False
             raw = cmd.get("symbol")
             if "markets" not in st:
                 return not raw or _normalize_symbol(raw) == _normalize_symbol(raw_symbol_now)
@@ -1747,6 +1834,11 @@ class MT5Broker:
 
     def is_connected(self):
         return is_connected(self.user_id)
+
+    def open_block_reason(self):
+        """Why no new trade may open on this account, or None. Closing and
+        changing stops never depend on it."""
+        return open_block_reason(self.user_id)
 
     def _check_symbol(self, instrument):
         return _market(self._state(), instrument)
@@ -2315,6 +2407,9 @@ class MT5Broker:
             else:
                 if self.engine_account and _open_stopped(self.user_id, instrument):
                     raise RuntimeError("STOP_REQUESTED")
+                blocked = _open_block_reason(st)
+                if blocked:
+                    raise RuntimeError(f"MT5_CLOCK_UNVERIFIED: {blocked}")
                 if side not in ("BUY", "SELL") or not all(
                         math.isfinite(float(v)) and float(v) >= 0 for v in (sl or 0, tp or 0)):
                     raise RuntimeError("MT5 invalid order terms")

@@ -89,8 +89,9 @@ def run_once(*, now: float | None = None,
                 seconds = rule_strategy._sentinel.timeframe_seconds(timeframe, default=0)
                 if not seconds:
                     continue
-                boundary = int(now // seconds) * int(seconds)
-                if _seen.get(seen_key) == boundary and _norm(symbol) not in pending:
+                # Timed from the last bar's real close, not from UTC multiples of
+                # the timeframe: a +2h broker's H4 bars close at 02:00, 06:00...
+                if now < _seen.get(seen_key, 0) + seconds and _norm(symbol) not in pending:
                     continue        # nothing new can have closed since the last read
                 read = candle_reader(user_id, symbol=symbol, timeframe=timeframe,
                                      limit=200)
@@ -102,11 +103,9 @@ def run_once(*, now: float | None = None,
                 if not closed or closed[-1].get("time") is None:
                     continue
                 bar_close_time = float(closed[-1]["time"]) + float(seconds)
-                if bar_close_time >= boundary:
-                    # The bar that closed at this boundary is in hand. If the
-                    # broker had not published it yet, the symbol is read again
-                    # on the next cycle instead of waiting for the next bar.
-                    _seen[seen_key] = boundary
+                # If the broker has not published the next bar when it is due,
+                # the symbol is read again on every cycle until it does.
+                _seen[seen_key] = bar_close_time
                 quote = None
                 if _norm(symbol) in pending:
                     candidate = quote_reader(user_id, symbol=symbol)

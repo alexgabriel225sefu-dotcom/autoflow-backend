@@ -324,6 +324,11 @@ export default function Dashboard() {
             {running?.marketMessage ? (
               <p className="notice" role="status">{running.marketMessage}</p>
             ) : null}
+            {mt5Active && mt5Status?.openBlockReason ? (
+              <p className="notice notice-warn" role="alert">
+                {mt5Status.openBlockReason} <Link href="/connect/mt5">Open the MT5 connection</Link>
+              </p>
+            ) : null}
             {running?.blockReason ? (
               <p className="notice notice-warn" role="status">{running.blockReason}</p>
             ) : null}
