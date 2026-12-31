@@ -73,6 +73,8 @@ def run_once(*, now: float | None = None,
             continue
         if not rules:
             continue
+        if _waits_for_reconnect(user_id):
+            continue
         summary["users"] += 1
         # Rule activation is exclusive in the UI. If damaged storage contains
         # more than one active record, follow the same newest-first choice as
@@ -137,6 +139,21 @@ def _run() -> None:
 def _is_platform_account(user_id: str) -> bool:
     from apex.platform import ctrader_link
     return bool(ctrader_link.is_platform_account(user_id))
+
+
+def _waits_for_reconnect(user_id: str) -> bool:
+    """True when every read would be refused until the client reconnects cTrader.
+
+    The refusal is stored on the link, so nothing is asked of the broker and
+    reading resumes on the first cycle after the client reconnects. If this
+    cannot be checked, the read goes ahead and reports its own failure.
+    """
+    from apex.platform import ctrader_link, mt5_link
+    try:
+        return (mt5_link.broker_kind(user_id) != "mt5"
+                and ctrader_link.needs_reconnect(user_id))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _read_candles(user_id: str, *, symbol: str, timeframe: str, limit: int):

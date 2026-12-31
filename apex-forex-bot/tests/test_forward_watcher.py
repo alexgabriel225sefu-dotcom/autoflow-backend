@@ -97,6 +97,33 @@ try:
         active_reader=active, candle_reader=later_candles, quote_reader=quote)
     check("it reads again once the next bar has closed",
           fourth["reads"] == 1 and len(reads) == 1, str(fourth))
+
+    # A rejected cTrader authorisation stays rejected until the client
+    # reconnects, so asking again every 30 seconds only fills the log.
+    from apex.platform import ctrader_link
+    link_key = ctrader_link._k_conn(uid)
+    link = {"userId": uid, "accessToken": "t", "refreshToken": "r",
+            "expiresAt": now * 2, "accounts": [{"ctid": 7, "mode": "demo"}],
+            "selectedCtid": 7, "selectedMode": "demo"}
+
+    def attempts(at):
+        """Real account checks; only the candle read itself is replaced."""
+        reads.clear()
+        forward_watcher.run_once(now=at, user_ids=[uid, "other-user"],
+                                 platform_reader=lambda _uid: True, active_reader=active,
+                                 candle_reader=later_candles, quote_reader=quote)
+        return len(reads)
+
+    ctrader_link._save_link(link_key, link)
+    check("a working connection is read", attempts(now + 7300) == 2)
+    ctrader_link.mark_reconnect_required(uid)
+    check("one that must be reconnected is not, and other users still are",
+          attempts(now + 11000) == 1 and attempts(now + 11030) == 1)
+    user_store.update(uid, {"broker_kind": "mt5"})
+    check("an old cTrader link does not stop an MT5 account", attempts(now + 11060) == 2)
+    user_store.update(uid, {"broker_kind": "ctrader"})
+    ctrader_link._save_link(link_key, link)
+    check("reads resume on the first cycle after reconnecting", attempts(now + 11090) == 2)
 finally:
     user_store._DIR, user_store._USE_REDIS = old_dir, old_redis
 
