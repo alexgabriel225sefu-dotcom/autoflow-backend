@@ -755,6 +755,16 @@ def public_status(user_id):
     }
 
 
+def needs_reconnect(user_id) -> bool:
+    """True when cTrader rejected this client's authorisation and they have
+    not reconnected since. No connection at all is False. Raises on a store
+    it cannot read."""
+    try:
+        return bool(_read_conn(str(user_id)).get("needsReconnect"))
+    except LinkError:
+        return False
+
+
 def mark_reconnect_required(user_id, *, reason=None):
     """Persist one safe reconnect state transition for a broker auth failure.
 
