@@ -9,6 +9,7 @@ from apex import access, sentinel, institutional, cot, ledger
 from apex import automation, gates, ownership, news_alerts, regime_gate
 from apex import strategy_api
 from apex import loss_brake
+from apex.cash_ledger import CashLedger
 # Registering the shipped modules is what makes strategy_api.get() return
 # anything. Without this the registry is empty, every lookup misses, and the
 # loop silently falls back to calling the engine directly -- working, but with
@@ -1640,6 +1641,27 @@ def _shield_account(user_id, cfg):
                                    _gate_binding(cfg)["bound_account"])
 
 
+def _ledger_account(user_id, cfg):
+    """The account a balance belongs to, or None when it cannot be told."""
+    try:
+        return _shield_account(user_id, cfg)
+    except Exception as exc:                                      # noqa: BLE001
+        print(f"[Ledger:{user_id}] account could not be read: {type(exc).__name__}")
+        return None
+
+
+def _settle_cash(ledger_, broker, balance, user_id, start_balance):
+    """Apply what the balance change was. Returns the cash moved, None if unknown."""
+    found = ledger_.reconcile(broker, balance)
+    if found is None:
+        return None
+    for _pid, net in found["partial"]:
+        strategies.record_partial(net, start_balance, user_id=user_id)
+    if found["cash"]:
+        strategies.rescale_peak(balance - found["cash"], balance, user_id=user_id)
+    return found["cash"]
+
+
 def _gate_binding(cfg):
     """What `gates.authorize_order`'s bound_account/bound_env/bound_paper
     should say for the broker THIS cfg is actually bound to.
@@ -2204,6 +2226,8 @@ def _loop(user_id, alert_fn, gen=None):
     if not forex.is_tradeable(symbol):
         symbol = watchlist[0] if watchlist else "EUR_USD"
     paper_balance = cfg.PAPER_BALANCE
+    _cash = CashLedger(user_id, None if cfg.PAPER_TRADING else _ledger_account(user_id, cfg))
+    _base_settled = True    # False: startBalance already holds cash not yet explained
     # REAL mode: the stored seed goes stale the moment a trade closes — read
     # the broker's actual balance BEFORE the first status can be asked for,
     # and persist it so any future restart seeds correctly too.
@@ -2215,9 +2239,12 @@ def _loop(user_id, alert_fn, gen=None):
             # withdrawal and the drawdown peak has to follow it. (A position
             # that closed during the outage is the other case, and the restart
             # recovery below journals that as a real trade instead.)
+            _known = _cash.known
+            _base_settled = _settle_cash(_cash, broker, paper_balance, user_id,
+                                         paper_balance) is not None
             _prev_seed = float(cfg.PAPER_BALANCE or 0)
             _flat_when_down = not (user.get("open_position_snapshot") or {}).get("symbol")
-            if _prev_seed and _flat_when_down and abs(paper_balance - _prev_seed) >= 0.01:
+            if not _known and _prev_seed and _flat_when_down and abs(paper_balance - _prev_seed) >= 0.01:
                 strategies.rescale_peak(_prev_seed, paper_balance, user_id=user_id)
             user_store.update(user_id, {"paper_balance": round(paper_balance, 2)})
         except Exception as e:
@@ -2507,7 +2534,7 @@ def _loop(user_id, alert_fn, gen=None):
                 _pos_id = _snap.get("positionId")
                 if _pos_id:
                     try:
-                        _deal = broker.get_closed_deal_pnl(_pos_id)
+                        _deal = _cash.closed_deal(broker, _pos_id)
                     except Exception as e:
                         print(f"[UserLoop:{user_id}] closed-deal lookup failed: {e}")
                 if _deal is not None:
@@ -2540,6 +2567,7 @@ def _loop(user_id, alert_fn, gen=None):
                                  if net is not None else
                                  "closed at the broker during a restart — exact P&L "
                                  "couldn't be verified safely, check cTrader history")
+                net, _uncounted = _cash.split(_pos_id, net, _deal is not None)
                 result = {"action": "BROKER_CLOSE", "symbol": _snap["symbol"],
                           "side": _snap.get("side", ""), "price": exit_price,
                           "entryPrice": _snap.get("entryPrice"), "netPnl": net,
@@ -2572,7 +2600,7 @@ def _loop(user_id, alert_fn, gen=None):
                     last_close_at = time.time()
                     _persist_risk_state()
                     if net is not None:
-                        strategies.record_trade(net > 0, net, dash.get("startBalance") or paper_balance,
+                        strategies.record_trade(net > 0, _uncounted, dash.get("startBalance") or paper_balance,
                                                 user_id=user_id, symbol=_snap["symbol"])
                     if alert_fn:
                         alert_fn(user_id, result)
@@ -2908,7 +2936,7 @@ def _loop(user_id, alert_fn, gen=None):
                     _deal = None
                     if det.get("positionId"):
                         try:
-                            _deal = broker.get_closed_deal_pnl(det["positionId"])
+                            _deal = _cash.closed_deal(broker, det["positionId"])
                         except Exception as e:
                             print(f"[UserLoop:{user_id}] closed-deal lookup failed: {e}")
                     est_pnl = None
@@ -2942,6 +2970,8 @@ def _loop(user_id, alert_fn, gen=None):
                                     xp = None
                         except Exception:
                             est_pnl = None
+                    est_pnl, _uncounted = _cash.split(
+                        det.get("positionId"), est_pnl, _deal is not None)
                     # cTrader's own balance after this close. Every OTHER close
                     # path does `paper_balance += net` before journalling; this
                     # one never did, so each broker-closed trade was filed with
@@ -2953,7 +2983,7 @@ def _loop(user_id, alert_fn, gen=None):
                     if _bal_after is not None:
                         paper_balance = float(_bal_after)
                     elif est_pnl is not None:
-                        paper_balance += float(est_pnl)
+                        paper_balance += float(_uncounted)
                     now2 = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
                     rec = {"action": "CLOSE", "symbol": det.get("symbol", cs),
                            "entryPrice": det.get("entry"), "price": xp,
@@ -2993,7 +3023,7 @@ def _loop(user_id, alert_fn, gen=None):
                     last_close_at = time.time()
                     _persist_risk_state()
                     if est_pnl is not None:
-                        strategies.record_trade(est_pnl > 0, est_pnl,
+                        strategies.record_trade(est_pnl > 0, _uncounted,
                                                 dash.get("startBalance") or paper_balance,
                                                 user_id=user_id, symbol=det.get("symbol", cs))
                     pos_details.pop(cs, None)
@@ -3422,17 +3452,16 @@ def _loop(user_id, alert_fn, gen=None):
                     print(f"[UserLoop:{user_id}] balance read error: {e}")
                 if not open_pos and dash.get("manualHold"):
                     dash["manualHold"] = False
-                # A balance jump with NO position close = deposit/withdrawal.
-                # Shift the baseline so profit % keeps measuring TRADING only.
-                if (abs(paper_balance - prev_balance) >= 0.01
-                        and not (prev_pos and not open_pos)):
-                    _cash_delta = paper_balance - prev_balance
-                    dash["startBalance"] = dash.get("startBalance", prev_balance) + _cash_delta
-                    # The drawdown breaker reads strategy_session["peakBalance"],
-                    # which this used to leave untouched — so a withdrawal made
-                    # the account look like it had crashed and halted the bot
-                    # with no way to clear it.
-                    strategies.rescale_peak(prev_balance, paper_balance, user_id=user_id)
+                # Money in or out shifts the baseline, so profit % keeps
+                # measuring TRADING only. The broker's closing deals decide
+                # which part of a balance change that is: a partial close, or
+                # a close of another position, is a result and not a deposit.
+                if not dash["balStale"]:
+                    _in_out = _settle_cash(_cash, broker, paper_balance, user_id,
+                                           dash.get("startBalance") or paper_balance)
+                    if _in_out and _base_settled:
+                        dash["startBalance"] = dash.get("startBalance", prev_balance) + _in_out
+                    _base_settled = _base_settled or _in_out is not None
                 # cTrader executed the SL/TP server-side: the position we were
                 # managing vanished between ticks. Tell the client — silence
                 # here made broker-side exits invisible in the platform.
@@ -3454,7 +3483,7 @@ def _loop(user_id, alert_fn, gen=None):
                     _pos_id = prev_pos.get("positionId")
                     if _pos_id and not cfg.PAPER_TRADING:
                         try:
-                            _deal = broker.get_closed_deal_pnl(_pos_id)
+                            _deal = _cash.closed_deal(broker, _pos_id)
                         except Exception as e:
                             print(f"[UserLoop:{user_id}] closed-deal lookup failed: {e}")
                     if _deal is not None:
@@ -3465,6 +3494,7 @@ def _loop(user_id, alert_fn, gen=None):
                         pnl_est = round(paper_balance - prev_balance, 2) if not dash.get("balStale") else None
                         gross_pnl = pnl_est
                         cost_usd = 0.0
+                    pnl_est, _uncounted = _cash.split(_pos_id, pnl_est, _deal is not None)
                     # The closed position's OWN symbol and price — never the
                     # loop's current focus. Auto-Pilot rotates between ticks, so
                     # by the time a broker-side close is noticed the focus can
@@ -3512,7 +3542,7 @@ def _loop(user_id, alert_fn, gen=None):
                             last_close_at = time.time()
                         _persist_risk_state()
                         if pnl_est is not None:
-                            strategies.record_trade(pnl_est > 0, pnl_est,
+                            strategies.record_trade(pnl_est > 0, _uncounted,
                                                     dash.get("startBalance") or paper_balance,
                                                     user_id=user_id, symbol=_closed_sym)
                         dash["trades"].insert(0, result)

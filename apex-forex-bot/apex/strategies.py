@@ -74,7 +74,7 @@ def _add_since_outage(s, since, user_id):
     """Add what happened while the stored session could not be read."""
     peaks = [p for p in (s["peakBalance"], since["peakBalance"]) if p is not None]
     s["peakBalance"] = max(peaks) if peaks else None
-    if not since["totalTrades"]:
+    if not since["totalTrades"] and not since["dailyPnL"]:
         return
     s["totalTrades"] += since["totalTrades"]
     if since["lastResetDay"] == s["lastResetDay"]:
@@ -244,6 +244,7 @@ def should_stop(balance, start_balance, max_daily_loss_pct=3.0,
     reasons, codes = [], []
     if s["peakBalance"] is None or balance > s["peakBalance"]:
         s["peakBalance"] = balance
+        _persist_session(user_id)      # a restart must not forget a new high
     # THE SEYKOTA "3 LOSSES IN A ROW" STAND-ASIDE IS REMOVED, at the owner's
     # instruction. It used to halt entries on an instrument for an hour after
     # three consecutive losses.
@@ -427,6 +428,18 @@ def record_trade(won, pnl_amount, start_balance, user_id=None, symbol=None):
     _persist_session(user_id)
     if symbol:
         _persist_symbol_session(user_id, symbol)
+
+
+def record_partial(pnl_amount, start_balance, user_id=None):
+    """Count the closed part of a position that is still open.
+
+    It is today's money, but not a finished trade: the trade count and the
+    winning or losing streak wait for the rest of the position."""
+    _reset_daily_if_needed(user_id)
+    s = get_session(user_id)
+    s["dailyPnL"] += pnl_amount
+    s["dailyPnLPct"] = (s["dailyPnL"] / start_balance) * 100 if start_balance else 0
+    _persist_session(user_id)
 
 
 def cooldown_remaining(cooldown_min, user_id=None, symbol=None):
