@@ -6,6 +6,7 @@ import { Check, ChevronLeft, ChevronRight, Save } from "lucide-react";
 import { api, type ApiError, type ConditionSpec, type RuleDoc } from "@/lib/api";
 import { defaultsFor } from "@/components/app/condition-editor";
 import { starterCondition } from "./starter-condition";
+import { DescribeStrategy } from "./describe-strategy";
 import { BLANK, RuleForm, STEPS, levelMissing, toDoc, type Draft, type StepId } from "@/components/app/rule-form";
 import { RuleSentence, RuleTerms } from "@/components/app/rule-summary";
 import { ErrorNotice, Spinner } from "@/components/app/state";
@@ -111,6 +112,8 @@ export default function NewRulePage() {
         <Link href="/rules/new/strategy">Choose one of the engine&apos;s
         strategies</Link> instead and set only your risk and limits.
       </div>
+
+      <DescribeStrategy draft={draft} onDraft={setDraft} onStep={setStep} />
 
       {/* The rule read back as a sentence, updating as it is built. A client
           who cannot read their own rule has not really configured it. */}

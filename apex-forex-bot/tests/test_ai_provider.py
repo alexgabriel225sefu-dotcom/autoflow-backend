@@ -164,7 +164,7 @@ _forbidden = {"gates", "brokers", "ledger", "user_loop", "ctrader"}
 check(f"it imports no risk engine or broker ({sorted(_imported)})",
       not (_imported & _forbidden), str(sorted(_imported & _forbidden)))
 check("the Groq path delegates rather than reimplementing the call",
-      "_ai._call_groq(prompt)" in SRC,
+      "_ai._call_groq(prompt" in SRC,
       "a second implementation of the same request is what drifts")
 
 for k, v in _SAVED.items():
