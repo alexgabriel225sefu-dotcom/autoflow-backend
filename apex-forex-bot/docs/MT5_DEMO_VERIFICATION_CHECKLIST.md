@@ -221,31 +221,31 @@ server-side.
 
 ---
 
-## ApexBridge v2.26: broker time and account currency (DEMO account only)
+## ApexBridge v2.27: broker time and account currency (DEMO account only)
 
 Steps 1 and 2 work before the server is deployed. Steps 3 to 6 need the server
-version that ships with v2.26. Keep a copy of the v2.23.1 `.ex5` for step 6.
+version that ships with v2.27. Keep a copy of the v2.23.1 `.ex5` for step 6.
 
 1. **Compile.** Open `ApexBridge.mq5` in MetaEditor and press F7.
    - [ ] 0 errors. Write down any warnings.
-2. **Offset in the log.** Attach v2.26 to one chart and open the Experts tab.
+2. **Offset in the log.** Attach v2.27 to one chart and open the Experts tab.
    - [ ] One line reads `ApexBridge: broker time is UTC+2.00h (7200s)`, or `+3.00h (10800s)`.
    - [ ] It matches Market Watch time minus the current UTC time.
    - [ ] Use a broker on +2 or +3 (most are +2 in winter, +3 in summer).
 3. **Accepted by the platform.** Wait for two syncs (about 20 seconds), then open Connect MT5.
-   - [ ] ApexBridge 2.26 is detected and there is no "New trades are paused" notice.
+   - [ ] ApexBridge 2.27 is detected and there is no "New trades are paused" notice.
 4. **A bar closes on time.** Set the EA and the strategy to M5 and start automation.
    - [ ] The chart's newest bar is the current five minutes in UTC, not hours away.
    - [ ] The decision for a bar appears on the first check after it closes (up to 5 minutes later).
 5. **A recent deal.** Open and close a 0.01 lot trade, then open Performance or History.
    - [ ] The deal is there within a minute, with the right UTC time.
 6. **v2.23.1 is refused.** Attach the old `.ex5` and wait for a sync.
-   - [ ] Connect MT5 and the dashboard say "Update ApexBridge to v2.26".
+   - [ ] Connect MT5 and the dashboard say "Update ApexBridge to v2.27".
    - [ ] A new trade is refused and nothing opens in MT5.
    - [ ] When a signal fires, the journal shows the same reason.
    - [ ] Closing a position, changing its stop and Emergency stop still work.
-   - [ ] Reattach v2.26: the notice disappears after two syncs.
-7. **Account currency.** Attach v2.26 to a demo account that is not in USD (for example EUR).
+   - [ ] Reattach v2.27: the notice disappears after two syncs.
+7. **Account currency.** Attach v2.27 to a demo account that is not in USD (for example EUR).
    - [ ] Connect MT5 and the dashboard say "This account is in EUR" and that new trades are paused.
    - [ ] A new trade is refused. Closing a position and changing its stop still work.
    - [ ] Switch back to the USD demo account: the notice disappears after two syncs.
@@ -256,3 +256,7 @@ version that ships with v2.26. Keep a copy of the v2.23.1 `.ex5` for step 6.
    - [ ] The Risk page says trading is paused and why, and one notification arrives.
    - [ ] A new trade is refused. Closing the open trade and moving its stop still work.
    - [ ] After removing and reattaching the EA, new trades are still refused.
+10. **Two charts, one terminal.** Attach the EA to two charts and close two positions from the platform, one right after the other.
+   - [ ] Both close within two syncs. If one had to wait, the Experts tab says so.
+11. **A lock left behind.** With the EA removed from every chart, open Tools > Global Variables, set `ApexBridgeExecutionLock` to 1, then attach the EA and close a position from the platform.
+   - [ ] The Experts tab says the EA freed a command lock, and the position closes.

@@ -66,22 +66,23 @@ check("sl/tp are on the wire", "1.06000" in cmd["line"] and "1.16000" in cmd["li
 status, resp = sync()
 check("CMD= is dispatched", f"CMD={cmd['id']}|MODIFY|7|" in resp, resp)
 
-print("\n[2] a second amend BEFORE the first resolves replaces it in place, "
-      "not appended — a trailing stop that moves every tick must not pile up "
-      "one durable command per tick")
-ok2 = broker.amend_sltp(7, sl=1.07, tp=1.16, instrument="EURUSD")
-check("second amend also reports queued", ok2 is True)
-queue2, _ = bridge._load_durable_queue(uid)
-check("still exactly one MODIFY for this ticket", len(queue2) == 1, queue2)
-check("it carries the NEWEST sl, not the first", "1.07000" in queue2[0]["line"], queue2[0]["line"])
+print("\n[2] an amend after the first was delivered waits for its answer; amends "
+      "nobody has seen replace each other, so a trailing stop does not pile up")
 first_id = cmd["id"]
-check("the superseded command's id is gone", queue2[0]["id"] != first_id)
+for sl in (1.07, 1.071):
+    check("the next amend reports queued", broker.amend_sltp(7, sl=sl, tp=1.16, instrument="EURUSD"))
+queue2, _ = bridge._load_durable_queue(uid)
+check("the delivered one is kept, with only the newest behind it",
+      [c["id"] == first_id for c in queue2] == [True, False] and "1.07100" in queue2[1]["line"], queue2)
+cmd2 = queue2[1]
+status, resp = sync()
+check("the newer one is held back meanwhile",
+      f"CMD={first_id}|" in resp and f"CMD={cmd2['id']}|" not in resp, resp)
 
 print("\n[3] the EA's MODIFIED ack resolves the command generically through "
       "reconcile()'s terminal-ack handling — no MODIFY-specific code needed there")
-cmd2 = queue2[0]
-status, resp = sync()  # deliver cmd2 (CMD=) before the EA can ack it
-check("the replacement command is dispatched", f"CMD={cmd2['id']}|MODIFY|7|" in resp, resp)
+status, resp = sync(extra=f"ACK={first_id}|MODIFIED|0\n")
+check("then the newer one is dispatched", f"CMD={cmd2['id']}|MODIFY|7|" in resp, resp)
 status, resp = sync(extra=f"ACK={cmd2['id']}|MODIFIED|0\n")
 check("sync accepts the ack", status == 200, resp)
 check("outcome recorded", bridge._outcome_for(uid, cmd2["id"]) == "MODIFIED")
@@ -155,7 +156,7 @@ ea = (Path(__file__).resolve().parents[1] / "mt5" / "ApexBridge.mq5").read_text(
 print("\n[9] EA source carries the MODIFY command and the version bump "
       "(compiled .ex5 verification is NOT possible in this environment — "
       "no MetaEditor/MetaTrader available; flagged as a manual step)")
-check("version bumped to 2.26", '#property version   "2.26"' in ea)
+check("version bumped to 2.27", '#property version   "2.27"' in ea)
 check("HandleCommand recognizes MODIFY", 'action == "MODIFY"' in ea)
 check("MODIFY dispatches PositionModify", "trade.PositionModify(ticket, sl, tp)" in ea)
 check("a successful modify acks MODIFIED", '"MODIFIED"' in ea)

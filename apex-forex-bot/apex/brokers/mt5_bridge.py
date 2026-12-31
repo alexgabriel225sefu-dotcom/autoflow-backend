@@ -151,7 +151,7 @@ COMMAND_TTL_S = 90
 
 # BAR and DEAL times arrive on the broker's clock. Nothing here may compare them
 # with UTC until the EA (2.24+) has reported the offset between the two.
-EA_VERSION = "2.26"            # the EA this server expects
+EA_VERSION = "2.27"            # the EA this server expects
 _OFFSET_STEP_S = 900           # real offsets are multiples of 15 minutes
 _CLOCK_TOLERANCE_S = 300       # terminal clock drift accepted
 _CLOCK_MESSAGES = {
@@ -630,6 +630,28 @@ def _intent_result(user_id, cmd_id):
 
 def _ever_delivered(command):
     return bool(command.get("ever_delivered") or command.get("delivered"))
+
+
+def _modify_target(command):
+    """(ticket, login, server) of a MODIFY, or None for any other command."""
+    fields = command["line"].split("|")
+    return (fields[2], command.get("login"), command.get("server")) \
+        if fields[1] == "MODIFY" else None
+
+
+def _may_still_run(command, now):
+    """Delivered with no answer, and the EA would still accept a second copy.
+    A command marked refused is never sent again."""
+    return (_ever_delivered(command) and not command.get("refused")
+            and (_cmd_expires_at(command["line"]) or 0) >= now)
+
+
+def _modify_waits(command, earlier, now):
+    """A newer stop must not overtake an older one that may still be applied:
+    the older one, delivered again, would then undo it."""
+    target = _modify_target(command)
+    return target is not None and not _ever_delivered(command) and any(
+        _modify_target(old) == target and _may_still_run(old, now) for old in earlier)
 
 
 def valid_intent_id(intent_id):
@@ -1398,7 +1420,7 @@ def _sync_account(user_id, token, fields, candles, deals, acks, records):
             _check_session(user_id, queue, lease, session, time.time())
         except SessionConflict as exc:
             if (str(exc).startswith("session_reconciliation_required")
-                    and fields.get("EA_VERSION") in ("2.21", "2.22", "2.23", "2.23.1", "2.24", "2.25", "2.26")):
+                    and fields.get("EA_VERSION") in ("2.21", "2.22", "2.23", "2.23.1", "2.24", "2.25", "2.26", "2.27")):
                 ids = [str(c["id"]) for c in queue if _ever_delivered(c)
                        and not _outcome_for(user_id, c["id"])]
                 return 409, f"ERR={exc}\n" + "".join(f"RECOVER={i}\n" for i in ids)
@@ -1732,7 +1754,7 @@ def _sync_account(user_id, token, fields, candles, deals, acks, records):
                 if cmd["id"] < _NEW_ID_BASE or cmd.get("refused") or expires is None or now > expires:
                     result.append(cmd)
                     continue
-                if not eligible(cmd):
+                if not eligible(cmd) or _modify_waits(cmd, result, now):
                     result.append(cmd)
                     continue
                 result.append({**cmd, "delivered": True, "ever_delivered": True})
@@ -2352,17 +2374,26 @@ class MT5Broker:
                     nonlocal cmd_id
                     # A lost CAS response or repeated tick must preserve the
                     # delivered ID and expiry, including after process restart.
+                    # Only a stop the EA has never been given may be replaced. One
+                    # that was delivered may already be applied, so it stays until
+                    # it is answered, and _modify_waits() holds the new one back.
+                    target = (_ticket, login, server)
+                    kept = [c for c in cur if _modify_target(c) != target
+                            or _ever_delivered(c)]
                     for old in cur:
                         if (_decision_terms(old) == _decision_terms(_cmd)
                                 and old.get("symbol") == _cmd["symbol"]
                                 and not _outcome_for(self.user_id, old["id"])):
                             cmd_id = old["id"]
-                            return cur
+                            return [c for c in cur if c is old or c in kept]
+                    ahead = [_cmd_expires_at(c["line"]) or 0 for c in kept
+                             if _modify_target(c) == target and _may_still_run(c, time.time())]
+                    if ahead:
+                        # Its own time starts when it can first be delivered.
+                        until = max(ahead) + COMMAND_TTL_S
+                        _cmd = {**_cmd, "line": f"{_cmd['line'].rsplit('|', 1)[0]}|{until}"}
                     cmd_id = _cmd["id"]
                     _register_scope(self.user_id, generation, _cmd)
-                    kept = [c for c in cur if not (
-                        c["line"].split("|")[1:3] == ["MODIFY", _ticket]
-                        and (c.get("login"), c.get("server")) == (login, server))]
                     return kept + [_cmd]
 
                 new_list, ok = _cas_queue(self.user_id, _replace_modify, generation)

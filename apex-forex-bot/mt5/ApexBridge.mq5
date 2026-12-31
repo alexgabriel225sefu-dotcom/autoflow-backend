@@ -133,7 +133,10 @@
 // dollars, so it opens no new trades on an account that is not in USD.
 // v2.26 refuses OPEN unless the reply that carries it says HALTED=0, so an
 // account paused by its loss limits opens nothing. CLOSE and MODIFY still run.
-#property version   "2.26"
+// v2.27 waits briefly when another chart is executing a command, instead of
+// leaving the command for the next sync, and frees a lock left behind by an EA
+// that stopped in the middle of one. A refused volume says why in the log.
+#property version   "2.27"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -154,6 +157,8 @@ int     g_failures = 0;
 string  g_sessionId = "";   // volatile per attachment, never shared by a portable slot
 string  g_installId = "";   // this terminal's own id, set once in OnInit
 int     g_installBlocked = 0;  // count of consecutive ERR=install_mismatch replies
+bool    g_lockBusy = false;    // the lock was not free during this reply
+double  g_lockValue = 0;       // the time this EA took the execution lock
 bool    g_openHalted = true;   // OPEN is refused until a reply says HALTED=0
 
 //+------------------------------------------------------------------+
@@ -167,6 +172,7 @@ bool    g_openHalted = true;   // OPEN is refused until a reply says HALTED=0
 //+------------------------------------------------------------------+
 #define GV_INSTALL_ID "ApexBridgeInstallId"
 #define GV_EXECUTION_LOCK "ApexBridgeExecutionLock"
+#define LOCK_STALE_SECONDS 300
 #define GV_IN_FLIGHT "ApexBridgeInFlight_"
 string InstallIdFile()
 {
@@ -423,7 +429,7 @@ void OnTimer()
    long brokerTime = (long)TimeTradeServer();
    long utcOffset = brokerTime - (long)TimeGMT();
    LogUtcOffset(utcOffset);
-   body += "EA_VERSION=2.26\nBROKER_TIME=" + (string)brokerTime + "\n";
+   body += "EA_VERSION=2.27\nBROKER_TIME=" + (string)brokerTime + "\n";
    body += "UTC_OFFSET=" + (string)utcOffset + "\n";
    body += recovery;
    body += "INSTALL=" + g_installId + "\n";
@@ -637,6 +643,7 @@ void OnTimer()
    string lines[];
    ArrayResize(requestedBars, 0);
    g_openHalted = true; // until this reply says otherwise
+   g_lockBusy = false;
    int k = StringSplit(resp, '\n', lines);
    for(int i = 0; i < k; i++)
    {
@@ -652,10 +659,12 @@ void OnTimer()
       {
          // Two charts in the same terminal share the installation. Only
          // one may check the command journal and submit an order at a time.
-         if(GlobalVariableSetOnCondition(GV_EXECUTION_LOCK, 1, 0))
+         // Without the lock nothing is acknowledged, so the server sends the
+         // command again on the next sync until it expires.
+         if(TakeExecutionLock())
          {
             HandleCommand(StringSubstr(lines[i], 4));
-            GlobalVariableSetOnCondition(GV_EXECUTION_LOCK, 0, 1);
+            ReleaseExecutionLock();
          }
       }
       else if(StringFind(lines[i], "CHECK=") == 0)
@@ -673,7 +682,7 @@ void OnTimer()
          // the time it gets the lock the id is Handled or in-flight), or
          // CHECK= has it first (and HandleCommand() for a same-moment
          // CMD= of this id waits behind it instead).
-         if(GlobalVariableSetOnCondition(GV_EXECUTION_LOCK, 1, 0))
+         if(TakeExecutionLock())
          {
             if(AlreadyHandled(id))
             {
@@ -706,7 +715,7 @@ void OnTimer()
                if(Tombstone(id))
                   g_acks += "ACK=" + id + "|NOT_SEEN|0\n";
             }
-            GlobalVariableSetOnCondition(GV_EXECUTION_LOCK, 0, 1);
+            ReleaseExecutionLock();
          }
          // else: the lock is held by an execution in progress right now.
          // Stay silent rather than block or guess — the next sync asks
@@ -714,6 +723,46 @@ void OnTimer()
          // still neither.
       }
    }
+}
+
+//+------------------------------------------------------------------+
+//| One command at a time in this terminal. The lock holds the time   |
+//| it was taken: an EA that stops in the middle of a command never   |
+//| releases it, and no chart could execute anything until MetaTrader |
+//| restarts. A lock older than any trade request is taken over. The  |
+//| stopped command stays reserved (GV_IN_FLIGHT) and is not repeated.|
+//+------------------------------------------------------------------+
+bool TakeExecutionLock()
+{
+   // Wait up to two seconds, once per reply.
+   int attempts = g_lockBusy ? 1 : 20;
+   for(int attempt = 0; attempt < attempts; attempt++)
+   {
+      double now = (double)TimeLocal();
+      if(GlobalVariableSetOnCondition(GV_EXECUTION_LOCK, now, 0))
+      {
+         g_lockValue = now;
+         return true;
+      }
+      double held = GlobalVariableGet(GV_EXECUTION_LOCK);
+      if(held > 0 && MathAbs(now - held) > LOCK_STALE_SECONDS &&
+         GlobalVariableSetOnCondition(GV_EXECUTION_LOCK, now, held))
+      {
+         Print("ApexBridge: freed a command lock left by an EA that stopped.");
+         g_lockValue = now;
+         return true;
+      }
+      Sleep(100);
+   }
+   g_lockBusy = true;
+   Print("ApexBridge: another chart is executing a command. This one is retried on the next sync.");
+   return false;
+}
+
+void ReleaseExecutionLock()
+{
+   GlobalVariableSetOnCondition(GV_EXECUTION_LOCK, 0, g_lockValue);
+   g_lockValue = 0;
 }
 
 //+------------------------------------------------------------------+
@@ -1189,6 +1238,10 @@ void HandleCommand(string cmd)
       if(lots <= 0 || lots != StringToDouble(p[3]))
       {
          AckCommand(id, "INVALID_VOLUME");
+         Print("ApexBridge: OPEN ", id, " refused: ", p[3], " lots of ", p[6],
+               " is not allowed. Minimum ", SymbolInfoDouble(p[6], SYMBOL_VOLUME_MIN),
+               ", step ", SymbolInfoDouble(p[6], SYMBOL_VOLUME_STEP),
+               ", maximum ", SymbolInfoDouble(p[6], SYMBOL_VOLUME_MAX), ".");
          return;
       }
       trade.SetTypeFillingBySymbol(p[6]);

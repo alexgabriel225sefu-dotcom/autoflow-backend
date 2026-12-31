@@ -64,7 +64,7 @@ class Terminal:
         currency = "" if self.currency is None else f"CURRENCY={self.currency}\n"
         newest = now // 300 * 300
         code, reply = mb.handle_sync(
-            f"SECRET={self.secret}\nEA_VERSION=2.26\nBROKER_TIME={now}\nUTC_OFFSET=0\n{currency}"
+            f"SECRET={self.secret}\nEA_VERSION=2.27\nBROKER_TIME={now}\nUTC_OFFSET=0\n{currency}"
             "SESSION=session\nINSTALL=instance\nMODE=DEMO\nLOGIN=42\nSERVER=Demo-A\n"
             "TIMEFRAME=5\nBALANCE=10000\nEQUITY=10000\nLEVERAGE=100\nMARKET_WATCH=1\n"
             + "".join(f"WATCH={name}|{row}\n" for name, row in WATCH.items()) + hold
@@ -198,8 +198,8 @@ check("a manual order on another broker is refused the same way",
 print("\n[3] the account's currency")
 HOLD = "HOLD=EURUSD|11|BUY|0.1|1.1|1.05|1.3|5\n"
 for currency, reason in (("EUR", "This account is in EUR"), ("USC", "This account is in USC"),
-                         (None, "Update ApexBridge to v2.26"), ("", "Update ApexBridge to v2.26"),
-                         ("U$D", "Update ApexBridge to v2.26")):
+                         (None, "Update ApexBridge to v2.27"), ("", "Update ApexBridge to v2.27"),
+                         ("U$D", "Update ApexBridge to v2.27")):
     ea = Terminal(f"currency-{currency}", currency)
     check(f"{currency!r}: OPEN is refused", reason in raises(ea.open), raises(ea.open))
     check(f"{currency!r}: the refusal is known not to have reached the broker",

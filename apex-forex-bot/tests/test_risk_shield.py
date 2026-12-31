@@ -178,7 +178,7 @@ class Terminal:
         now = int(time.time())
         newest = now // 300 * 300
         code, reply = mb.handle_sync(
-            f"SECRET={self.secret}\nEA_VERSION=2.26\nBROKER_TIME={now}\nUTC_OFFSET=0\nCURRENCY=USD\n"
+            f"SECRET={self.secret}\nEA_VERSION=2.27\nBROKER_TIME={now}\nUTC_OFFSET=0\nCURRENCY=USD\n"
             "SESSION=session\nINSTALL=instance\nMODE=DEMO\nLOGIN=42\nSERVER=Demo-A\n"
             f"TIMEFRAME=5\nBALANCE=10000\nEQUITY={self.equity}\nLEVERAGE=100\nMARKET_WATCH=1\n"
             "WATCH=EURUSD|1.1499|1.1500|100000|0.01|0.01|50|5|4\n" + hold
