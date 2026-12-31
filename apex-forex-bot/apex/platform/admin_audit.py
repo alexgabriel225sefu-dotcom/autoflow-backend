@@ -13,6 +13,7 @@ is scrubbed with those token values before it is written down or returned.
 
 import os
 import re
+import time
 
 from apex import redact, user_store
 from apex.platform import ctrader_audit_view as _view
@@ -27,6 +28,27 @@ _BANNED_QUERY = ("token", "access_token", "accessToken",
                  "refresh_token", "refreshToken")
 _DROP = {"accesstoken", "refreshtoken", "clientsecret"}
 _MAX_SPAN_S = 366 * 86400
+
+
+def record_admin_read(*, actor_user_id, tenant_id, route, month):
+    """Record a broker-admin aggregate read, or raise if it was not stored.
+
+    The aggregate endpoint calls this before reading broker data.  A missing
+    audit record therefore refuses the read instead of returning an answer
+    nobody can later attribute.
+    """
+    from apex.platform import audit as _audit
+    row = {
+        "kind": _audit.ADMIN_READ,
+        "userId": str(actor_user_id),
+        "actor": str(actor_user_id),
+        "accountId": None,
+        "ts": time.time(),
+        "tenantId": str(tenant_id),
+        "route": str(route),
+        "month": str(month),
+    }
+    return _audit._append(str(actor_user_id), row)
 
 
 class AuditError(Exception):
