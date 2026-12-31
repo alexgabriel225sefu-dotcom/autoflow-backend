@@ -8,12 +8,19 @@ before lots can be calculated.  A missing contract size, price, or USD FX rate
 makes that broker/month unavailable rather than a guessed zero.
 """
 
+import hashlib
+import json
 import math
+import re
 from datetime import datetime, timezone
 
-from apex.platform import admin_audit, broker_read, tenancy
+from apex.platform import admin_audit, tenancy
 
 MODES = ("demo", "live")
+UNAVAILABLE = "unavailable"
+NOT_APPLICABLE = "not_applicable"
+_CURRENCIES = frozenset(("AUD", "CAD", "CHF", "EUR", "GBP", "JPY", "NZD",
+                         "USD", "XAG", "XAU"))
 
 
 class BrokerAdminError(Exception):
@@ -68,7 +75,11 @@ def _finite(value):
 def _contract_size(deal, symbols):
     raw = deal.get("contractSize", deal.get("contract_size"))
     if raw is None and isinstance(symbols, dict):
+        # The broker symbol is the key. Do not normalize away a suffix before
+        # looking it up: EURUSD.m and EURUSD can have different contracts.
         raw = symbols.get(str(deal.get("symbol") or ""))
+        if isinstance(raw, dict):
+            raw = raw.get("contractSize", raw.get("contract_size"))
     value = _finite(raw)
     return value if value and value > 0 else None
 
@@ -89,13 +100,21 @@ def _deal_size(deal, symbols):
 
 
 def _notional_usd(deal, units):
-    symbol = str(deal.get("symbol") or "").upper().replace("/", "").replace("_", "")
+    raw_symbol = str(deal.get("symbol") or "")
+    symbol = re.sub(r"[^A-Za-z]", "", raw_symbol).upper()
     price = _finite(deal.get("entry", deal.get("entryPrice")))
-    if not symbol or price is None or price <= 0 or len(symbol) < 6:
+    if not symbol or price is None or price <= 0:
         return None
-    if symbol.startswith("USD"):
+    pair = None
+    for offset in range(max(0, len(symbol) - 5)):
+        candidate = symbol[offset:offset + 6]
+        if (len(candidate) == 6 and candidate[:3] in _CURRENCIES
+                and candidate[3:] in _CURRENCIES):
+            pair = candidate
+            break
+    if pair and pair.startswith("USD"):
         return units
-    if symbol.endswith("USD"):
+    if pair and pair.endswith("USD"):
         return units * price
     rate = _finite(deal.get("quoteUsdRate", deal.get("usdRate")))
     if rate is None or rate <= 0:
@@ -103,44 +122,103 @@ def _notional_usd(deal, units):
     return units * price * rate
 
 
-def _aggregate(rows):
+def calculate_deals(rows):
+    """Calculate one account's already-collected closes without broker I/O.
+
+    ``contractSizes`` is keyed by the exact broker symbol.  A USD conversion
+    rate must have been saved with the close; this function never fetches old
+    quotes. Missing close time or contract size makes the result unavailable.
+    Missing conversion rate keeps the lot total, counts the trade as
+    unconverted, and marks the result partial.
+    """
+    if rows is None:
+        return UNAVAILABLE
     volume_usd = 0.0
     lots = 0.0
+    unconverted = 0
     for deal in rows:
         if not isinstance(deal, dict):
-            return None
+            return UNAVAILABLE
+        if _finite(deal.get("closedAt")) is None:
+            return UNAVAILABLE
         size = _deal_size(deal, deal.get("contractSizes"))
         if size is None:
-            return None
+            return UNAVAILABLE
         units, deal_lots = size
         notional = _notional_usd(deal, units)
         if notional is None:
-            return None
-        volume_usd += notional
+            unconverted += 1
+        else:
+            volume_usd += notional
         lots += deal_lots
-    return {"volumeUsd": round(volume_usd, 2), "lots": round(lots, 8)}
+    return {"status": "partial" if unconverted else "ok",
+            "partial": bool(unconverted), "volumeUsd": round(volume_usd, 2),
+            "lots": round(lots, 8), "unconvertedTrades": unconverted}
 
 
-def _read_deals(user_id, start, end, mode, reader):
-    days = max(1, int(math.ceil((time_now() - start) / 86400.0)) + 1)
-    try:
-        got = reader(user_id, days=days, expected_mode=mode)
-    except Exception:  # noqa: BLE001
-        return None
-    if not isinstance(got, dict) or got.get("status") != broker_read.OK:
-        return None
-    if got.get("mode") != mode:
-        return None
-    rows = []
-    for deal in got.get("deals") or ():
-        closed = _finite(deal.get("closedAt")) if isinstance(deal, dict) else None
-        if closed is not None and start <= closed < end:
-            rows.append(deal)
-    return rows
+def mode_total(requested_mode, *, account_mode, read_status, rows):
+    """Distinguish no account, an empty account, and a failed read."""
+    if read_status in ("env_mismatch", "not_connected") \
+            or account_mode != requested_mode:
+        return NOT_APPLICABLE
+    if read_status != "ok":
+        return UNAVAILABLE
+    return calculate_deals(rows or [])
+
+
+def combine_totals(results):
+    """Combine stored per-client results without hiding missing clients."""
+    included = [row for row in results if isinstance(row, dict)]
+    missing = sum(1 for row in results if row == UNAVAILABLE
+                  or (isinstance(row, dict) and row.get("status") == UNAVAILABLE))
+    if not included:
+        return NOT_APPLICABLE if not missing else {
+            "status": "partial", "partial": True, "clientsIncluded": 0,
+            "clientsMissing": missing, "volumeUsd": 0.0, "lots": 0.0}
+    volume = sum(float(row.get("volumeUsd") or 0) for row in included)
+    lots = sum(float(row.get("lots") or 0) for row in included)
+    partial = bool(missing or any(row.get("partial")
+                                  or row.get("status") == "partial"
+                                  for row in included))
+    return {"status": "partial" if partial else "ok", "partial": partial,
+            "clientsIncluded": len(included), "clientsMissing": missing,
+            "volumeUsd": round(volume, 2), "lots": round(lots, 8),
+            "unconvertedTrades": sum(int(row.get("unconvertedTrades") or 0)
+                                     for row in included)}
+
+
+def _deal_id(row):
+    value = row.get("dealId", row.get("deal_id"))
+    if value not in (None, ""):
+        return str(value)
+    # Older connector rows lack a deal id. Keep distinct partial legs when
+    # their broker-visible facts differ, while remaining stable across restarts.
+    body = {key: row.get(key) for key in
+            ("positionId", "closedAt", "units", "lots", "netPnl", "exitPrice")}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def collect_closes(rows, *, seen_ids=()):
+    """Read-only, idempotent collection filter; persistence belongs to PR 2."""
+    seen = {str(value) for value in seen_ids}
+    out = []
+    for row in rows or ():
+        if not isinstance(row, dict):
+            continue
+        key = _deal_id(row)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(dict(row))
+    return out
 
 
 def metrics(user_id, *, month=None, now=None, deals_reader=None):
-    """Return tenant totals only; callers must already be broker admins."""
+    """Return tenant totals only; stored totals are introduced by PR 2.
+
+    ``deals_reader`` is accepted only for source compatibility with tests and
+    callers from the draft. It is intentionally never called here.
+    """
     membership = tenancy.admin_membership(user_id)
     current = time_now() if now is None else now
     month = _month(month, now=current)
@@ -152,22 +230,11 @@ def metrics(user_id, *, month=None, now=None, deals_reader=None):
     except Exception as exc:  # noqa: BLE001
         raise BrokerAdminError("AUDIT_UNAVAILABLE",
                                "the admin read could not be audited", 503) from exc
-    reader = deals_reader or broker_read.deals
     member_ids = tenancy.member_ids(membership["tenantId"])
     active = len(member_ids)
-    out = {"month": month, "activeClients": active}
-    for mode in MODES:
-        total_rows = []
-        for member_id in member_ids:
-            rows = _read_deals(member_id, start, end, mode, reader)
-            if rows is None:
-                out[mode] = "unavailable"
-                break
-            total_rows.extend(rows)
-        else:
-            aggregate = _aggregate(total_rows)
-            out[mode] = aggregate if aggregate is not None else "unavailable"
-    return out
+    del start, end, deals_reader
+    return {"month": month, "activeClients": active,
+            "demo": UNAVAILABLE, "live": UNAVAILABLE}
 
 
 def handle(method, route, principal, query=None, *, deals_reader=None):
