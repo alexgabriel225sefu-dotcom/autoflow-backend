@@ -7,6 +7,8 @@ import re
 import threading
 from urllib.parse import urlsplit
 
+import requests
+
 from apex import user_store
 from apex.platform import explain as _explain
 from apex.platform import ratelimit as _rl
@@ -110,17 +112,19 @@ def _push_configured():
         os.getenv("A4T_VAPID_PUBLIC_KEY")) and bool(os.getenv("A4T_VAPID_SUBJECT"))
 
 
-def status(user_id):
+def status(user_id, principal=None):
     with _CONFIG_LOCK:
         config = _config(user_id)
     push_configured = _push_configured()
     public_key = (os.getenv("A4T_VAPID_PUBLIC_KEY") or "").strip()
     email_configured = _email_configured()
+    verified = (bool(getattr(principal, "email_verified", False))
+                if principal is not None else bool(config[EMAIL].get("verified")))
     return {
         "status": "ok",
         "channels": {
             EMAIL: {"enabled": bool(config[EMAIL].get("enabled")),
-                    "verified": bool(config[EMAIL].get("verified")),
+                    "verified": verified,
                     "configured": email_configured,
                     "available": email_configured,
                     "unsubscribed": bool(config[EMAIL].get("unsubscribed"))},
@@ -153,7 +157,7 @@ def set_preference(user_id, channel, *, enabled, principal=None):
         if enabled:
             row["unsubscribed"] = False
         _write_strict(user_id, config)
-    return status(user_id)
+    return status(user_id, principal=principal)
 
 
 def add_push_subscription(user_id, subscription, *, principal=None):
@@ -216,6 +220,14 @@ def _send_email(address, copy, sender=None):
     return _wait._post_resend(payload)
 
 
+class _NoRedirects(requests.Session):
+    """A per-send session that makes redirect following impossible."""
+
+    def post(self, *args, **kwargs):
+        kwargs["allow_redirects"] = False
+        return super().post(*args, **kwargs)
+
+
 def _send_push(subscription, copy):
     endpoint = subscription.get("endpoint") if isinstance(subscription, dict) else ""
     if not _valid_push_endpoint(endpoint):
@@ -224,10 +236,14 @@ def _send_push(subscription, copy):
         from pywebpush import webpush
     except ImportError as exc:
         raise RuntimeError("web push provider is unavailable") from exc
-    return webpush(subscription_info=subscription, data=json.dumps(copy),
-                   vapid_private_key=os.getenv("A4T_VAPID_PRIVATE_KEY"),
-                   vapid_claims={"sub": os.getenv("A4T_VAPID_SUBJECT")},
-                   timeout=_PUSH_TIMEOUT_SEC, allow_redirects=False)
+    session = _NoRedirects()
+    try:
+        return webpush(subscription_info=subscription, data=json.dumps(copy),
+                       vapid_private_key=os.getenv("A4T_VAPID_PRIVATE_KEY"),
+                       vapid_claims={"sub": os.getenv("A4T_VAPID_SUBJECT")},
+                       timeout=_PUSH_TIMEOUT_SEC, requests_session=session)
+    finally:
+        session.close()
 
 
 def _push_http_status(value):

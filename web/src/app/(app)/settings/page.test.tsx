@@ -85,8 +85,8 @@ describe("settings broker block", () => {
 describe("notification preferences", () => {
   it("shows independent email and browser channel toggles", async () => {
     render(<SettingsPage />);
-    expect(await screen.findByRole("checkbox", { name: /email notifications/i })).toBeTruthy();
-    expect(screen.getByRole("checkbox", { name: /browser notifications/i })).toBeTruthy();
+    expect(await screen.findByRole("checkbox", { name: "Email" })).toBeTruthy();
+    expect(screen.getByRole("checkbox", { name: "Browser notifications" })).toBeTruthy();
   });
 });
 

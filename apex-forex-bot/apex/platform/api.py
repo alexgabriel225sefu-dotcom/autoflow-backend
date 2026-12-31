@@ -1155,7 +1155,7 @@ def _dispatch(method, route, headers, body, query=None):
     # ── notifications ───────────────────────────────────────────────────
     if route == "notification-channels" and method == "GET":
         p = _authenticate(headers)
-        return _ok(_delivery.status(p.user_id))
+        return _ok(_delivery.status(p.user_id, principal=p))
 
     if route == "notification-channels/preferences" and method == "POST":
         p = _authenticate(headers)

@@ -121,7 +121,7 @@ function ChannelRow({ title, detail, checked, disabled, onChange }: {
     <label style={{ display: "flex", alignItems: "center", gap: ".8rem", justifyContent: "space-between" }}>
       <span><strong>{title}</strong><br /><span className="muted" style={{ fontSize: ".82rem" }}>{detail}</span></span>
       <input type="checkbox" checked={checked} disabled={disabled}
-             aria-label={`${title} notifications`} onChange={(event) => onChange(event.target.checked)} />
+             aria-label={title} onChange={(event) => onChange(event.target.checked)} />
     </label>
   );
 }

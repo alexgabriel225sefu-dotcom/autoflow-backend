@@ -6,8 +6,13 @@ import sys
 import tempfile
 import time
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from py_vapid import Vapid02
+import requests
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -28,6 +33,8 @@ USER = "b5-user"
 VERIFIED = SimpleNamespace(email="client@example.com", email_verified=True)
 UNVERIFIED = SimpleNamespace(email="client@example.com", email_verified=False)
 NOTE = {"title": "Account needs attention", "body": "Reconnect the broker."}
+REAL_SEND_PUSH = delivery._send_push
+REAL_PUSH_CONFIGURED = delivery._push_configured
 
 
 def check(name, condition):
@@ -38,6 +45,8 @@ def check(name, condition):
 
 print("\nB5 notification delivery")
 check("email is opt-in by default", delivery.status(USER)["channels"]["email"]["enabled"] is False)
+check("status uses the principal's current email verification",
+      delivery.status("fresh-user", principal=VERIFIED)["channels"]["email"]["verified"] is True)
 try:
     delivery.set_preference(USER, "email", enabled=True, principal=UNVERIFIED)
 except PermissionError:
@@ -115,12 +124,46 @@ for endpoint in ("https://169.254.169.254/", "https://localhost:8443/"):
         raise AssertionError(f"internal push endpoint accepted: {endpoint}")
 check("internal push URLs are refused", True)
 
-class Gone(Exception):
-    response = SimpleNamespace(status_code=410)
+vapid = Vapid02()
+vapid.generate_keys()
+private_raw = vapid.private_key.private_numbers().private_value.to_bytes(32, "big")
+public_key = vapid.public_key.public_bytes(
+    serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+subscription_key = ec.generate_private_key(ec.SECP256R1()).public_key()
+subscription_public = subscription_key.public_bytes(
+    serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+b64 = lambda value: base64.urlsafe_b64encode(value).rstrip(b"=").decode()
+os.environ.update(
+    A4T_VAPID_PRIVATE_KEY=b64(private_raw),
+    A4T_VAPID_PUBLIC_KEY=b64(public_key),
+    A4T_VAPID_SUBJECT="mailto:test@example.com",
+)
+delivery._push_configured = REAL_PUSH_CONFIGURED
+delivery._send_push = REAL_SEND_PUSH
+delivery.unsubscribe(USER, "push")
+delivery.add_push_subscription(USER, {
+    "endpoint": "https://fcm.googleapis.com/fcm/send/real-library",
+    "keys": {"p256dh": b64(subscription_public), "auth": b64(os.urandom(16))},
+})
+sent_requests = []
 
-delivery._send_push = lambda subscription, copy: (_ for _ in ()).throw(Gone())
-delivery.deliver(USER, NOTE)
-check("expired push subscriptions are removed", delivery.status(USER)["channels"]["push"]["subscriptions"] == 0)
+def fake_send(session, request, **kwargs):
+    sent_requests.append((request, kwargs))
+    response = requests.Response()
+    response.status_code = 410
+    response.url = request.url
+    response.request = request
+    return response
+
+with patch.object(requests.Session, "send", new=fake_send):
+    delivery.deliver(USER, NOTE)
+check("real pywebpush sends exactly one request", len(sent_requests) == 1)
+check("real pywebpush receives the explicit timeout",
+      sent_requests[0][1].get("timeout") == 3)
+check("real pywebpush follows no redirects",
+      sent_requests[0][1].get("allow_redirects") is False)
+check("real pywebpush removes a 410 subscription",
+      delivery.status(USER)["channels"]["push"]["subscriptions"] == 0)
 
 delivery.add_push_subscription(USER, {
     "endpoint": "https://fcm.googleapis.com/fcm/send/subscription-2",
