@@ -136,7 +136,9 @@
 // v2.27 waits briefly when another chart is executing a command, instead of
 // leaving the command for the next sync, and frees a lock left behind by an EA
 // that stopped in the middle of one. A refused volume says why in the log.
-#property version   "2.27"
+// v2.28 adds MARGIN_MODE= and POSITIONS= (how many positions are open on the
+// account). The server opens nothing until every one of them has been read.
+#property version   "2.28"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -429,7 +431,7 @@ void OnTimer()
    long brokerTime = (long)TimeTradeServer();
    long utcOffset = brokerTime - (long)TimeGMT();
    LogUtcOffset(utcOffset);
-   body += "EA_VERSION=2.27\nBROKER_TIME=" + (string)brokerTime + "\n";
+   body += "EA_VERSION=2.28\nBROKER_TIME=" + (string)brokerTime + "\n";
    body += "UTC_OFFSET=" + (string)utcOffset + "\n";
    body += recovery;
    body += "INSTALL=" + g_installId + "\n";
@@ -445,6 +447,7 @@ void OnTimer()
    body += "BALANCE=" + DoubleToString(AccountInfoDouble(ACCOUNT_BALANCE), 2) + "\n";
    body += "EQUITY=" + DoubleToString(AccountInfoDouble(ACCOUNT_EQUITY), 2) + "\n";
    body += "CURRENCY=" + AccountInfoString(ACCOUNT_CURRENCY) + "\n";
+   body += "MARGIN_MODE=" + MarginModeString() + "\n";
    body += "MODE=" + AccountModeString() + "\n";
    body += "TIMEFRAME=" + (string)(PeriodSeconds(Timeframe) / 60) + "\n";
    body += "LEVERAGE=" + (string)AccountInfoInteger(ACCOUNT_LEVERAGE) + "\n";
@@ -468,6 +471,7 @@ void OnTimer()
            (string)(long)MathMax(0, TimeTradeServer() - tick.time) + "\n";
    }
 
+   body += "POSITIONS=" + (string)PositionsTotal() + "\n";
    for(int j = PositionsTotal()-1; j >= 0; j--)
    {
       string name = PositionGetSymbol(j);
@@ -776,6 +780,18 @@ string AccountModeString()
    if(mode == ACCOUNT_TRADE_MODE_DEMO)    return("DEMO");
    if(mode == ACCOUNT_TRADE_MODE_CONTEST) return("CONTEST");
    if(mode == ACCOUNT_TRADE_MODE_REAL)    return("REAL");
+   return("");
+}
+
+//+------------------------------------------------------------------+
+//| Hedging accounts can hold several positions on one symbol.        |
+//+------------------------------------------------------------------+
+string MarginModeString()
+{
+   long mode = AccountInfoInteger(ACCOUNT_MARGIN_MODE);
+   if(mode == ACCOUNT_MARGIN_MODE_RETAIL_HEDGING) return("HEDGING");
+   if(mode == ACCOUNT_MARGIN_MODE_RETAIL_NETTING) return("NETTING");
+   if(mode == ACCOUNT_MARGIN_MODE_EXCHANGE)       return("EXCHANGE");
    return("");
 }
 

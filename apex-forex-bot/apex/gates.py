@@ -180,7 +180,7 @@ def authorize_order(user_id, *, symbol, side, units, sl=None, tp=None,
                     account=None):
     """The one gate every new position passes, whatever asked for it.
 
-    `account` is {"balance", "floating"} read from the broker just now, for a
+    `account` is {"balance", "floating", "positions"} read from the broker just now, for a
     caller with no running loop. Otherwise the loop's own figures are used.
 
     Order matters: the cheapest and most decisive checks first, so a denied
@@ -432,7 +432,11 @@ def authorize_order(user_id, *, symbol, side, units, sl=None, tp=None,
             "max_data_age_s": (u.get("max_data_age_s")
                                or getattr(cfg, "MAX_DATA_AGE_S", 0) or None),
         }
-        _exp = portfolio.state(d, max_positions=_lim["max_positions"])
+        # A caller with no running loop brings the broker's own list. Positions on
+        # other instruments, and those nobody opened here, count as well.
+        _rows = (account or {}).get("positions")
+        _exp = portfolio.state(d if _rows is None else {**(d or {}), "positions": _rows},
+                               max_positions=_lim["max_positions"])
         _age = None
         _last = (d or {}).get("lastTickTs")
         if _last:

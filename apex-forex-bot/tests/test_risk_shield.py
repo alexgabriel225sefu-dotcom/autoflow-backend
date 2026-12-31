@@ -178,7 +178,8 @@ class Terminal:
         now = int(time.time())
         newest = now // 300 * 300
         code, reply = mb.handle_sync(
-            f"SECRET={self.secret}\nEA_VERSION=2.27\nBROKER_TIME={now}\nUTC_OFFSET=0\nCURRENCY=USD\n"
+            f"SECRET={self.secret}\nEA_VERSION=2.28\nBROKER_TIME={now}\nUTC_OFFSET=0\nCURRENCY=USD\n"
+            f"MARGIN_MODE=HEDGING\nPOSITIONS={hold.count('HOLD=')}\n"
             "SESSION=session\nINSTALL=instance\nMODE=DEMO\nLOGIN=42\nSERVER=Demo-A\n"
             f"TIMEFRAME=5\nBALANCE=10000\nEQUITY={self.equity}\nLEVERAGE=100\nMARKET_WATCH=1\n"
             "WATCH=EURUSD|1.1499|1.1500|100000|0.01|0.01|50|5|4\n" + hold
@@ -223,7 +224,7 @@ ea = Terminal("mt5")
 check("HALTED=0 comes before any command", ea.sync().startswith("OK\nHALTED=0\n"))
 check("OPEN is queued", ea.open("a")["status"] == "QUEUED")
 ea.equity = 9_500
-reply = ea.sync(HOLD)
+reply = ea.sync()
 check("an open loss over the limit holds the queued OPEN back",
       "|OPEN|" not in reply and "HALTED=1\n" in reply, reply)
 ea.equity = 10_000

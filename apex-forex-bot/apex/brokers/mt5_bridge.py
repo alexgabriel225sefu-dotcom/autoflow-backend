@@ -56,6 +56,9 @@ The remaining fields and the legacy single-chart format are below:
     UTC_OFFSET=7200                      TimeTradeServer()-TimeGMT(), 2.24+.
                                           BAR/CANDLE/DEAL times arrive on the
                                           broker clock and are stored as UTC
+    MARGIN_MODE=HEDGING|NETTING|EXCHANGE AccountInfoInteger(ACCOUNT_MARGIN_MODE), 2.28+
+    POSITIONS=2                          every open position on the account, 2.28+;
+                                          HOLD= must describe them all
     LEVERAGE=100                         AccountInfoInteger(ACCOUNT_LEVERAGE)
     CURRENCY=USD                         AccountInfoString(ACCOUNT_CURRENCY), 2.25+
     NEWS=currency|impact|minsToEvent;... high-impact-only, ±4h window, from a
@@ -151,7 +154,7 @@ COMMAND_TTL_S = 90
 
 # BAR and DEAL times arrive on the broker's clock. Nothing here may compare them
 # with UTC until the EA (2.24+) has reported the offset between the two.
-EA_VERSION = "2.27"            # the EA this server expects
+EA_VERSION = "2.28"            # the EA this server expects
 _OFFSET_STEP_S = 900           # real offsets are multiples of 15 minutes
 _CLOCK_TOLERANCE_S = 300       # terminal clock drift accepted
 _CLOCK_MESSAGES = {
@@ -213,13 +216,50 @@ def _currency_issue(st):
             "sizes are calculated in US dollars. Connect a USD demo account.")
 
 
+def _margin_mode(fields):
+    value = fields.get("MARGIN_MODE", "").strip().upper()
+    return value if value in ("HEDGING", "NETTING", "EXCHANGE") else None
+
+
+def _position_count(fields):
+    value = fields.get("POSITIONS", "").strip()
+    return int(value) if value.isascii() and value.isdigit() and len(value) < 7 else None
+
+
+def _position_issue(st):
+    """Why the open positions rule out another one, or None.
+
+    Every position counts, whoever opened it and on whatever instrument. The
+    platform manages one position per instrument, so two of them (possible on a
+    hedging account) leave it unclear which one a stop or a close is for.
+    """
+    if st.get("margin_mode") is None or st.get("position_count") is None:
+        return (f"Update ApexBridge to v{EA_VERSION}. New trades are paused until this "
+                "account reports its position mode and all open positions.")
+    held = [_normalize_symbol(_position_market(st, p)["symbol"]) for p in _positions(st)]
+    if len(held) != st["position_count"]:
+        return ("Some open positions could not be read. New trades are paused until "
+                "ApexBridge reports all of them.")
+    double = sorted({symbol for symbol in held if held.count(symbol) > 1})
+    if double:
+        return (f"There is more than one open position on {', '.join(double)}. New trades are "
+                "paused until only one is left. You can close the others.")
+    return None
+
+
+def _symbol_held(st, market):
+    symbol = _normalize_symbol(market["symbol"])
+    return any(_normalize_symbol(_position_market(st, p)["symbol"]) == symbol
+               for p in _positions(st))
+
+
 def _open_block_reason(st):
     # A wrong currency does not resolve itself, so it is named first.
     if st.get("currency") not in (None, "USD"):
         return _currency_issue(st)
     if st.get("utc_offset") is None:
         return _CLOCK_MESSAGES[st.get("clock_issue") or "confirming"]
-    return _currency_issue(st)
+    return _currency_issue(st) or _position_issue(st)
 
 
 def _risk_stop(user_id, st):
@@ -310,6 +350,9 @@ def _fresh_user_state() -> dict:
         # Deposit currency, or None until a 2.25+ EA reports it. New entries
         # are refused unless it is USD. See _currency_issue().
         "currency": None,
+        # Hedging accounts can hold several positions on one instrument. Both
+        # are None until a 2.28+ EA reports them. See _position_issue().
+        "margin_mode": None, "position_count": None,
         # AccountInfoInteger(ACCOUNT_LEVERAGE) from a 2.12+ EA, or None until
         # it reports one. Account-wide, not per-symbol — MT5 retail accounts
         # cap buying power uniformly across symbols, unlike cTrader's
@@ -1445,7 +1488,7 @@ def _sync_account(user_id, token, fields, candles, deals, acks, records):
             _check_session(user_id, queue, lease, session, time.time())
         except SessionConflict as exc:
             if (str(exc).startswith("session_reconciliation_required")
-                    and fields.get("EA_VERSION") in ("2.21", "2.22", "2.23", "2.23.1", "2.24", "2.25", "2.26", "2.27")):
+                    and fields.get("EA_VERSION") in ("2.21", "2.22", "2.23", "2.23.1", "2.24", "2.25", "2.26", "2.27", "2.28")):
                 ids = [str(c["id"]) for c in queue if _ever_delivered(c)
                        and not _outcome_for(user_id, c["id"])]
                 return 409, f"ERR={exc}\n" + "".join(f"RECOVER={i}\n" for i in ids)
@@ -1478,7 +1521,8 @@ def _sync_account(user_id, token, fields, candles, deals, acks, records):
         else:
             st.pop("markets", None)
             st.pop("tickets", None)
-        st.update(clock_now, currency=_account_currency(fields))
+        st.update(clock_now, currency=_account_currency(fields),
+                  margin_mode=_margin_mode(fields), position_count=_position_count(fields))
         st["generation"] = generation
         st["session"] = session
         prior_ea_version = st.get("ea_version")
@@ -1652,6 +1696,10 @@ def _sync_account(user_id, token, fields, candles, deals, acks, records):
             if (market["ambiguous"] or not _can_open(market, parts[2])
                     or not _quote_available(market)
                     or cmd.get("contract_size", market["contract_size"]) != market["contract_size"]):
+                return False
+            # Once delivered it may be the one that opened this position; sending
+            # it again only asks the EA for its saved answer.
+            if not _ever_delivered(cmd) and _symbol_held(st, market):
                 return False
             # Recheck the grid at dispatch. A change of contract size or
             # volume step must never increase the risk of a queued OPEN.
@@ -2533,6 +2581,9 @@ class MT5Broker:
                 if side not in ("BUY", "SELL") or not all(
                         math.isfinite(float(v)) and float(v) >= 0 for v in (sl or 0, tp or 0)):
                     raise RuntimeError("MT5 invalid order terms")
+                if _symbol_held(st, market):
+                    raise RuntimeError("MT5_OPEN_PAUSED: this instrument already has an open "
+                                       "position. New trades are paused on it until it closes")
                 if "markets" in st and not _quote_available(market):
                     raise RuntimeError("MT5 quote unavailable")
                 if not _can_open(market, side):

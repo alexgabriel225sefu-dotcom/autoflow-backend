@@ -1620,17 +1620,18 @@ def _account_now(broker, dash, balance):
     """
     if (dash or {}).get("equitySource"):
         return None
+    rows = None
     try:
+        rows = broker.get_all_positions() or []
         if hasattr(broker, "floating_loss"):
             floating = broker.floating_loss()
         else:
-            rows = broker.get_all_positions() or []
             priced = broker.get_positions_pnl() if rows else {}
             floating = sum(float(priced[str(row["positionId"])]) for row in rows)
     except Exception as exc:
         print(f"[Shield] open result could not be read: {type(exc).__name__}")
         floating = None
-    return {"balance": balance, "floating": floating}
+    return {"balance": balance, "floating": floating, "positions": rows}
 
 
 def _shield_account(user_id, cfg):

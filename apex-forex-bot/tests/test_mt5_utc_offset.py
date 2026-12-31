@@ -53,7 +53,7 @@ def raises(fn):
 class Terminal:
     """An EA on a broker `offset` seconds from UTC, polling the real bridge."""
 
-    def __init__(self, uid, offset, version="2.27", minutes=5):
+    def __init__(self, uid, offset, version="2.28", minutes=5):
         self.uid, self.offset, self.version, self.minutes = uid, offset, version, minutes
         self.reported = offset
         self.secret = mb.generate_secret(uid)
@@ -77,6 +77,7 @@ class Terminal:
             clock += f"UTC_OFFSET={self.reported}\n"
         if self.version >= "2.25":
             clock += "CURRENCY=USD\n"
+            clock += f"MARGIN_MODE=HEDGING\nPOSITIONS={int(hold)}\n"
         code, reply = mb.handle_sync(
             f"SECRET={self.secret}\nEA_VERSION={self.version}\n{clock}"
             "SESSION=session\nINSTALL=instance\nMODE=DEMO\nLOGIN=42\nSERVER=Demo-A\n"
@@ -111,8 +112,9 @@ for hours in (2, 3, -5):
           [(r["openedAt"], r["closedAt"]) for r in rows] == [(now - 120, now - 60)], rows)
     news_at = datetime.fromisoformat(ea.broker.get_news_events()[0]["time"]).timestamp()
     check(f"{hours:+d}h: news minutes are not shifted", abs(news_at - now - 1800) < 5)
+    ea.sync(hold=False)
     check(f"{hours:+d}h: a new trade is accepted", ea.open()["status"] == "QUEUED"
-          and "|OPEN|" in ea.sync())
+          and "|OPEN|" in ea.sync(hold=False))
     check(f"{hours:+d}h: the order identity keeps the broker's stamp",
           UL._bar_id(got[-1]) == got[-1]["time"] + hours * H)
 
@@ -147,6 +149,7 @@ print("\n[3] daylight saving: +2h becomes +3h")
 ea = Terminal("dst", 2 * H)
 ea.sync()
 before = ea.candles()
+ea.sync(hold=False)
 ea.open("before-dst")
 ea.offset = ea.reported = 3 * H
 reply = ea.sync(bars="")
@@ -154,7 +157,7 @@ check("cached candles are dropped", "no candle" in raises(ea.candles))
 check("the server asks for the window again", "BARS=EURUSD" in reply)
 check("a queued OPEN is held while the offset is unknown", "|OPEN|" not in reply)
 check("a new OPEN is refused", "Confirming" in raises(lambda: ea.open("during-dst")))
-reply = ea.sync()
+reply = ea.sync(hold=False)
 after = ea.candles()
 check("the second +3h sync restores correct UTC bars",
       after[-1]["time"] == int(time.time()) // 300 * 300
@@ -163,7 +166,7 @@ check("the held OPEN is then delivered", "|OPEN|" in reply)
 
 print("\n[4] an older EA (v2.23.1): no OPEN, everything protective still works")
 ea = Terminal("old-ea", 2 * H, version="2.23.1")
-reason = "Update ApexBridge to v2.27"
+reason = "Update ApexBridge to v2.28"
 ea.sync()
 check("OPEN is refused with the reason", reason in raises(ea.open))
 check("the refusal is known not to have reached the broker",
@@ -222,7 +225,7 @@ events = {}      # the decision log needs a shared store
 user_store.set_blob = lambda key, value, ttl_s=None: events.update({key: value})
 _get_blob = user_store.get_blob
 user_store.get_blob = lambda key: events[key] if key in events else _get_blob(key)
-for version, blocked in (("2.23.1", True), ("2.27", False)):
+for version, blocked in (("2.23.1", True), ("2.28", False)):
     ea = Terminal(f"loop-{version}", 2 * H, version=version)
     ea.sync(hold=False, bars=ea.bars(80))
     one_tick(ea)
@@ -297,8 +300,8 @@ check("each bar is judged as soon as it closes",
 
 print("\n[9] the EA")
 ea_source = open(os.path.join(ROOT, "mt5", "ApexBridge.mq5"), encoding="utf-8").read()
-check("it reports the offset", '#property version   "2.27"' in ea_source
-      and '"EA_VERSION=2.27\\n' in ea_source and '"UTC_OFFSET="' in ea_source
+check("it reports the offset", '#property version   "2.28"' in ea_source
+      and '"EA_VERSION=2.28\\n' in ea_source and '"UTC_OFFSET="' in ea_source
       and "brokerTime - (long)TimeGMT()" in ea_source)
 check("it writes the offset to the log", "broker time is UTC" in ea_source)
 news = ea_source[ea_source.index("string BuildNewsEvents()"):][:300]

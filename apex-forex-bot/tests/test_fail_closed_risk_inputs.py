@@ -64,7 +64,8 @@ class Terminal:
         currency = "" if self.currency is None else f"CURRENCY={self.currency}\n"
         newest = now // 300 * 300
         code, reply = mb.handle_sync(
-            f"SECRET={self.secret}\nEA_VERSION=2.27\nBROKER_TIME={now}\nUTC_OFFSET=0\n{currency}"
+            f"SECRET={self.secret}\nEA_VERSION=2.28\nBROKER_TIME={now}\nUTC_OFFSET=0\n{currency}"
+            f"MARGIN_MODE=HEDGING\nPOSITIONS={hold.count('HOLD=')}\n"
             "SESSION=session\nINSTALL=instance\nMODE=DEMO\nLOGIN=42\nSERVER=Demo-A\n"
             "TIMEFRAME=5\nBALANCE=10000\nEQUITY=10000\nLEVERAGE=100\nMARKET_WATCH=1\n"
             + "".join(f"WATCH={name}|{row}\n" for name, row in WATCH.items()) + hold
@@ -198,8 +199,8 @@ check("a manual order on another broker is refused the same way",
 print("\n[3] the account's currency")
 HOLD = "HOLD=EURUSD|11|BUY|0.1|1.1|1.05|1.3|5\n"
 for currency, reason in (("EUR", "This account is in EUR"), ("USC", "This account is in USC"),
-                         (None, "Update ApexBridge to v2.27"), ("", "Update ApexBridge to v2.27"),
-                         ("U$D", "Update ApexBridge to v2.27")):
+                         (None, "Update ApexBridge to v2.28"), ("", "Update ApexBridge to v2.28"),
+                         ("U$D", "Update ApexBridge to v2.28")):
     ea = Terminal(f"currency-{currency}", currency)
     check(f"{currency!r}: OPEN is refused", reason in raises(ea.open), raises(ea.open))
     check(f"{currency!r}: the refusal is known not to have reached the broker",
@@ -234,8 +235,10 @@ held = "HOLD=XAUUSD|12|BUY|0.1|2400|2380.00|2450.00|5\n"
 ea.sync(held)
 check("MODIFY XAUUSD", ea.broker.amend_sltp(12, 2391.239, 2440.001, "XAUUSD")
       and "|MODIFY|12|2391.24|2440.00|" in ea.sync(held))
+ea.sync()
 check("a stop that would round to zero is refused, not sent as no stop",
       "precision" in raises(lambda: ea.open("XAUUSD", 10, 0.001, 2450, key="tiny")))
+ea.sync(held)
 check("the same for MODIFY", ea.broker.amend_sltp(12, 0.001, 2440, "XAUUSD") is False)
 check("unknown decimals fall back to five", mb._price(1.1, {}) == "1.10000")
 

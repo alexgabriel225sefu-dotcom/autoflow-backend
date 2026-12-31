@@ -64,7 +64,7 @@ describe("not linked yet", () => {
     await mount();
     fireEvent.click(await screen.findByRole("button", { name: /generate bridge secret/i }));
     expect(await screen.findByText("s3cr3t-abc")).toBeTruthy();
-    expect(screen.getByText("ApexBridge 2.27")).toBeTruthy();
+    expect(screen.getByText("ApexBridge 2.28")).toBeTruthy();
     expect(screen.getByText(/open market watch/i).textContent).toContain("once to any chart");
     expect(screen.getByText(/shown only once/i)).toBeTruthy();
     expect(screen.getByRole("button", { name: /regenerate/i })).toBeTruthy();
@@ -185,9 +185,9 @@ it("shows stale sync time, upgrade guidance and unconfirmed execution", async ()
 
 it("says why new trades are paused", async () => {
   routes["mt5/status"] = { ok: true, data: { ...ACTIVE_DEMO.data,
-    openBlockReason: "Update ApexBridge to v2.27. New trades are paused." } };
+    openBlockReason: "Update ApexBridge to v2.28. New trades are paused." } };
   await mount();
-  expect(screen.getByRole("alert").textContent).toMatch(/Update ApexBridge to v2\.27/);
+  expect(screen.getByRole("alert").textContent).toMatch(/Update ApexBridge to v2\.28/);
   expect(screen.getByRole("alert").textContent).toMatch(/still close positions/);
 });
 
