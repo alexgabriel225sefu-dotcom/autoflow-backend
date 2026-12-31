@@ -53,7 +53,7 @@ def raises(fn):
 class Terminal:
     """An EA on a broker `offset` seconds from UTC, polling the real bridge."""
 
-    def __init__(self, uid, offset, version="2.24", minutes=5):
+    def __init__(self, uid, offset, version="2.25", minutes=5):
         self.uid, self.offset, self.version, self.minutes = uid, offset, version, minutes
         self.reported = offset
         self.secret = mb.generate_secret(uid)
@@ -75,6 +75,8 @@ class Terminal:
         clock = f"BROKER_TIME={now + self.offset + clock_error}\n"
         if self.version >= "2.24":
             clock += f"UTC_OFFSET={self.reported}\n"
+        if self.version >= "2.25":
+            clock += "CURRENCY=USD\n"
         code, reply = mb.handle_sync(
             f"SECRET={self.secret}\nEA_VERSION={self.version}\n{clock}"
             "SESSION=session\nINSTALL=instance\nMODE=DEMO\nLOGIN=42\nSERVER=Demo-A\n"
@@ -161,7 +163,7 @@ check("the held OPEN is then delivered", "|OPEN|" in reply)
 
 print("\n[4] an older EA (v2.23.1): no OPEN, everything protective still works")
 ea = Terminal("old-ea", 2 * H, version="2.23.1")
-reason = "Update ApexBridge to v2.24"
+reason = "Update ApexBridge to v2.25"
 ea.sync()
 check("OPEN is refused with the reason", reason in raises(ea.open))
 check("the refusal is known not to have reached the broker",
@@ -220,7 +222,7 @@ events = {}      # the decision log needs a shared store
 user_store.set_blob = lambda key, value, ttl_s=None: events.update({key: value})
 _get_blob = user_store.get_blob
 user_store.get_blob = lambda key: events[key] if key in events else _get_blob(key)
-for version, blocked in (("2.23.1", True), ("2.24", False)):
+for version, blocked in (("2.23.1", True), ("2.25", False)):
     ea = Terminal(f"loop-{version}", 2 * H, version=version)
     ea.sync(hold=False, bars=ea.bars(80))
     one_tick(ea)
@@ -295,8 +297,8 @@ check("each bar is judged as soon as it closes",
 
 print("\n[9] the EA")
 ea_source = open(os.path.join(ROOT, "mt5", "ApexBridge.mq5"), encoding="utf-8").read()
-check("v2.24 reports the offset", '#property version   "2.24"' in ea_source
-      and '"EA_VERSION=2.24\\n' in ea_source and '"UTC_OFFSET="' in ea_source
+check("it reports the offset", '#property version   "2.25"' in ea_source
+      and '"EA_VERSION=2.25\\n' in ea_source and '"UTC_OFFSET="' in ea_source
       and "brokerTime - (long)TimeGMT()" in ea_source)
 check("it writes the offset to the log", "broker time is UTC" in ea_source)
 news = ea_source[ea_source.index("string BuildNewsEvents()"):][:300]

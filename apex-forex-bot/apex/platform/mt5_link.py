@@ -373,7 +373,7 @@ def public_status(user_id: str) -> dict:
         "lastSyncAgoSec": ago,
         "lastSyncAt": last_sync or None,
         "eaVersion": st.get("ea_version") if st else None,
-        "expectedEaVersion": "2.24",
+        "expectedEaVersion": mt5_bridge.EA_VERSION,
         # Why new trades are paused, or None. Only meaningful once synced.
         "openBlockReason": mt5_bridge._open_block_reason(st) if st and last_sync else None,
         "needsReconciliation": needs_review,

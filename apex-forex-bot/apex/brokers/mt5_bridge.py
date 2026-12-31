@@ -57,6 +57,7 @@ The remaining fields and the legacy single-chart format are below:
                                           BAR/CANDLE/DEAL times arrive on the
                                           broker clock and are stored as UTC
     LEVERAGE=100                         AccountInfoInteger(ACCOUNT_LEVERAGE)
+    CURRENCY=USD                         AccountInfoString(ACCOUNT_CURRENCY), 2.25+
     NEWS=currency|impact|minsToEvent;... high-impact-only, ±4h window, from a
                                           2.18+ EA's own CalendarEvent* read —
                                           see get_news_events()/news.from_mt5_events()
@@ -148,11 +149,11 @@ COMMAND_TTL_S = 90
 
 # BAR and DEAL times arrive on the broker's clock. Nothing here may compare them
 # with UTC until the EA (2.24+) has reported the offset between the two.
-EA_CLOCK_VERSION = "2.24"
+EA_VERSION = "2.25"            # the EA this server expects
 _OFFSET_STEP_S = 900           # real offsets are multiples of 15 minutes
 _CLOCK_TOLERANCE_S = 300       # terminal clock drift accepted
 _CLOCK_MESSAGES = {
-    "outdated": f"Update ApexBridge to v{EA_CLOCK_VERSION}. New trades are paused "
+    "outdated": f"Update ApexBridge to v{EA_VERSION}. New trades are paused "
                 "until this account reports its time zone.",
     "invalid": "Sync the clock on the computer running MetaTrader. "
                "New trades are paused until it matches UTC.",
@@ -192,10 +193,41 @@ def _clock_state(fields, previous, now):
     return {"utc_offset": reported, "utc_offset_pending": None, "clock_issue": issue}
 
 
-def _open_block_reason(st):
-    if st.get("utc_offset") is not None:
+def _account_currency(fields):
+    """The account's deposit currency from a 2.25+ EA, or None."""
+    value = fields.get("CURRENCY", "").strip().upper()
+    return value if re.fullmatch(r"[A-Z0-9]{2,12}", value) else None
+
+
+def _currency_issue(st):
+    """Why this account cannot be sized, or None. Sizing is in US dollars only."""
+    currency = st.get("currency")
+    if currency == "USD":
         return None
-    return _CLOCK_MESSAGES[st.get("clock_issue") or "confirming"]
+    if currency is None:
+        return (f"Update ApexBridge to v{EA_VERSION}. New trades are paused "
+                "until this account reports its currency.")
+    return (f"This account is in {currency}. New trades are paused because position "
+            "sizes are calculated in US dollars. Connect a USD demo account.")
+
+
+def _open_block_reason(st):
+    # A wrong currency does not resolve itself, so it is named first.
+    if st.get("currency") not in (None, "USD"):
+        return _currency_issue(st)
+    if st.get("utc_offset") is None:
+        return _CLOCK_MESSAGES[st.get("clock_issue") or "confirming"]
+    return _currency_issue(st)
+
+
+def _price(value, market):
+    """A stop or target written with the symbol's own number of decimals."""
+    digits = market.get("digits")
+    text = f"{value or 0:.{digits if digits in range(9) else 5}f}"
+    if value and not float(text):
+        # Zero means "no stop" to the EA.
+        raise RuntimeError("MT5 stop or target is below the symbol's price precision")
+    return text
 
 
 def open_block_reason(user_id):
@@ -263,6 +295,9 @@ def _fresh_user_state() -> dict:
         # Broker clock minus UTC in seconds, or None until confirmed. New
         # entries are refused while it is None. See _clock_state().
         "utc_offset": None, "utc_offset_pending": None, "clock_issue": None,
+        # Deposit currency, or None until a 2.25+ EA reports it. New entries
+        # are refused unless it is USD. See _currency_issue().
+        "currency": None,
         # AccountInfoInteger(ACCOUNT_LEVERAGE) from a 2.12+ EA, or None until
         # it reports one. Account-wide, not per-symbol — MT5 retail accounts
         # cap buying power uniformly across symbols, unlike cTrader's
@@ -1351,7 +1386,7 @@ def _sync_account(user_id, token, fields, candles, deals, acks, records):
             _check_session(user_id, queue, lease, session, time.time())
         except SessionConflict as exc:
             if (str(exc).startswith("session_reconciliation_required")
-                    and fields.get("EA_VERSION") in ("2.21", "2.22", "2.23", "2.23.1", "2.24")):
+                    and fields.get("EA_VERSION") in ("2.21", "2.22", "2.23", "2.23.1", "2.24", "2.25")):
                 ids = [str(c["id"]) for c in queue if _ever_delivered(c)
                        and not _outcome_for(user_id, c["id"])]
                 return 409, f"ERR={exc}\n" + "".join(f"RECOVER={i}\n" for i in ids)
@@ -1384,7 +1419,7 @@ def _sync_account(user_id, token, fields, candles, deals, acks, records):
         else:
             st.pop("markets", None)
             st.pop("tickets", None)
-        st.update(clock_now)
+        st.update(clock_now, currency=_account_currency(fields))
         st["generation"] = generation
         st["session"] = session
         prior_ea_version = st.get("ea_version")
@@ -1979,6 +2014,9 @@ class MT5Broker:
 
     def mt5_order_units(self, units, instrument=None):
         self._fresh()
+        issue = _currency_issue(self._state())
+        if issue:
+            raise RuntimeError(f"MT5: {issue}")
         st = self._check_symbol(instrument)
         return float(_open_lots(st, units) * Decimal(str(_contract_size(st))))
 
@@ -2283,8 +2321,13 @@ class MT5Broker:
                             and _normalize_symbol(instrument) != _normalize_symbol(symbol)):
                         return False
                 cmd_id = _new_command_id()
-                digits = max(5, st.get("markets", {}).get(sym_for_ea, {}).get("digits", 5))
-                line = (f"{cmd_id}|MODIFY|{ticket}|{sl_v:.{digits}f}|{tp_v:.{digits}f}|"
+                terms = st["markets"][sym_for_ea] if "tickets" in st else st
+                try:
+                    sl_text, tp_text = _price(sl_v, terms), _price(tp_v, terms)
+                except RuntimeError as exc:
+                    print(f"[MT5:{self.user_id}] amend_sltp refused: {exc}")
+                    return False
+                line = (f"{cmd_id}|MODIFY|{ticket}|{sl_text}|{tp_text}|"
                         f"{login}|{server}|{expires_at}")
                 new_cmd = {"id": cmd_id, "line": line, "login": login,
                            "server": server, "symbol": sym_for_ea,
@@ -2409,7 +2452,7 @@ class MT5Broker:
                     raise RuntimeError("STOP_REQUESTED")
                 blocked = _open_block_reason(st)
                 if blocked:
-                    raise RuntimeError(f"MT5_CLOCK_UNVERIFIED: {blocked}")
+                    raise RuntimeError(f"MT5_OPEN_PAUSED: {blocked}")
                 if side not in ("BUY", "SELL") or not all(
                         math.isfinite(float(v)) and float(v) >= 0 for v in (sl or 0, tp or 0)):
                     raise RuntimeError("MT5 invalid order terms")
@@ -2424,9 +2467,8 @@ class MT5Broker:
                 cmd_id = _stable_command_id(
                     self.user_id, intent_id if intent_id is not None else intent_key,
                     durable_decision=intent_id is not None)
-                digits = max(5, market.get("digits") or 5)
                 line = (f"{cmd_id}|OPEN|{side}|{lots:.{precision}f}|"
-                        f"{(sl or 0):.{digits}f}|{(tp or 0):.{digits}f}|"
+                        f"{_price(sl, market)}|{_price(tp, market)}|"
                         f"{sym_for_ea}|{login}|{server}|{expires_at}")
             new_cmd = {"id": cmd_id, "line": line, "login": login,
                        "server": server, "symbol": sym_for_ea,

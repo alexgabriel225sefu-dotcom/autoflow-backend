@@ -129,7 +129,9 @@
 // times stay on the broker's clock; the server converts them. Without this
 // line the server opens no new trades. The offset is printed to the Experts log.
 // NEWS= minutes are now measured from TimeTradeServer(), not the last tick.
-#property version   "2.24"
+// v2.25 adds CURRENCY= (the account's deposit currency). The server sizes in US
+// dollars, so it opens no new trades on an account that is not in USD.
+#property version   "2.25"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -418,7 +420,7 @@ void OnTimer()
    long brokerTime = (long)TimeTradeServer();
    long utcOffset = brokerTime - (long)TimeGMT();
    LogUtcOffset(utcOffset);
-   body += "EA_VERSION=2.24\nBROKER_TIME=" + (string)brokerTime + "\n";
+   body += "EA_VERSION=2.25\nBROKER_TIME=" + (string)brokerTime + "\n";
    body += "UTC_OFFSET=" + (string)utcOffset + "\n";
    body += recovery;
    body += "INSTALL=" + g_installId + "\n";
@@ -433,6 +435,7 @@ void OnTimer()
    body += "SERVER=" + AccountInfoString(ACCOUNT_SERVER) + "\n";
    body += "BALANCE=" + DoubleToString(AccountInfoDouble(ACCOUNT_BALANCE), 2) + "\n";
    body += "EQUITY=" + DoubleToString(AccountInfoDouble(ACCOUNT_EQUITY), 2) + "\n";
+   body += "CURRENCY=" + AccountInfoString(ACCOUNT_CURRENCY) + "\n";
    body += "MODE=" + AccountModeString() + "\n";
    body += "TIMEFRAME=" + (string)(PeriodSeconds(Timeframe) / 60) + "\n";
    body += "LEVERAGE=" + (string)AccountInfoInteger(ACCOUNT_LEVERAGE) + "\n";

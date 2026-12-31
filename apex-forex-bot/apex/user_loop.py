@@ -1,4 +1,5 @@
 """Per-user trading loop manager — each client gets their own isolated loop."""
+import math
 import os
 import threading
 import time
@@ -351,11 +352,34 @@ def leverage_for_symbol(broker, cfg, symbol, *, user_id=None, now=None):
     return None
 
 
+_DAILY_PNL_UNKNOWN = ("today's profit and loss could not be read, so no new trade "
+                      "was opened")
+
+
+def _realised_today(user_id):
+    """Today's realised P&L. Unknown raises: it must never size a trade as zero."""
+    realised = strategies.daily_pnl(user_id)
+    if realised is None:
+        raise RuntimeError(_DAILY_PNL_UNKNOWN)
+    return realised
+
+
+def _open_loss(dash):
+    """The dashboard's open loss (never a gain). Raises when it is not a number."""
+    try:
+        floating = float((dash or {}).get("floatingPnl") or 0)
+    except (TypeError, ValueError):
+        floating = math.nan
+    if not math.isfinite(floating):
+        raise RuntimeError(_DAILY_PNL_UNKNOWN)
+    return min(0.0, floating)
+
+
 def _daily_order_pnl(user_id, dash):
     """Match the daily stop by counting broker floating losses, never open gains."""
-    realised = float(strategies.get_session(user_id).get("dailyPnL") or 0)
+    realised = _realised_today(user_id)
     if dash and dash.get("equitySource") == "broker":
-        realised += min(0.0, float(dash.get("floatingPnl") or 0))
+        realised += _open_loss(dash)
     return realised
 
 
@@ -1999,9 +2023,9 @@ def _mt5_signal_id(timeframe, symbol, action, bar):
 
 def _mt5_open_ok(broker, user_id, dash, balance, limit_pct, units, symbol, price, stop):
     """A daily ceiling is binding even inside the per-trade sizing tolerance."""
-    realised = float(strategies.get_session(user_id).get("dailyPnL") or 0)
+    realised = _realised_today(user_id)
     # Use the larger loss from account equity or the dashboard. Ignore open gains.
-    floating = min(0.0, broker.floating_loss(), float((dash or {}).get("floatingPnl") or 0))
+    floating = min(broker.floating_loss(), _open_loss(dash))
     remaining = forex.daily_loss_headroom_usd(balance, limit_pct, realised + floating)
     return bool(units > 0 and stop and stop > 0 and
                 0 < forex.floor_risk_at(units, symbol, price, stop) <= remaining)
@@ -4578,6 +4602,15 @@ def _loop(user_id, alert_fn, gen=None):
             # which would also abandon management of an open position.
             # 0 = unlimited, so the cap can be switched off deliberately
             # instead of by accident.
+            #
+            # Both limits read the same counters. If those could not be read,
+            # neither limit can be checked, so nothing new opens.
+            if entry_ok:
+                try:
+                    _daily_order_pnl(user_id, dash)
+                except RuntimeError as _dpe:
+                    entry_ok = False
+                    _skip(str(_dpe))
             if entry_ok:
                 _max_td = int(getattr(cfg, "MAX_TRADES_DAY", 0) or 0)
                 if _max_td > 0:
@@ -6525,9 +6558,12 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
         except Exception:
             return {"ok": False, "side": side, "symbol": sym,
                     "error": "cannot validate order against broker volume limits"}
+        try:
+            day_pnl = _daily_order_pnl(user_id, dash)
+        except RuntimeError as exc:
+            return {"ok": False, "side": side, "symbol": sym, "error": str(exc)}
         headroom = forex.daily_loss_headroom_usd(
-            sizing_balance, float(getattr(cfg, "MAX_DAILY_LOSS_PCT", 4.0)),
-            _daily_order_pnl(user_id, dash))
+            sizing_balance, float(getattr(cfg, "MAX_DAILY_LOSS_PCT", 4.0)), day_pnl)
         if not forex.floor_risk_ok(units, sym, price, stop_pips_eff,
                                    sizing_balance * cfg.RISK_PER_TRADE,
                                    hard_ceiling_usd=headroom):
