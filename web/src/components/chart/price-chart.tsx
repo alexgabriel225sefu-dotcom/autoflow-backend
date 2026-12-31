@@ -51,6 +51,8 @@ export type PriceChartProps = {
   /** Entry / stop / target lines. From the positions read, never guessed. */
   positions?: readonly PositionOverlay[];
   markers?: readonly ChartMarker[];
+  /** Bars (by index) to bring into view. Null shows everything again. */
+  focus?: { from: number; to: number } | null;
   height?: number;
 };
 
@@ -148,7 +150,7 @@ function syncLine(
 
 function Canvas({
   bars, symbol, timeframe, overlay = null, showRsi = false,
-  positions = [], markers = [], height = 360,
+  positions = [], markers = [], focus, height = 360,
 }: Omit<PriceChartProps, "candles"> & { bars: ChartBar[] }) {
   const box = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -309,13 +311,22 @@ function Canvas({
     if (!series) return;
     const theme = readTheme();
     const list = snapMarkers(JSON.parse(markersSig) as ChartMarker[], bars).map((m) => ({
-      time: m.time as UTCTimestamp, position: "aboveBar" as const, shape: "circle" as const,
+      time: m.time as UTCTimestamp, shape: m.shape ?? "circle",
+      position: m.at === "below" ? "belowBar" as const : "aboveBar" as const,
       text: m.label,
       color: (m.tone === "long" ? theme.up : m.tone === "short" ? theme.down : theme.crosshair) ?? "#888888",
     }));
     if (markerRef.current) markerRef.current.setMarkers(list);
     else if (list.length) markerRef.current = createSeriesMarkers(series, list);
   }, [markersSig, bars, themeVersion]);
+
+  // Asked-for view. Left out entirely, the chart never moves the user's view.
+  useEffect(() => {
+    const scale = chartRef.current?.timeScale();
+    if (!scale || focus === undefined) return;
+    if (focus) scale.setVisibleLogicalRange(focus);
+    else scale.fitContent();
+  }, [focus]);
 
   const shown = useMemo(() => {
     const byTime = new Map(bars.map((b) => [b.time, b]));

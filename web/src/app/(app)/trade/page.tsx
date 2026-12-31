@@ -12,6 +12,7 @@ import { useDebounced } from "@/lib/use-debounced";
 import { ConfirmAction } from "@/components/app/shell";
 import { fireStartConfetti } from "@/components/app/start-confetti";
 import { AUTOMATION_LEVELS } from "@/components/app/plain";
+import { SetupBacktest } from "@/components/app/setup-backtest";
 import { ErrorNotice, Spinner } from "@/components/app/state";
 import { SegmentedControl } from "@/components/app/segmented";
 import { SetupSummary } from "@/components/app/setup-summary";
@@ -565,6 +566,11 @@ export default function TradePage() {
             <p className="muted trade-note">Could not read the risk preview right now.</p>
           ) : null}
           {tfWarning ? <div className="notice notice-warn" role="status">{tfWarning}</div> : null}
+          <SetupBacktest setup={{
+            symbols: [c.symbol], timeframe: c.timeframe,
+            ...(c.strategy ? { strategy: c.strategy.id } : { sourceRuleId: c.custom?.ruleDocId }),
+            stopLossPips: Number(c.stopLossPips), takeProfitPips: Number(c.takeProfitPips),
+          }} />
           {c.account === "live" && action.kind === "live_closed" ? (
             <div className="notice notice-warn" role="status">
               <strong>{action.label}.</strong> {action.reason}{" "}
