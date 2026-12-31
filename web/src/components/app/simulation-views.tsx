@@ -11,9 +11,10 @@ import {
   AccountHint, CandleReadStatus, SimulationFailure, SimulationHead, useCandleRead,
 } from "@/components/app/simulation-shared";
 import {
-  BacktestResultCard, ForwardLedger, OverfitResultCard, RiskGuardResultCard, RuleLayerResultCard,
-  type BacktestResult, type ForwardEvent, type OverfitResult, type RiskGuardResult, type RuleLayerResult,
+  ForwardLedger, OverfitResultCard, RiskGuardResultCard, RuleLayerResultCard,
+  type ForwardEvent, type OverfitResult, type RiskGuardResult, type RuleLayerResult,
 } from "@/components/app/simulation-result-cards";
+import { BacktestResultCard, type BacktestResult } from "@/components/app/backtest-result";
 
 const DISCLAIMER = "Backtest results are hypothetical and do not predict future performance.";
 const Head = SimulationHead;
@@ -21,10 +22,14 @@ const Failure = SimulationFailure;
 const ReadStatus = CandleReadStatus;
 export { ReplayView };
 
-type RuleRead = { rule: Record<string, unknown> };
 export function availableBacktestRules(rules: RuleSummary[] | undefined) {
   return (Array.isArray(rules) ? rules : []).filter((rule) => rule.state === "active");
 }
+const COST_FIELDS = [
+  ["spreadPips", "Spread", "1.5"], ["slippagePips", "Slippage", "0.5"], ["commissionPips", "Commission", "0"],
+  ["swapLongPips", "Swap per night, buy", ""], ["swapShortPips", "Swap per night, sell", ""],
+] as const;
+
 export function BacktestView() {
   const rules = useRead<{ rules: RuleSummary[] }>("rules", 60_000);
   const list = useMemo(() => (rules.result?.ok && Array.isArray(rules.result.data?.rules)
@@ -38,29 +43,20 @@ export function BacktestView() {
   const selected = list.find((r) => r.ruleDocId === ruleId);
   const symbol = symbolPick ?? selected?.symbols?.[0] ?? "EURUSD";
   const timeframe = timeframePick ?? selected?.timeframe ?? "1h";
-  const [spread, setSpread] = useState("1.5");
-  const [slippage, setSlippage] = useState("0.5");
-  const [commission, setCommission] = useState("0");
+  const [bars, setBars] = useState("500");
+  const [costs, setCosts] = useState<Record<string, string>>(
+    Object.fromEntries(COST_FIELDS.map(([key, , start]) => [key, start])));
   const [result, setResult] = useState<ApiResult<BacktestResult> | null>(null);
   const [busy, setBusy] = useState(false);
-  const { accounts, candles } = useCandleRead(symbol, timeframe, 30);
-  const rule = useRead<RuleRead>(ruleId ? `rules/${encodeURIComponent(ruleId)}` : null, 0);
-  const candleData = candles.result?.ok ? candles.result.data : null;
-  const equityCandles = useMemo(() => (result?.ok ? (result.data.equityCurve ?? [])
-    .filter((point): point is { equity: number; timestamp?: number } => typeof point.equity === "number")
-    .map((point) => ({ open: point.equity, high: point.equity, low: point.equity,
-      close: point.equity, time: point.timestamp })) : []), [result]);
   async function run() {
-    if (!rule.result?.ok || candleData?.status !== "ok" || !candleData.candles?.length) return;
     setBusy(true);
     setResult(await api<BacktestResult>("backtest", { method: "POST", body: {
-      ruleDocId: ruleId, candles: candleData.candles, symbol, timeframe,
-      spreadPips: Number(spread), slippagePips: Number(slippage), commission: Number(commission),
+      ruleDocId: ruleId, symbol, timeframe, bars: Number(bars), ...costs,
     }}));
     setBusy(false);
   }
   return <main>
-    <Head title="Realistic backtest" detail="Run a selected rule over a bounded historical window" />
+    <Head title="Backtest" detail="See where a rule would have traded, and what the costs take" />
     <p className="notice" role="note">{DISCLAIMER}</p>
     {rules.loading && !rules.result ? <Spinner label="Reading available rules" /> : null}
     <Failure result={rules.result} retry={rules.reload} />
@@ -68,23 +64,18 @@ export function BacktestView() {
     {list.length ? <section className="card">
       <div className="grid grid-3">
         <label>Rule<select className="input" value={ruleId} onChange={(e) => { setRuleId(e.target.value); setSymbol(null); setTimeframe(null); }}>{list.map((r) => <option key={r.ruleDocId} value={r.ruleDocId}>{r.name}</option>)}</select></label>
-        <label>Spread (pips)<input className="input" inputMode="decimal" value={spread} onChange={(e) => setSpread(e.target.value)} /></label>
-        <label>Slippage (pips)<input className="input" inputMode="decimal" value={slippage} onChange={(e) => setSlippage(e.target.value)} /></label>
-      </div>
-      <div className="grid grid-3">
         <label>Symbol<input className="input" value={symbol} onChange={(e) => setSymbol(e.target.value.toUpperCase())} /></label>
         <label>Timeframe<select className="input" value={timeframe} onChange={(e) => setTimeframe(e.target.value)}>{TIMEFRAMES.map((t) => <option key={t}>{t}</option>)}</select></label>
-        <label>Commission (price points)<input className="input" inputMode="decimal" value={commission} onChange={(e) => setCommission(e.target.value)} /></label>
+        <label>History<select className="input" value={bars} onChange={(e) => setBars(e.target.value)}>{["250", "500", "1000"].map((n) => <option key={n} value={n}>{n} bars</option>)}</select></label>
+        {COST_FIELDS.map(([key, label]) => <label key={key}>{label} (pips)<input className="input" inputMode="decimal" value={costs[key]}
+          placeholder={key.startsWith("swap") ? "not included" : undefined}
+          onChange={(e) => setCosts((c) => ({ ...c, [key]: e.target.value }))} /></label>)}
       </div>
-      <AccountHint accounts={accounts} />
-      {rule.result && !rule.result.ok ? <Failure result={rule.result} retry={rule.reload} /> : null}
-      <button className="btn" onClick={() => void run()} disabled={busy || candles.loading || !rule.result?.ok}>{busy ? "Running…" : "Run backtest"}</button>
+      <p className="muted">Swap is negative when you pay it. Your broker lists it in the symbol&rsquo;s details.</p>
+      <button className="btn" onClick={() => void run()} disabled={busy}>{busy ? "Running…" : "Run backtest"}</button>
     </section> : null}
-    {candles.loading && !candles.result ? <Spinner label="Reading historical candles" /> : null}
-    <Failure result={candles.result} retry={candles.reload} />
-    <ReadStatus data={candleData} empty="The broker returned no candles for this window." />
     {result && !result.ok ? <ErrorNotice error={result} /> : null}
-    {result?.ok ? <BacktestResultCard result={result.data} equityCandles={equityCandles} /> : null}
+    {result?.ok ? <BacktestResultCard result={result.data} /> : null}
   </main>;
 }
 

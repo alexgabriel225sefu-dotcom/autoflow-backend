@@ -1451,9 +1451,19 @@ def _roadmap_analysis(route, payload, *, user_id=None):
         # that copy.  Backtest results are still account-scoped evidence, so
         # resolve the active document from the caller's store just like the
         # replay, forward and overfit routes do.
-        rule = _selected_rule(user_id, payload.get("ruleDocId"))
+        setup = payload.get("setup")
+        if setup is not None:
+            from apex.platform import automation_setup as _asetup
+            rule = _asetup.backtest_rule(user_id, setup)
+            payload = dict(payload, symbol=setup["symbols"][0], timeframe=setup["timeframe"])
+        else:
+            rule = _selected_rule(user_id, payload.get("ruleDocId"))
         if rule is None:
             return _err(409, "RULE_REQUIRED", "an active rule could not be read")
+        if payload.get("candles") is None:
+            from apex.platform import backtest_run as _btrun
+            _spend_broker_read(user_id)
+            return _ok(_btrun.latest(user_id, rule, payload))
         return _ok(_backtest.run(
             payload.get("candles"), initial_balance=payload.get("initialBalance"),
             spread_pips=float(payload.get("spreadPips") or 0),

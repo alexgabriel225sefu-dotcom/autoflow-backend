@@ -215,6 +215,12 @@ describe("positionOverlays", () => {
 });
 
 describe("snapMarkers", () => {
+  it("returns them in time order, which the chart library requires", () => {
+    const bars = [60, 120, 180].map((time) => ({ time, open: 1, high: 1, low: 1, close: 1 }));
+    const at = (time: number, label: string) => ({ time, label, tone: "neutral" as const });
+    expect(snapMarkers([at(180, "c"), at(60, "a"), at(180, "d")], bars).map((m) => m.label)).toEqual(["a", "c", "d"]);
+  });
+
   it("moves a marker onto the nearest bar time", () => {
     const bars = [bar(100, 1), bar(200, 1), bar(300, 1)];
     const out = snapMarkers([{ time: 240, label: "x", tone: "long" }], bars);
