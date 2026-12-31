@@ -379,6 +379,8 @@ def _open_loss(dash):
 def _daily_order_pnl(user_id, dash):
     """Match the daily stop by counting broker floating losses, never open gains."""
     realised = _realised_today(user_id)
+    if (dash or {}).get("closesUnsaved"):
+        raise RuntimeError(_DAILY_PNL_UNKNOWN)
     if dash and dash.get("equitySource") == "broker":
         realised += _open_loss(dash)
     return realised
@@ -2330,6 +2332,56 @@ def _loop(user_id, alert_fn, gen=None):
     if _cleared_at_start:
         _persist_risk_state()
 
+    def _count_untracked_closes(positions, current):
+        """Count closes that no other path counted.
+
+        The other paths need to have seen the position open. One that opened and
+        closed between two checks, that closed while the loop was down, or that
+        shared its symbol with another is only in the broker's closing deals. A
+        close from the app is journalled there but not counted.
+        """
+        nonlocal loss_streak, unread_closes, streak_unreadable_day
+        nonlocal last_loss_at, last_close_at
+        closed = _cash.closed
+        if positions is None or not closed:
+            return
+        # Seen open this tick: the path that tracks it reports it on the next one.
+        tracked = {str(p.get("positionId")) for p in [*positions, current or {}]}
+        journal = {str(row.get("positionId")): row.get("closeReason")
+                   for row in user_store.load_trades(user_id)}
+        for pid, row in closed.items():
+            if pid in tracked or (hasattr(broker, "close_pending") and broker.close_pending(pid)):
+                continue
+            if pid in journal and journal[pid] not in ("MANUAL", "EMERGENCY_STOP"):
+                _cash.counted(pid)
+                continue
+            whole, net = _cash.split(pid, row["net"], False)
+            rec = {"action": "CLOSE", "symbol": row["symbol"], "side": row["side"],
+                   "entryPrice": row["entryPrice"], "price": row["exitPrice"],
+                   "positionId": pid, "grossPnl": row["grossPnl"],
+                   "costUsd": abs(row["commissionUsd"] or 0.0), "netPnl": whole,
+                   "balance": round(paper_balance, 2),
+                   "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                   "reasoning": "closed at broker", "closeReason": "BROKER_CLOSE"}
+            if pid not in journal:
+                _log_trade(user_id, rec)
+                dash["trades"] = [rec, *dash["trades"]][:50]
+            last_close_at = time.time()
+            if whole < 0:
+                loss_streak += 1
+                last_loss_at = last_close_at
+            elif whole > 0:
+                loss_streak = 0
+                unread_closes = 0   # a known win ends the run, unread closes included
+                streak_unreadable_day = None
+            _persist_risk_state()
+            strategies.record_trade(whole > 0, net, dash.get("startBalance") or paper_balance,
+                                    user_id=user_id, symbol=row["symbol"])
+            _cash.counted(pid)
+            if alert_fn and pid not in journal:
+                alert_fn(user_id, {"action": "BROKER_CLOSE_MULTI", "symbol": row["symbol"],
+                                   "netPnl": whole, "balance": round(paper_balance, 2)})
+
     def _persist_open_snapshot(pos):
         return _persist_open_position(user_id, cfg, pos)
 
@@ -3459,6 +3511,7 @@ def _loop(user_id, alert_fn, gen=None):
                 if not dash["balStale"]:
                     _in_out = _settle_cash(_cash, broker, paper_balance, user_id,
                                            dash.get("startBalance") or paper_balance)
+                    dash["closesUnsaved"] = _cash.unsaved
                     if _in_out and _base_settled:
                         dash["startBalance"] = dash.get("startBalance", prev_balance) + _in_out
                     _base_settled = _base_settled or _in_out is not None
@@ -3551,6 +3604,7 @@ def _loop(user_id, alert_fn, gen=None):
                             alert_fn(user_id, result)
                     # Clear the snapshot either way — the position is gone.
                     _persist_open_snapshot(None)
+                _count_untracked_closes(all_positions, open_pos)
 
                 # Client-side protective stop: if the broker somehow holds the
                 # position without a stop — or price already crossed it — close
@@ -5692,6 +5746,7 @@ def _loop(user_id, alert_fn, gen=None):
                                 streak_unreadable_day = None
                             result = {"action": "CLOSE", "symbol": symbol, "price": exit_fill,
                                       "entryPrice": entry_fill, "grossPnl": round(gross, 2),
+                                      "positionId": _order_res.get("positionId"),
                                       "costUsd": round(cost_usd, 2), "netPnl": round(net, 2),
                                       "balance": round(paper_balance, 2), "time": now_str,
                                       "reasoning": "broker rejected the stop-loss attach — "

@@ -297,5 +297,90 @@ broker._ctid = lambda: 1
 broker._rpc = lambda *a: SimpleNamespace(deal=[deal(-30, 100), deal(-20, 100)])
 check("two closing deals are one result", broker.get_closed_deal_pnl(5)["netPnl"] == -50.0)
 
+print("\n[8] opened and closed between two checks")
+
+
+def streaks(a):
+    return user_store.load(a.uid).get("loss_streak")
+
+
+for name, other in (("flat", None), ("other-symbol", "GBPUSD"), ("same-symbol", "EURUSD")):
+    b = Account("between-" + name)
+    if other:
+        b.open("7", other)
+    b.run(lambda: (b.open("9"), b.close("9", 1.0, -500.0)), lambda: None, lambda: None)
+    check(f"{name}: the loss is today's, once", seen(b) == (-500.0, 1, 10_000.0, 10_000.0), seen(b))
+    check(f"{name}: and one loss in a row", streaks(b) == 1, streaks(b))
+    row = [r for r in user_store.load_trades(b.uid) if r["positionId"] == "9"]
+    check(f"{name}: it is in the journal once, from the broker's own record",
+          len(row) == 1 and (row[0]["symbol"], row[0]["side"], row[0]["netPnl"]) == ("EURUSD", "BUY", -500.0), row)
+    b.restart().run(lambda: None)
+    check(f"{name}: a restart does not count it again", b.day == -500.0 and streaks(b) == 1, seen(b))
+b = Account("same-symbol-seen")
+b.open("7")
+b.open("9")
+b.run(lambda: b.close("9", 1.0, -500.0), lambda: None, lambda: None)
+check("one of two on a symbol closes", b.day == -500.0 and b.session["totalTrades"] == 1, seen(b))
+b.run(lambda: b.close("7", 1.0, -100.0), lambda: None)
+check("then the other", b.day == -600.0 and b.session["totalTrades"] == 2, seen(b))
+b = Account("while-stopped")
+b.run()
+b.open("9", "GBPUSD")
+b.close("9", 1.0, -500.0)
+b.restart().run(lambda: None)
+check("while the loop was down", b.day == -500.0 and b.session["totalTrades"] == 1
+      and b.session["peakBalance"] == 10_000.0, seen(b))
+
+b = Account("manual")
+b.open("7")
+
+
+def by_hand():
+    """What force_close leaves when the broker answers at once: a journal row only."""
+    held = dict(b.held["7"], positionId="7", side="BUY")
+    b.close("7", 1.0, -300.0)
+    UL._log_trade(b.uid, {"action": "CLOSE", "symbol": "EURUSD", "entryPrice": 1.15, "netPnl": -299.0,
+                          "time": "2027-01-01 00:00:00", "closeReason": "MANUAL"}, held)
+
+
+b.run(by_hand, lambda: None, lambda: None)
+check("a close from the app is today's loss too, once", b.day == -300.0 and b.session["totalTrades"] == 1
+      and streaks(b) == 1 and len(user_store.load_trades(b.uid)) == 1, seen(b))
+
+print("\n[9] what was counted cannot be stored")
+
+
+def lost(user_id, updates, strict=False, expect_version=None, _real=user_store.update):
+    """The store as it behaves when a write does not land."""
+    if cash_ledger.FIELD not in updates:
+        return _real(user_id, updates, strict=strict, expect_version=expect_version)
+    if strict:
+        raise user_store.PersistenceError("not stored")
+    return False
+
+
+def opens_allowed(a):
+    try:
+        UL._daily_order_pnl(a.uid, UL.get_dash(a.uid))
+        return True
+    except RuntimeError:
+        return False
+
+
+b = Account("unsaved")
+b.open("7")
+down = patch.object(user_store, "update", lost)
+b.run(lambda: (down.start(), b.close("7", 0.5, -400.0)))
+down.stop()
+check("no new trade while the result is not stored", not opens_allowed(b))
+b.restart().run(lambda: None)
+check("it is counted once it can be stored, and trades may open", b.day == -400.0 and opens_allowed(b), seen(b))
+b.restart().run(lambda: b.close("7", 0.5, -100.0), lambda: None)
+check("the rest is not counted twice", b.day == -500.0 and b.session["totalTrades"] == 1, seen(b))
+b = Account("unsaved-then-back")
+b.open("7")
+b.run(lambda: (down.start(), b.close("7", 0.5, -400.0)), down.stop, lambda: None)
+check("the same loop recovers by itself", b.day == -400.0 and opens_allowed(b), seen(b))
+
 print(f"\n{'ALL PASSED' if not _fails else f'FAILED ({len(_fails)}): {_fails}'}\n")
 sys.exit(1 if _fails else 0)

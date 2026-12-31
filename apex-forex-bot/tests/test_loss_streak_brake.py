@@ -119,7 +119,7 @@ check("unread closes are kept and persisted",
 inc = len(re.findall(r"unread_closes \+= 1", SRC))
 check("every close site that can have no P&L counts it as unread", inc == 3)
 wins = len(re.findall(r"unread_closes = 0   # a known win", SRC))
-check("every known win clears the unread count", wins == 8)
+check("every known win clears the unread count", wins == 9)
 clear = SRC[SRC.index("def _clear_stale_streak"):SRC.index("_cleared_at_start =")]
 check("the new trading day clears both counters",
       "unread_closes = 0" in clear and "loss_streak = 0" in clear
