@@ -97,7 +97,11 @@ def _mutate(owner, fn):
 
 def notify(user_id, *, type, title, body="", level=INFO, link=None,
            correlation_id=None, ts=None):
-    """Record something a person should see. Returns the notification."""
+    """Record something a person should see and attempt optional delivery.
+
+    Delivery is deliberately best effort. A provider outage or malformed
+    channel configuration can never make this notification write fail.
+    """
     if type not in TYPES:
         raise ValueError(f"type must be one of {', '.join(TYPES)}, "
                          f"got {type!r}")
@@ -118,6 +122,14 @@ def notify(user_id, *, type, title, body="", level=INFO, link=None,
         "readAt": None,
     }
     _mutate(str(user_id), lambda rows: [row] + rows)
+    try:
+        from apex.platform import notification_delivery as _delivery
+        row["delivery"] = {
+            "status": "queued" if _delivery.enqueue(str(user_id), row)
+            else "dropped",
+        }
+    except Exception as exc:  # noqa: BLE001 - never affect the trading caller
+        print(f"[Notifications] delivery failed ({exc.__class__.__name__})")
     return row
 
 

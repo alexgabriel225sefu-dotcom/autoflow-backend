@@ -8,6 +8,7 @@ import type { CtraderStatus, Me } from "@/lib/api";
 import { AppearanceControls } from "@/components/app/appearance-controls";
 import { YourData } from "@/components/app/your-data";
 import { resendConfirmation } from "@/components/auth/resend-confirmation";
+import { NotificationPreferences } from "@/components/app/notification-preferences";
 
 export default function SettingsPage() {
   const me = useRead<Me>("me");
@@ -91,6 +92,8 @@ export default function SettingsPage() {
         <div className="card-head"><h2>Appearance</h2></div>
         <AppearanceControls />
       </section>
+
+      <NotificationPreferences />
 
       <section className="card">
         <div className="card-head"><h2>Broker</h2></div>

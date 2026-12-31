@@ -62,6 +62,9 @@ _A4T_CATEGORY = {
     "jnote": "journal",
     "notify": "notifications", "notifylock": "notifications",
     "shield": "riskLimits", "shieldlock": "riskLimits",
+    # The storage key is notification-delivery; keep the prefix token mapped
+    # too because the key-kind audit intentionally scans identifier prefixes.
+    "notification-delivery": "notifications", "notification": "notifications",
     "licence": "licence",
     "ctrader": "ctraderLink", "ctlink": "ctraderLink",
     "automation": "automation", "autolock": "automation",
