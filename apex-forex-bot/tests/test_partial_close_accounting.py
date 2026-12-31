@@ -54,7 +54,7 @@ class Account:
         now = int(time.time())
         newest = now // 300 * 300
         code, reply = mb.handle_sync(
-            f"SECRET={self.secret}\nEA_VERSION=2.28\nBROKER_TIME={now}\nUTC_OFFSET=0\nCURRENCY=USD\n"
+            f"SECRET={self.secret}\nEA_VERSION=2.29\nBROKER_TIME={now}\nUTC_OFFSET=0\nCURRENCY=USD\n"
             f"MARGIN_MODE=HEDGING\nPOSITIONS={len(self.held)}\n"
             "SESSION=session\nINSTALL=instance\nMODE=DEMO\nLOGIN=42\nSERVER=Demo-A\n"
             f"TIMEFRAME=5\nBALANCE={self.balance}\nEQUITY={self.balance}\nLEVERAGE=100\nMARKET_WATCH=1\n"

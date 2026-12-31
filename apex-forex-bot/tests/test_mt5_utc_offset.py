@@ -53,7 +53,7 @@ def raises(fn):
 class Terminal:
     """An EA on a broker `offset` seconds from UTC, polling the real bridge."""
 
-    def __init__(self, uid, offset, version="2.28", minutes=5):
+    def __init__(self, uid, offset, version="2.29", minutes=5):
         self.uid, self.offset, self.version, self.minutes = uid, offset, version, minutes
         self.reported = offset
         self.secret = mb.generate_secret(uid)
@@ -166,7 +166,7 @@ check("the held OPEN is then delivered", "|OPEN|" in reply)
 
 print("\n[4] an older EA (v2.23.1): no OPEN, everything protective still works")
 ea = Terminal("old-ea", 2 * H, version="2.23.1")
-reason = "Update ApexBridge to v2.28"
+reason = "Update ApexBridge to v2.29"
 ea.sync()
 check("OPEN is refused with the reason", reason in raises(ea.open))
 check("the refusal is known not to have reached the broker",
@@ -225,7 +225,7 @@ events = {}      # the decision log needs a shared store
 user_store.set_blob = lambda key, value, ttl_s=None: events.update({key: value})
 _get_blob = user_store.get_blob
 user_store.get_blob = lambda key: events[key] if key in events else _get_blob(key)
-for version, blocked in (("2.23.1", True), ("2.28", False)):
+for version, blocked in (("2.23.1", True), ("2.28", False), ("2.29", False)):
     ea = Terminal(f"loop-{version}", 2 * H, version=version)
     ea.sync(hold=False, bars=ea.bars(80))
     one_tick(ea)
@@ -300,8 +300,8 @@ check("each bar is judged as soon as it closes",
 
 print("\n[9] the EA")
 ea_source = open(os.path.join(ROOT, "mt5", "ApexBridge.mq5"), encoding="utf-8").read()
-check("it reports the offset", '#property version   "2.28"' in ea_source
-      and '"EA_VERSION=2.28\\n' in ea_source and '"UTC_OFFSET="' in ea_source
+check("it reports the offset", '#property version   "2.29"' in ea_source
+      and '"EA_VERSION=2.29\\n' in ea_source and '"UTC_OFFSET="' in ea_source
       and "brokerTime - (long)TimeGMT()" in ea_source)
 check("it writes the offset to the log", "broker time is UTC" in ea_source)
 news = ea_source[ea_source.index("string BuildNewsEvents()"):][:300]

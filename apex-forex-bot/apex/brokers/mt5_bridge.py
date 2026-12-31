@@ -154,7 +154,7 @@ COMMAND_TTL_S = 90
 
 # BAR and DEAL times arrive on the broker's clock. Nothing here may compare them
 # with UTC until the EA (2.24+) has reported the offset between the two.
-EA_VERSION = "2.28"            # the EA this server expects
+EA_VERSION = "2.29"            # the EA this server expects
 _OFFSET_STEP_S = 900           # real offsets are multiples of 15 minutes
 _CLOCK_TOLERANCE_S = 300       # terminal clock drift accepted
 _CLOCK_MESSAGES = {
@@ -1488,7 +1488,7 @@ def _sync_account(user_id, token, fields, candles, deals, acks, records):
             _check_session(user_id, queue, lease, session, time.time())
         except SessionConflict as exc:
             if (str(exc).startswith("session_reconciliation_required")
-                    and fields.get("EA_VERSION") in ("2.21", "2.22", "2.23", "2.23.1", "2.24", "2.25", "2.26", "2.27", "2.28")):
+                    and fields.get("EA_VERSION") in ("2.21", "2.22", "2.23", "2.23.1", "2.24", "2.25", "2.26", "2.27", "2.28", "2.29")):
                 ids = [str(c["id"]) for c in queue if _ever_delivered(c)
                        and not _outcome_for(user_id, c["id"])]
                 return 409, f"ERR={exc}\n" + "".join(f"RECOVER={i}\n" for i in ids)

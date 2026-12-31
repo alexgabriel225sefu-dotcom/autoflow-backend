@@ -264,3 +264,25 @@ version that ships with v2.28. Keep a copy of the v2.23.1 `.ex5` for step 6.
    - [ ] Connect MT5 says there is more than one open position on EURUSD, and a new trade is refused.
    - [ ] The Positions page shows both, and each can be closed from the platform.
    - [ ] Close half of one position in MetaTrader: the Positions page shows the smaller size.
+
+---
+
+## ApexBridge v2.29: chart theme and panel (DEMO account only)
+
+Deploy the server version that ships with v2.29 before installing this EA. An older
+server does not list 2.29 among the versions that can recover an interrupted order.
+v2.28 keeps working: nothing about syncing or commands changed.
+
+1. **Look.** Attach v2.29 to a chart on the demo account.
+   - [ ] The chart takes the Apex4Traders colours and the panel says "Connected" after the first sync.
+   - [ ] The panel shows "Demo" and "None on" the chart's symbol.
+2. **Open position.** Open a demo trade with a stop and a target from the platform.
+   - [ ] The panel's size, stop, target and result match the Trade tab.
+   - [ ] The entry, stop and target lines sit on MetaTrader's own trade levels, also after scrolling and zooming.
+   - [ ] After moving the stop from the platform, the line and the panel follow.
+3. **Problems are visible.** Switch Algo Trading off, then on again.
+   - [ ] The panel says "Algo Trading is off", then "Connected".
+4. **Your own chart comes back.** Remove the EA from a chart with your own colours and objects.
+   - [ ] The colours and the grid return, and your objects are still there.
+5. **Off switch.** Set `ApexTheme` and `ApexPanel` to false.
+   - [ ] The chart keeps its own look and trades still work.

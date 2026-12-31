@@ -65,7 +65,7 @@ class Terminal:
         if count != "":
             account += f"POSITIONS={len(holds) if count is None else count}\n"
         code, reply = mb.handle_sync(
-            f"SECRET={self.secret}\nEA_VERSION=2.28\nBROKER_TIME={now}\nUTC_OFFSET=0\nCURRENCY=USD\n{account}"
+            f"SECRET={self.secret}\nEA_VERSION=2.29\nBROKER_TIME={now}\nUTC_OFFSET=0\nCURRENCY=USD\n{account}"
             "SESSION=session\nINSTALL=instance\nMODE=DEMO\nLOGIN=42\nSERVER=Demo-A\n"
             "TIMEFRAME=5\nBALANCE=10000\nEQUITY=10000\nLEVERAGE=100\nMARKET_WATCH=1\n"
             + "".join(f"WATCH={name}|1.1499|1.1500|100000|0.01|0.01|50|5|4\n"
@@ -97,7 +97,7 @@ for name, mode, count in (("no position mode", None, None), ("an unknown mode", 
     ea = Terminal(f"report-{name}".replace(" ", "-"), "HEDGING")
     ea.mode = mode
     ea.sync(count=count)
-    check(f"{name}: update the EA", "Update ApexBridge to v2.28" in ea.why() and "v2.28" in raises(ea.open), ea.why())
+    check(f"{name}: update the EA", "Update ApexBridge to v2.29" in ea.why() and "v2.29" in raises(ea.open), ea.why())
     check(f"{name}: the refusal is not ambiguous", not UL.broker_result_ambiguous(raises(ea.open)))
 ea = Terminal("unread")
 ea.sync(held("GBPUSD", 1), "HOLD=XAUUSD|2|BUY|nan|1|0|0|0|100\n")
