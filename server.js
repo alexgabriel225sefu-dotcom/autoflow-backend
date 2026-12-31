@@ -5,6 +5,7 @@ const { createClient } = require('@supabase/supabase-js');
 const Anthropic = require('@anthropic-ai/sdk');
 const nodemailer = require('nodemailer');
 const crypto = require('crypto');
+const { resolveBranding } = require('./config/branding');
 
 // A correlation id for an error the client must not see the inside of.
 //
@@ -430,6 +431,16 @@ app.post('/api/setup-chat', _setupChatLimiter, async (req, res) => {
     console.error('[SETUP-CHAT] error:', e.message);
     return res.json({ reply: staticFallback(message) });
   }
+});
+// Public, read-only. Resolves the active white-label tenant from the Host
+// header, or from ?brand=<slug> for a live preview link sent to a
+// prospective broker before any DNS or domain work is done. No tenant
+// matches (including every request to the product's own domain): the
+// response is the unmodified default Apex4Traders branding.
+app.get('/api/branding', (req, res) => {
+  const branding = resolveBranding({ host: req.get('host'), brandSlug: req.query.brand });
+  res.set('Cache-Control', 'public, max-age=60');
+  res.json(branding);
 });
 app.get('/api/app-status', auth, (req, res) => res.json({
   ai_openai:       !!process.env.OPENAI_API_KEY,

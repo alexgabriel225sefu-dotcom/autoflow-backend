@@ -1,0 +1,12 @@
+{
+  "_comment": "Demo preset — safe to show to a prospective broker over ?brand=demo-connextfx. Not a real tenant.",
+  "tenant_id": "demo-connextfx",
+  "brand_name": "ConnextFX (Demo)",
+  "logo_url": "/og-image.png",
+  "primary_color": "#047857",
+  "accent_color": "#059669",
+  "support_email": "support@connextfx-demo.example",
+  "custom_domains": ["connextfx-demo.example"],
+  "default_broker_platform": "ctrader",
+  "hide_apex_footer": true
+}

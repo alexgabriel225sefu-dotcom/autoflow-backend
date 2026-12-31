@@ -5,6 +5,7 @@ import { NO_FLASH_SCRIPT } from "@/lib/appearance";
 import { SITE_URL } from "@/lib/site";
 import { RippleListener } from "@/components/ui/ripple-listener";
 import { PressGlowListener } from "@/components/ui/press-glow-listener";
+import { BrandingProvider } from "@/components/brand/branding-provider";
 
 // One typeface for the whole product, the landing page and the platform:
 // Poppins (SIL Open Font License, so free to self-host and ship). Weights are
@@ -77,9 +78,11 @@ export default function RootLayout({
         <script dangerouslySetInnerHTML={{ __html: NO_FLASH_SCRIPT }} />
       </head>
       <body className="min-h-full flex flex-col">
-        {children}
-        <RippleListener />
-        <PressGlowListener />
+        <BrandingProvider>
+          {children}
+          <RippleListener />
+          <PressGlowListener />
+        </BrandingProvider>
       </body>
     </html>
   );
