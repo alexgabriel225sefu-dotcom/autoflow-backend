@@ -1331,6 +1331,12 @@ def _dispatch(method, route, headers, body, query=None):
         _authenticate(headers)
         return _ok({"conditions": _cond.describe()})
 
+    # A sentence into builder fields, for review. Stores nothing, starts nothing.
+    if route == "rules/from-text":
+        _authenticate(headers)
+        from apex.platform import strategy_text as _text
+        return _text.http(method, _body(body) if method == "POST" else None)
+
     if route == "rules":
         p = _authenticate(headers)
         if method == "GET":

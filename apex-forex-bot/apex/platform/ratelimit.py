@@ -96,6 +96,9 @@ _BUCKETS = {
     # a list full of addresses nobody typed. Five a minute is generous for a
     # human correcting a typo and useless for a script.
     "waitlist": ("RL_A4T_WAITLIST_PER_MIN", 5, 60),
+    # A strategy described in words. Each one asks the AI provider, whose free
+    # quota the trading loop shares.
+    "strategy_text": ("RL_A4T_STRATEGY_TEXT_PER_MIN", 5, 60),
     # Everything else: reads the dashboard polls.
     "default": ("RL_A4T_DEFAULT_PER_MIN", 240, 60),
     # PER NETWORK ADDRESS, before the token is known to be real. The buckets
@@ -211,6 +214,8 @@ def classify(method, route):
         # The operator audit reads the broker with its own client. Metered as
         # tightly as before, under a name that says what it is.
         return "admin"
+    if route == "rules/from-text" and method != "GET":
+        return "strategy_text"
     if _PREVIEW_RE.match(route):
         return "preview"
     if _ACTIVATE_RE.match(route):

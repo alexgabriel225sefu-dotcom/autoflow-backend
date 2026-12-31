@@ -207,8 +207,10 @@ class GroqProvider(AIProvider):
 
     def generate(self, prompt, *, timeout_s=None, max_tokens=None):
         from apex import ai as _ai
+        asked = {**({"max_tokens": int(max_tokens)} if max_tokens else {}),
+                 **({"timeout": timeout_s} if timeout_s else {})}
         try:
-            out = _ai._call_groq(prompt)
+            out = _ai._call_groq(prompt, **asked)
         except Exception as e:
             raise ProviderError(f"groq: {str(e)[:100]}")
         if out is None:

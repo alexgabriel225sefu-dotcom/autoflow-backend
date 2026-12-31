@@ -107,6 +107,7 @@ LIMITS = {
     # review of commit a38a1e3 found it unmetered entirely — see
     # ratelimit.check_mt5_sync.
     "mt5_sync": (120, 60), "mt5_sync_addr": (240, 60),
+    "strategy_text": (5, 60),
 }
 for name, (limit, window) in LIMITS.items():
     lim = RL.LIMITERS[name]
@@ -155,6 +156,8 @@ MAPPING = [
     ("POST", "ctrader/complete", "oauth"),
     ("POST", "rules/abc/activate", "activate"),
     ("POST", "rules/abc/preview", "preview"),
+    ("POST", "rules/from-text", "strategy_text"),
+    ("GET", "rules/from-text", "default"),
     ("POST", "emergency/stop", "emergency"),
     ("POST", "billing/webhook", "webhook"),
     ("POST", "billing/checkout", "default"),
