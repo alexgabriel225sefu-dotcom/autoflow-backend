@@ -4,6 +4,7 @@ import base64
 import os
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 
 from cryptography.fernet import Fernet
@@ -44,6 +45,16 @@ except PermissionError:
 else:
     raise AssertionError("unverified email was enabled")
 check("unverified contact cannot opt in", True)
+delivery.set_preference(USER, "email", enabled=False, principal=UNVERIFIED)
+check("turning email off does not require verification", True)
+
+try:
+    delivery.set_preference(USER, "email", enabled="false", principal=VERIFIED)
+except ValueError:
+    pass
+else:
+    raise AssertionError("non-boolean preference was accepted")
+check("preference enabled requires a real boolean", True)
 
 delivery.set_preference(USER, "email", enabled=True, principal=VERIFIED)
 check("missing email provider is unavailable",
@@ -63,6 +74,18 @@ delivery._send_email = lambda address, copy: (_ for _ in ()).throw(RuntimeError(
 check("provider failure is reported without raising",
       delivery.deliver(USER, NOTE)["email"]["status"] == "failed")
 
+original_deliver = delivery.deliver
+delivery._DELIVERY_QUEUE.join()
+def slow_delivery(*_args, **_kwargs):
+    time.sleep(0.35)
+delivery.deliver = slow_delivery
+started = time.monotonic()
+queued = notifications.notify(USER, type=notifications.SYSTEM, title="Queued")
+elapsed = time.monotonic() - started
+check("slow provider does not delay notify", elapsed < 0.15 and queued["delivery"]["status"] == "queued")
+delivery._DELIVERY_QUEUE.join()
+delivery.deliver = original_deliver
+
 delivery._rl.check_user = lambda *args, **kwargs: (False, 17)
 check("rate limit prevents delivery", delivery.deliver(USER, NOTE)["email"]["status"] == "rate_limited")
 delivery._rl.check_user = lambda *args, **kwargs: (True, 0)
@@ -73,12 +96,47 @@ check("unsubscribe disables delivery",
 delivery._push_configured = lambda: True
 delivery._send_push = lambda subscription, copy: None
 delivery.add_push_subscription(USER, {
-    "endpoint": "https://push.example.test/subscription",
+    "endpoint": "https://fcm.googleapis.com/fcm/send/subscription",
     "keys": {"p256dh": "public-key", "auth": "auth-key"},
 })
 check("push subscription opts in", delivery.status(USER)["channels"]["push"]["enabled"] is True)
 check("push provider failure is isolated",
       delivery.deliver(USER, NOTE)["push"]["status"] == "sent")
+
+for endpoint in ("https://169.254.169.254/", "https://localhost:8443/"):
+    try:
+        delivery.add_push_subscription(USER, {
+            "endpoint": endpoint,
+            "keys": {"p256dh": "public-key", "auth": "auth-key"},
+        })
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"internal push endpoint accepted: {endpoint}")
+check("internal push URLs are refused", True)
+
+class Gone(Exception):
+    response = SimpleNamespace(status_code=410)
+
+delivery._send_push = lambda subscription, copy: (_ for _ in ()).throw(Gone())
+delivery.deliver(USER, NOTE)
+check("expired push subscriptions are removed", delivery.status(USER)["channels"]["push"]["subscriptions"] == 0)
+
+delivery.add_push_subscription(USER, {
+    "endpoint": "https://fcm.googleapis.com/fcm/send/subscription-2",
+    "keys": {"p256dh": "public-key", "auth": "auth-key"},
+})
+original_write = delivery._store._write_strict
+delivery._store._write_strict = lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("store down"))
+try:
+    delivery.unsubscribe(USER, "push")
+except RuntimeError:
+    pass
+else:
+    raise AssertionError("unsubscribe reported success after store failure")
+finally:
+    delivery._store._write_strict = original_write
+check("store failure keeps unsubscribe from reporting success", delivery.status(USER)["channels"]["push"]["enabled"] is True)
 delivery.unsubscribe(USER, "push")
 check("push unsubscribe removes subscriptions",
       delivery.status(USER)["channels"]["push"]["subscriptions"] == 0)
@@ -87,5 +145,6 @@ check("push unsubscribe removes subscriptions",
 delivery.deliver = lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("down"))
 row = notifications.notify(USER, type=notifications.SYSTEM, title="Stored", body="Still readable")
 check("notification write survives delivery failure", row["title"] == "Stored")
-check("stored notification remains queryable", notifications.query(USER)["total"] == 1)
+check("stored notification remains queryable",
+      any(row["title"] == "Stored" for row in notifications.query(USER)["notifications"]))
 print("All B5 notification delivery checks passed.")

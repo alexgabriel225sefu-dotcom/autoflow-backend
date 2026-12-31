@@ -124,7 +124,10 @@ def notify(user_id, *, type, title, body="", level=INFO, link=None,
     _mutate(str(user_id), lambda rows: [row] + rows)
     try:
         from apex.platform import notification_delivery as _delivery
-        row["delivery"] = _delivery.deliver(str(user_id), row)
+        row["delivery"] = {
+            "status": "queued" if _delivery.enqueue(str(user_id), row)
+            else "dropped",
+        }
     except Exception as exc:  # noqa: BLE001 - never affect the trading caller
         print(f"[Notifications] delivery failed ({exc.__class__.__name__})")
     return row

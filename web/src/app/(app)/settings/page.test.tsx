@@ -60,6 +60,13 @@ beforeEach(() => {
   routes = {
     me: ME,
     "ctrader/status": { ok: true, data: { connected: false, accounts: [], selected: null, liveAllowed: false } },
+    "notification-channels": { ok: true, data: {
+      status: "ok",
+      channels: {
+        email: { enabled: false, available: true, verified: true },
+        push: { enabled: false, available: false, publicKey: "" },
+      },
+    } },
   };
 });
 
@@ -72,6 +79,14 @@ describe("settings broker block", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("broker status unread");
     expect(screen.getByRole("button", { name: /try again/i })).toBeTruthy();
     expect(screen.queryByText(/^Loading…$/)).toBeNull();
+  });
+});
+
+describe("notification preferences", () => {
+  it("shows independent email and browser channel toggles", async () => {
+    render(<SettingsPage />);
+    expect(await screen.findByRole("checkbox", { name: /email notifications/i })).toBeTruthy();
+    expect(screen.getByRole("checkbox", { name: /browser notifications/i })).toBeTruthy();
   });
 });
 

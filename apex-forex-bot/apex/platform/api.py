@@ -1160,10 +1160,12 @@ def _dispatch(method, route, headers, body, query=None):
     if route == "notification-channels/preferences" and method == "POST":
         p = _authenticate(headers)
         data = _body(body) or {}
+        if not isinstance(data, dict) or not isinstance(data.get("enabled"), bool):
+            return _err(400, "BAD_REQUEST", "enabled must be a boolean")
         try:
             return _ok(_delivery.set_preference(
                 p.user_id, data.get("channel"),
-                enabled=bool(data.get("enabled")), principal=p))
+                enabled=data.get("enabled"), principal=p))
         except PermissionError as exc:
             return _err(403, "CONTACT_NOT_VERIFIED", str(exc))
 
