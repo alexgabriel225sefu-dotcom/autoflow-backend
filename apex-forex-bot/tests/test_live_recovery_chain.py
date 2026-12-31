@@ -29,6 +29,7 @@ os.environ.setdefault("CTRADER_CLIENT_SECRET", "test")
 os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="apex-recov-")
 
 from apex import gates, ledger, ownership, user_loop, user_store  # noqa: E402
+from known_account import FLAT  # noqa: E402
 
 failures = []
 
@@ -106,7 +107,7 @@ try:
     owned(False, "another instance holds the lease")
     d, _ = gates.authorize_order(UID, symbol="GBPUSD", side="BUY", units=5000.0,
                                  sl=1.35777, tp=1.36681, origin="signal",
-                                 dash={})
+                                 dash=FLAT)
     check("a second instance recovering the same account may not order",
           not d, d.reason if d else "")
     check("and it is refused for OWNERSHIP, not something earlier",
@@ -115,7 +116,7 @@ try:
     owned(True, "lease held")
     d2, _ = gates.authorize_order(UID, symbol="GBPUSD", side="BUY", units=4321.0,
                                   sl=1.35777, tp=1.36681, origin="signal",
-                                  dash={})
+                                  dash=FLAT)
     check("the owning instance is allowed through", bool(d2),
           d2.reason if d2 else "")
 finally:
@@ -128,7 +129,7 @@ try:
     gates.live_entitlement = lambda uid, user=None: ("unknown", "index unreadable")
     owned(True)
     d, _ = gates.authorize_order(UID, symbol="GBPUSD", side="BUY", units=1000.0,
-                                 sl=1.0, tp=2.0, origin="signal", dash={})
+                                 sl=1.0, tp=2.0, origin="signal", dash=FLAT)
     check("entitlement UNKNOWN blocks a LIVE order", not d, d.reason if d else "")
 finally:
     gates.live_entitlement = _ent
@@ -136,7 +137,7 @@ finally:
 
 owned(True)
 try:
-    halted = {"riskGuard": {"halted": True, "reasons": ["daily loss limit"]}}
+    halted = {**FLAT, "riskGuard": {"halted": True, "reasons": ["daily loss limit"]}}
     d, _ = gates.authorize_order(UID, symbol="GBPUSD", side="BUY", units=1000.0,
                                  sl=1.0, tp=2.0, origin="signal", dash=halted)
     check("a halted risk guard blocks a recovered account from trading",

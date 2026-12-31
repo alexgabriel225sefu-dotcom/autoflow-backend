@@ -229,6 +229,8 @@ def classify(method, route):
         # Closing a position moves money. It sat in "default" (240 a minute),
         # twelve times looser than a Stop.
         return "control"
+    if route.startswith("risk/shield"):
+        return "control" if method != "GET" else "default"
     if route.startswith("automation"):
         # A GET of the automation state is a poll, not a control action.
         return "control" if method != "GET" else "default"

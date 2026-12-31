@@ -681,6 +681,12 @@ def _dispatch(method, route, headers, body, query=None):
         except (TypeError, ValueError) as e:
             return _err(400, "BAD_REQUEST", _safe_error(e))
 
+    if route in ("risk/shield", "risk/shield/resume"):
+        p = _authenticate(headers, fresh=method != "GET")
+        from apex.platform import risk_shield as _shield
+        return _shield.http(method, route, p.user_id,
+                            _body(body) if method != "GET" else None)
+
     if route == "risk" and method == "GET":
         p = _authenticate(headers)
         from apex.platform import risk_map as _risk_map

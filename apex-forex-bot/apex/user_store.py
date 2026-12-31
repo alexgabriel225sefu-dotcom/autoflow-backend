@@ -324,7 +324,12 @@ def _raw_user_record(user_id, *, strict=False):
 
 
 def read_field_strict(user_id, field):
-    """One non-secret field of a user record, or None when it is not there.
+    """`read_fields_strict` for a single field."""
+    return read_fields_strict(user_id, field)[field]
+
+
+def read_fields_strict(user_id, *fields):
+    """Non-secret fields of a user record, each None when it is not there.
 
     Raises StoreUnavailable when the record could not be read, so a caller whose
     default is permissive never mistakes "could not ask" for "nothing stored".
@@ -344,7 +349,7 @@ def read_field_strict(user_id, field):
             f"user record could not be read: {type(exc).__name__}") from exc
     if not isinstance(record, dict):
         raise StoreUnavailable("user record is not an object")
-    return record.get(field)
+    return {field: record.get(field) for field in fields}
 
 
 def _has_plaintext_sensitive(data):

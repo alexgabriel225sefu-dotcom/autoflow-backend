@@ -86,6 +86,8 @@ pre-2.12 EA (no LEVERAGE=) leaves `leverage_for()` answering None, same
 
 Response:
     OK
+    HALTED=0|1                           1 while the account's loss limits
+                                          refuse new trades; precedes every CMD
     CMD=42|OPEN|BUY|0.12|1.08350|1.08800|EURUSD|12345678|ICMarketsSC-Demo02|1718003600
                  id|action|side|lots|sl|tp|rawSymbol|login|server|expiresAtUnix
     CMD=43|CLOSE|987654321|12345678|ICMarketsSC-Demo02|1718003600
@@ -149,7 +151,7 @@ COMMAND_TTL_S = 90
 
 # BAR and DEAL times arrive on the broker's clock. Nothing here may compare them
 # with UTC until the EA (2.24+) has reported the offset between the two.
-EA_VERSION = "2.25"            # the EA this server expects
+EA_VERSION = "2.26"            # the EA this server expects
 _OFFSET_STEP_S = 900           # real offsets are multiples of 15 minutes
 _CLOCK_TOLERANCE_S = 300       # terminal clock drift accepted
 _CLOCK_MESSAGES = {
@@ -218,6 +220,16 @@ def _open_block_reason(st):
     if st.get("utc_offset") is None:
         return _CLOCK_MESSAGES[st.get("clock_issue") or "confirming"]
     return _currency_issue(st)
+
+
+def _risk_stop(user_id, st):
+    """(code, reason) when the account's loss limits refuse a new trade, or None."""
+    from apex.platform import risk_shield
+    current = st.get("account_values_current")
+    return risk_shield.refusal(
+        user_id, risk_shield.mt5_account(st.get("login"), st.get("server")),
+        balance=st["balance"] if current else None,
+        floating=st["equity"] - st["balance"] if current else None)
 
 
 def _price(value, market):
@@ -1386,7 +1398,7 @@ def _sync_account(user_id, token, fields, candles, deals, acks, records):
             _check_session(user_id, queue, lease, session, time.time())
         except SessionConflict as exc:
             if (str(exc).startswith("session_reconciliation_required")
-                    and fields.get("EA_VERSION") in ("2.21", "2.22", "2.23", "2.23.1", "2.24", "2.25")):
+                    and fields.get("EA_VERSION") in ("2.21", "2.22", "2.23", "2.23.1", "2.24", "2.25", "2.26")):
                 ids = [str(c["id"]) for c in queue if _ever_delivered(c)
                        and not _outcome_for(user_id, c["id"])]
                 return 409, f"ERR={exc}\n" + "".join(f"RECOVER={i}\n" for i in ids)
@@ -1576,8 +1588,10 @@ def _sync_account(user_id, token, fields, candles, deals, acks, records):
         active_login = rec.get("mt5_active_login")
         raw_symbol_now = fields.get("SYMBOL") or ""
 
+        halted = bool(_risk_stop(user_id, st))
+
         def eligible(cmd):
-            if cmd["line"].split("|")[1] == "OPEN" and _open_block_reason(st):
+            if cmd["line"].split("|")[1] == "OPEN" and (halted or _open_block_reason(st)):
                 return False
             raw = cmd.get("symbol")
             if "markets" not in st:
@@ -1746,7 +1760,8 @@ def _sync_account(user_id, token, fields, candles, deals, acks, records):
         current = user_store.load(user_id)
         if current.get("mt5_generation") != generation:
             return 403, "ERR=bad secret"
-        out = "OK\n"
+        # Before any CMD: a 2.26+ EA refuses OPEN unless this reply says HALTED=0.
+        out = f"OK\nHALTED={int(halted)}\n"
         for raw, market in st.get("markets", {}).items():
             if time.time() - market["requested"] < 180:
                 out += f"BARS={raw}\n"
@@ -2453,6 +2468,9 @@ class MT5Broker:
                 blocked = _open_block_reason(st)
                 if blocked:
                     raise RuntimeError(f"MT5_OPEN_PAUSED: {blocked}")
+                stopped = _risk_stop(self.user_id, st)
+                if stopped:
+                    raise RuntimeError(f"RISK_HALTED: {stopped[1]}")
                 if side not in ("BUY", "SELL") or not all(
                         math.isfinite(float(v)) and float(v) >= 0 for v in (sl or 0, tp or 0)):
                     raise RuntimeError("MT5 invalid order terms")

@@ -176,8 +176,12 @@ def live_entitlement(user_id, user=None):
 
 def authorize_order(user_id, *, symbol, side, units, sl=None, tp=None,
                     origin="unknown", user=None, dash=None,
-                    bound_account=None, bound_env=None, bound_paper=None):
+                    bound_account=None, bound_env=None, bound_paper=None,
+                    account=None):
     """The one gate every new position passes, whatever asked for it.
+
+    `account` is {"balance", "floating"} read from the broker just now, for a
+    caller with no running loop. Otherwise the loop's own figures are used.
 
     Order matters: the cheapest and most decisive checks first, so a denied
     request never reaches the broker and never burns an idempotency claim.
@@ -382,6 +386,28 @@ def authorize_order(user_id, *, symbol, side, units, sl=None, tp=None,
     if isinstance(guard, dict) and guard.get("halted"):
         reasons = "; ".join(str(r) for r in (guard.get("reasons") or [])) or "risk limit"
         return Decision(False, "RISK_HALTED", reasons), None
+
+    # 3b. The client's own loss limits (platform/risk_shield.py), read again here
+    #     because a limit can be reached between the loop's check and the send.
+    if not simulated:
+        from apex.platform import risk_shield
+        try:
+            _account = risk_shield.account_for(user_id, u, bound_account)
+        except risk_shield.Unreadable as e:
+            return Decision(False, risk_shield.UNKNOWN, str(e)), None
+        if account is None:
+            # "partial" means a position could not be priced: not a known loss.
+            account = {"balance": (d or {}).get("balance"),
+                       "floating": ((d or {}).get("floatingPnl")
+                                    if (d or {}).get("equitySource") in ("broker", "estimated")
+                                    else None)}
+        _stop = risk_shield.refusal(
+            user_id, _account, balance=account.get("balance"),
+            floating=account.get("floating"),
+            start_balance=(d or {}).get("startBalance"))
+        if _stop:
+            return Decision(False, "RISK_HALTED" if _stop[0] != risk_shield.UNKNOWN
+                            else _stop[0], _stop[1]), None
 
     # 4. Portfolio. These checks existed, were correct, and lived inside the
     #    autonomous loop — so an autonomous entry was checked against exposure

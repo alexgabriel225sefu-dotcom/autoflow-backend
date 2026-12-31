@@ -34,7 +34,7 @@ assert sync()[0] == 200
 assert mt5_link.activate(uid)["activated"]
 broker = bridge.MT5Broker(SimpleNamespace(USER_ID=uid))
 opened = broker.place_order("BUY", 100_000, "EURUSD")["orderId"]
-assert sync()[1].startswith(f"OK\nCMD={opened}|OPEN|")
+assert sync()[1].startswith(f"OK\nHALTED=0\nCMD={opened}|OPEN|")
 closed = broker.close_position("EURUSD")["orderId"]
 automation._write(uid, {"state": automation.RUNNING})
 user_store.update(uid, {"active": True})
@@ -139,7 +139,7 @@ assert status == 400 and body.startswith("ERR=upgrade_required") and "v2.16" in 
 assert "CMD=" not in body and bridge._load_durable_queue(uid, "")[0] == []
 
 ea = (Path(__file__).resolve().parents[1] / "mt5" / "ApexBridge.mq5").read_text()
-assert '#property version   "2.25"' in ea
+assert '#property version   "2.26"' in ea
 assert ea.count("if(!IsCommandAccount(login, server))") == 3
 assert "ACCOUNT_TRADE_MODE_DEMO &&" in ea
 assert "trade.PositionClose(ticket)" in ea

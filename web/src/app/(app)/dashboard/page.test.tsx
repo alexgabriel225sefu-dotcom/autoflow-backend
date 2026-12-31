@@ -799,10 +799,10 @@ describe("dashboard — the Emergency control is demo-only and opens two separat
       status: "ok", provider: "mt5", linked: true, connected: true,
       lastSyncAgoSec: 4, mode: "demo", isCurrentBroker: true, canActivate: false,
       eaTimeframeMinutes: 15, login: "12345", server: "Demo-Server",
-      openBlockReason: "Update ApexBridge to v2.25. New trades are paused.",
+      openBlockReason: "Update ApexBridge to v2.26. New trades are paused.",
     } };
     await renderDash();
-    expect(await screen.findByText(/Update ApexBridge to v2\.25/)).toBeTruthy();
+    expect(await screen.findByText(/Update ApexBridge to v2\.26/)).toBeTruthy();
   });
 
   it("with MT5 active, Stop and close positions sends MT5's own sentinel "

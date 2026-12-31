@@ -131,7 +131,9 @@
 // NEWS= minutes are now measured from TimeTradeServer(), not the last tick.
 // v2.25 adds CURRENCY= (the account's deposit currency). The server sizes in US
 // dollars, so it opens no new trades on an account that is not in USD.
-#property version   "2.25"
+// v2.26 refuses OPEN unless the reply that carries it says HALTED=0, so an
+// account paused by its loss limits opens nothing. CLOSE and MODIFY still run.
+#property version   "2.26"
 #property strict
 
 #include <Trade/Trade.mqh>
@@ -152,6 +154,7 @@ int     g_failures = 0;
 string  g_sessionId = "";   // volatile per attachment, never shared by a portable slot
 string  g_installId = "";   // this terminal's own id, set once in OnInit
 int     g_installBlocked = 0;  // count of consecutive ERR=install_mismatch replies
+bool    g_openHalted = true;   // OPEN is refused until a reply says HALTED=0
 
 //+------------------------------------------------------------------+
 //| This TERMINAL's own id — set once, ever, and reused on every      |
@@ -420,7 +423,7 @@ void OnTimer()
    long brokerTime = (long)TimeTradeServer();
    long utcOffset = brokerTime - (long)TimeGMT();
    LogUtcOffset(utcOffset);
-   body += "EA_VERSION=2.25\nBROKER_TIME=" + (string)brokerTime + "\n";
+   body += "EA_VERSION=2.26\nBROKER_TIME=" + (string)brokerTime + "\n";
    body += "UTC_OFFSET=" + (string)utcOffset + "\n";
    body += recovery;
    body += "INSTALL=" + g_installId + "\n";
@@ -633,6 +636,7 @@ void OnTimer()
    nextAttempt = 0;
    string lines[];
    ArrayResize(requestedBars, 0);
+   g_openHalted = true; // until this reply says otherwise
    int k = StringSplit(resp, '\n', lines);
    for(int i = 0; i < k; i++)
    {
@@ -642,6 +646,8 @@ void OnTimer()
          if(ArrayResize(requestedBars, n+1) > n)
             requestedBars[n] = StringSubstr(lines[i], 5);
       }
+      else if(StringFind(lines[i], "HALTED=") == 0)
+         g_openHalted = (lines[i] != "HALTED=0");
       else if(StringFind(lines[i], "CMD=") == 0)
       {
          // Two charts in the same terminal share the installation. Only
@@ -1151,6 +1157,12 @@ void HandleCommand(string cmd)
    bool ok;
    if(open)
    {
+      if(g_openHalted)
+      {
+         AckCommand(id, "REJECTED");
+         Print("ApexBridge: OPEN ", id, " refused, the account is halted by its risk limits.");
+         return;
+      }
       MqlTick currentTick = {};
       if(!Watched(p[6]) || !FreshTick(p[6], currentTick))
       {

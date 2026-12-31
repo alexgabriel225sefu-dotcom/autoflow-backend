@@ -241,7 +241,7 @@ def should_stop(balance, start_balance, max_daily_loss_pct=3.0,
     """
     _reset_daily_if_needed(user_id)
     s = get_session(user_id)
-    reasons = []
+    reasons, codes = [], []
     if s["peakBalance"] is None or balance > s["peakBalance"]:
         s["peakBalance"] = balance
     # THE SEYKOTA "3 LOSSES IN A ROW" STAND-ASIDE IS REMOVED, at the owner's
@@ -286,15 +286,17 @@ def should_stop(balance, start_balance, max_daily_loss_pct=3.0,
         _incl = (f" incl. ${abs(_float_loss):.2f} floating" if _float_loss else "")
         reasons.append(f"Daily loss exceeded -{abs(max_daily_loss_pct):g}% "
                        f"(${abs(_day):.2f}{_incl}) — daily stop")
+        codes.append("DAILY_LOSS")
     peak_dd = ((balance - s["peakBalance"]) / s["peakBalance"]) * 100 if s["peakBalance"] else 0
     if peak_dd < -abs(max_dd_pct):
         reasons.append(
             f"Drawdown from peak: {peak_dd:.1f}% (limit {abs(max_dd_pct):g}%) "
             f"— balance ${balance:,.2f} vs peak ${s['peakBalance']:,.2f} "
             f"— capital protection stop")
+        codes.append("ACCOUNT_LOSS")
     if balance < 1:
         reasons.append("Balance under $1 — cannot trade")
-    return {"stop": len(reasons) > 0, "reasons": reasons}
+    return {"stop": len(reasons) > 0, "reasons": reasons, "codes": codes}
 
 
 def turtle_breakout(candles):

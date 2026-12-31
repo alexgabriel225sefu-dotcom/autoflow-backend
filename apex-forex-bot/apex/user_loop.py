@@ -1592,6 +1592,53 @@ def _make_broker(user, user_id=None, ctid=None):
     return broker, fake_cfg
 
 
+def _apply_shield(user_id, cfg):
+    """Tighten this cfg to the client's own loss limits, read now.
+
+    Returns the shield's state, or raises risk_shield.Unreadable. The rule's own
+    limits are kept aside, so a client who loosens the shield gets them back.
+    """
+    from apex.platform import risk_shield
+    account = _shield_account(user_id, cfg)
+    state = risk_shield.read(user_id, account)
+    if not hasattr(cfg, "RULE_LOSS_LIMITS"):
+        cfg.RULE_LOSS_LIMITS = (
+            float(getattr(cfg, "MAX_DAILY_LOSS_PCT", risk_shield.DEFAULTS["dailyLossPercent"])),
+            float(getattr(cfg, "MAX_DD_PCT", risk_shield.DEFAULTS["accountLossPercent"])))
+    limits = state["limits"]
+    cfg.MAX_DAILY_LOSS_PCT = min(cfg.RULE_LOSS_LIMITS[0], limits["dailyLossPercent"])
+    cfg.MAX_DD_PCT = min(cfg.RULE_LOSS_LIMITS[1], limits["accountLossPercent"])
+    cfg.MAX_CONSECUTIVE_LOSSES = limits["maxConsecutiveLosses"]
+    return {**state, "account": account}
+
+
+def _account_now(broker, dash, balance):
+    """What the order gate needs when no loop has priced the open positions.
+
+    None leaves it to the loop's figures. A broker that does not answer gives an
+    unknown open result, which the gate refuses.
+    """
+    if (dash or {}).get("equitySource"):
+        return None
+    try:
+        if hasattr(broker, "floating_loss"):
+            floating = broker.floating_loss()
+        else:
+            rows = broker.get_all_positions() or []
+            priced = broker.get_positions_pnl() if rows else {}
+            floating = sum(float(priced[str(row["positionId"])]) for row in rows)
+    except Exception as exc:
+        print(f"[Shield] open result could not be read: {type(exc).__name__}")
+        floating = None
+    return {"balance": balance, "floating": floating}
+
+
+def _shield_account(user_id, cfg):
+    from apex.platform import risk_shield
+    return risk_shield.account_for(user_id, user_store.load(user_id),
+                                   _gate_binding(cfg)["bound_account"])
+
+
 def _gate_binding(cfg):
     """What `gates.authorize_order`'s bound_account/bound_env/bound_paper
     should say for the broker THIS cfg is actually bound to.
@@ -4274,6 +4321,20 @@ def _loop(user_id, alert_fn, gen=None):
                                if (not cfg.PAPER_TRADING
                                    and dash.get("equitySource") == "broker")
                                else None)
+            _shield = None
+            _shield_why = None
+            if not cfg.PAPER_TRADING:
+                from apex.platform import risk_shield
+                try:
+                    _shield = _apply_shield(user_id, cfg)
+                    if _shield["peakReset"]:
+                        # The client resumed after an account-loss pause.
+                        strategies.reset_peak(paper_balance, user_id=user_id)
+                        risk_shield.peak_was_reset(user_id, _shield["account"])
+                    if _shield["halt"]:
+                        _shield_why = _shield["halt"]["reason"]
+                except risk_shield.Unreadable as _she:
+                    _shield_why = str(_she)
             stop_check = strategies.should_stop(
                 paper_balance, dash["startBalance"],
                 max_daily_loss_pct=getattr(cfg, "MAX_DAILY_LOSS_PCT", 3.0),
@@ -4288,6 +4349,16 @@ def _loop(user_id, alert_fn, gen=None):
             dash["riskGuard"] = {"halted": bool(stop_check["stop"]),
                                  "reasons": list(stop_check["reasons"]),
                                  "ts": time.time()}
+            if _shield:
+                try:
+                    for _code, _why in zip(stop_check["codes"], stop_check["reasons"]):
+                        risk_shield.halt(user_id, _shield["account"], _code,
+                                         f"{_why}. New trades are paused")
+                    risk_shield.exposure_alert(
+                        user_id, _shield["account"], dash.get("positions"),
+                        paper_balance, _shield["limits"])
+                except Exception as _she:
+                    print(f"[UserLoop:{user_id}] risk shield: {type(_she).__name__}: {_she}")
             if stop_check["stop"]:
                 print(f"[UserLoop:{user_id}] Strategy stop: {stop_check['reasons']}")
                 # Alert once on the edge into the stop, not every tick for the
@@ -4678,14 +4749,26 @@ def _loop(user_id, alert_fn, gen=None):
             # the entry; it never closes, orders or changes what the rule
             # decides. Unread results count as possible losses, an unreadable
             # stored streak holds entries for the day, and no history is 0.
+            if entry_ok and _shield_why:
+                entry_ok = False
+                _skip(_shield_why, alert=False)
             if entry_ok:
                 _lb = loss_brake.decide(
                     loss_streak, unread_closes,
+                    limit=getattr(cfg, "MAX_CONSECUTIVE_LOSSES", None),
                     unreadable=(streak_unreadable_day
                                 == datetime.now(timezone.utc).strftime("%Y-%m-%d")))
                 if _lb["block"]:
                     entry_ok = False
                     _skip(_lb["reason"], alert=False)
+                    if _shield and _lb["code"] == loss_brake.LIMIT:
+                        try:
+                            risk_shield.halt(user_id, _shield["account"],
+                                             risk_shield.STREAK, f"{_lb['reason']}. "
+                                             "New trades are paused until 00:00 UTC")
+                        except Exception as _she:
+                            print(f"[UserLoop:{user_id}] risk shield: "
+                                  f"{type(_she).__name__}: {_she}")
                     _brake_day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
                     if alert_fn and not brake_alerted.get(_brake_day):
                         # One message a day. The shared claim survives a restart
@@ -6444,6 +6527,12 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
         return _mt5_intent_error({"broker_kind": "mt5"}, intent_id)
     sym = (symbol or cfg.SYMBOL).upper()
     blocked = _open_block(broker)
+    if not blocked and not getattr(cfg, "PAPER_TRADING", False):
+        from apex.platform import risk_shield
+        try:
+            blocked = (_apply_shield(user_id, cfg)["halt"] or {}).get("reason")
+        except risk_shield.Unreadable as exc:
+            blocked = str(exc)
     if blocked:
         return {"ok": False, "error": blocked, "side": side, "symbol": sym}
     # Crypto, indices, stocks, ETFs and USD-less FX crosses are all refused,
@@ -6617,7 +6706,8 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
 
     _decision, _rid = gates.authorize_order(
         user_id, symbol=sym, side=side, units=units, sl=sl_price, tp=tp_price,
-        origin=origin, user=user, **_gate_binding(cfg))
+        origin=origin, user=user, account=_account_now(broker, dash, balance),
+        **_gate_binding(cfg))
     gates.audit(user_id, f"{side} {sym}", _decision, origin=origin, rid=_rid)
     _claim_ok, _claim_why = _decision.allowed, _decision.reason
     if not _claim_ok:
