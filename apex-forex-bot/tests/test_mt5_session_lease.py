@@ -103,7 +103,7 @@ ea = (Path(__file__).resolve().parents[1] / "mt5" / "ApexBridge.mq5").read_text(
 init = ea.split("int OnInit()", 1)[1].split("void OnDeinit", 1)[0]
 assert 'g_sessionId = NewSessionId();' in init and 'if(g_sessionId == "")' in init
 assert 'body += "SESSION=" + g_sessionId' in ea
-assert '#property version   "2.28"' in ea
+assert '#property version   "2.29"' in ea
 assert 'RELEASE=1' in ea and 'ReleaseSession();' in ea
 
 print("MT5 atomic session admission, takeover and in-flight fencing passed")
@@ -112,7 +112,7 @@ print("MT5 atomic session admission, takeover and in-flight fencing passed")
 # terminal's local receipt, after lease expiry. No inference from absence.
 from apex.platform import mt5_link
 with patch.object(bridge.time, "time", side_effect=lambda: clock[0]):
-    info = "EA_VERSION=2.28\n"
+    info = "EA_VERSION=2.29\n"
     recovery = info + f"RECOVERY_SESSION=session-winner\nRECOVERY_ACK={command}|FILLED|1.2|77\n"
     assert sync("restart", recovery)[0] == 409
     assert not bridge._outcome_for(uid, command)
@@ -122,6 +122,8 @@ with patch.object(bridge.time, "time", side_effect=lambda: clock[0]):
     for bad in (recovery.replace("winner", "other"), recovery.replace("FILLED", "NOT_SEEN"),
                 recovery.replace("FILLED", "UNKNOWN"), recovery.replace("1.2|", "nan|")):
         assert f"RECOVER={command}\n" in sync("restart", bad)[1]
+        # An EA that is one version behind recovers the same way.
+        assert f"RECOVER={command}\n" in sync("restart", bad.replace("2.29", "2.28"))[1]
         assert not bridge._outcome_for(uid, command)
     assert sync("restart", recovery, mode="REAL")[0] == 409
     assert sync("restart", recovery) == (200, "OK\nHALTED=0\n")

@@ -45,7 +45,7 @@ class Terminal:
     def sync(self, *acks):
         now = int(clock[0])
         code, reply = mb.handle_sync(
-            f"SECRET={self.secret}\nEA_VERSION=2.28\nBROKER_TIME={now}\nUTC_OFFSET=0\nCURRENCY=USD\n"
+            f"SECRET={self.secret}\nEA_VERSION=2.29\nBROKER_TIME={now}\nUTC_OFFSET=0\nCURRENCY=USD\n"
             "SESSION=session\nINSTALL=instance\nMODE=DEMO\nLOGIN=42\nSERVER=Demo-A\n"
             "TIMEFRAME=5\nBALANCE=10000\nEQUITY=10000\nLEVERAGE=100\nMARKET_WATCH=1\n"
             "WATCH=EURUSD|1.1499|1.1500|100000|0.01|0.01|50|5|4\n" + HOLD

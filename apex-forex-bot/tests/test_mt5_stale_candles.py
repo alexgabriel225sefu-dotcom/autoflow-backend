@@ -51,7 +51,7 @@ class Terminal:
         size = self.minutes * 60
         newest = (now + self.offset) // size * size
         code, reply = mb.handle_sync(
-            f"SECRET={self.secret}\nEA_VERSION=2.28\nBROKER_TIME={now + self.offset}\nUTC_OFFSET={self.offset}\n"
+            f"SECRET={self.secret}\nEA_VERSION=2.29\nBROKER_TIME={now + self.offset}\nUTC_OFFSET={self.offset}\n"
             f"CURRENCY=USD\nMARGIN_MODE=HEDGING\nPOSITIONS=0\nSESSION=session\nINSTALL=instance\nMODE=DEMO\nLOGIN={self.login}\nSERVER=Demo-A\n"
             f"TIMEFRAME={self.minutes}\nBALANCE=10000\nEQUITY=10000\nLEVERAGE=100\nMARKET_WATCH=1\n"
             + "".join(f"WATCH={name}|1.1499|1.1500|100000|0.01|0.01|50|5|4\n" for name in watch)

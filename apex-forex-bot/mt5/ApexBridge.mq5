@@ -138,10 +138,14 @@
 // that stopped in the middle of one. A refused volume says why in the log.
 // v2.28 adds MARGIN_MODE= and POSITIONS= (how many positions are open on the
 // account). The server opens nothing until every one of them has been read.
-#property version   "2.28"
+// v2.29 adds the Apex4Traders chart theme and status panel (ApexTheme and
+// ApexPanel inputs). Drawing only: nothing about syncing or commands changed.
+// The chart's own look is put back when the EA is removed.
+#property version   "2.29"
 #property strict
 
 #include <Trade/Trade.mqh>
+#include <Canvas/Canvas.mqh>
 
 input string BotURL      = "https://apex4traders-api.onrender.com"; // Bot URL (no trailing slash)
 input string InstallStorageSlot = "";  // Optional portable slot for one installation
@@ -152,6 +156,8 @@ input ENUM_TIMEFRAMES Timeframe = PERIOD_M5;                  // Must match bot 
 input int    HistoryDays = 30;                                // Closed-trade history window sent each sync
 input int    NewsWindowHours = 4;                             // ±hours of high-impact calendar events reported
 input int    NewsMaxEvents   = 20;                            // Cap on NEWS= events per sync (bounded payload)
+input bool   ApexTheme = true;                                // Apex4Traders chart theme (restored on removal)
+input bool   ApexPanel = true;                                // Apex4Traders status panel on the chart
 
 CTrade  trade;
 string  g_acks = "";        // ACK lines queued for the next sync
@@ -162,6 +168,7 @@ int     g_installBlocked = 0;  // count of consecutive ERR=install_mismatch repl
 bool    g_lockBusy = false;    // the lock was not free during this reply
 double  g_lockValue = 0;       // the time this EA took the execution lock
 bool    g_openHalted = true;   // OPEN is refused until a reply says HALTED=0
+bool    OpensPaused() { return g_openHalted; } // for the panel, which only shows it
 
 //+------------------------------------------------------------------+
 //| This TERMINAL's own id — set once, ever, and reused on every      |
@@ -311,6 +318,7 @@ int OnInit()
    if(!EventSetTimer(SyncSeconds)) return(INIT_FAILED);
    Print("ApexBridge started → ", BotURL, " (", _Symbol, " ", EnumToString(Timeframe), ")",
          " install=", g_installId);
+   StartLook();
    return(INIT_SUCCEEDED);
 }
 
@@ -336,6 +344,7 @@ void OnDeinit(const int reason)
    // starts. Release only our own server lease so the replacement can enter
    // immediately; the server's session compare protects another terminal.
    ReleaseSession();
+   StopLook();
 }
 
 //+------------------------------------------------------------------+
@@ -422,6 +431,22 @@ string ReadReceipt(string id, bool recovering)
 
 void OnTimer()
 {
+   SyncWithServer();
+   DrawLook();
+}
+
+void OnTick()
+{
+   DrawLook();
+}
+
+void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
+{
+   if(id == CHARTEVENT_CHART_CHANGE) DrawLook();
+}
+
+void SyncWithServer()
+{
    if(GetTickCount64() < nextAttempt || !TerminalInfoInteger(TERMINAL_CONNECTED))
       return;
    // Schedule before any early return. A good response resets this below.
@@ -431,7 +456,7 @@ void OnTimer()
    long brokerTime = (long)TimeTradeServer();
    long utcOffset = brokerTime - (long)TimeGMT();
    LogUtcOffset(utcOffset);
-   body += "EA_VERSION=2.28\nBROKER_TIME=" + (string)brokerTime + "\n";
+   body += "EA_VERSION=2.29\nBROKER_TIME=" + (string)brokerTime + "\n";
    body += "UTC_OFFSET=" + (string)utcOffset + "\n";
    body += recovery;
    body += "INSTALL=" + g_installId + "\n";
@@ -574,6 +599,7 @@ void OnTimer()
    if(status != 200 || StringFind(resp, "OK\n") != 0)
    {
       string errBody = resp;
+      g_syncIssue = SyncIssue(status, errBody);
       if(status == 429 && StringFind(errBody, "ERR=rate_limited|") == 0)
       {
          int waitSeconds = (int)MathMin(60, MathMax(retryDelay, StringToInteger(StringSubstr(errBody, 17))));
@@ -638,6 +664,8 @@ void OnTimer()
                "). Is the URL whitelisted in Tools->Options->Expert Advisors?");
       return;
    }
+   g_syncIssue = "";
+   g_lastSync = GetTickCount64();
    g_installBlocked = 0;
    if(g_failures > 0) { Print("ApexBridge: reconnected."); g_failures = 0; }
    g_acks = "";
@@ -1343,3 +1371,507 @@ double NormalizeLots(string name, double lots)
    return (result >= minLot && result <= lots) ? result : 0;
 }
 //+------------------------------------------------------------------+
+
+//+------------------------------------------------------------------+
+//| Apex4Traders look: chart theme and status panel.                 |
+//| Reads the chart, the account and the last sync. It never sends   |
+//| an order and never touches objects it did not create.            |
+//+------------------------------------------------------------------+
+#define LOOK_PREFIX   "ApexBridgeLook_"
+#define LOOK_BACK     "ApexBridgeLook_back"
+#define LOOK_PANEL    "ApexBridgeLook_panel"
+#define LOOK_SAVED    "ApexBridgeLook_saved_"
+#define LOOK_FONT     "Segoe UI"
+#define LOOK_INK      0xF7F6F2
+#define LOOK_MUTED    0xA49FC0
+#define LOOK_GREEN    0x4BE08F
+#define LOOK_RED      0xFF8F76
+#define LOOK_AMBER    0xFFC46B
+#define LOOK_FAST_EMA 9
+#define LOOK_SLOW_EMA 26
+#define LOOK_FAST_RGB 0xC4B5FF
+#define LOOK_SLOW_RGB 0x4A80FF
+
+string  g_syncIssue = "Connecting";  // shown in the panel; empty after a good sync
+ulong   g_lastSync = 0;              // GetTickCount64() of the last good sync
+CCanvas g_panel;
+bool    g_panelReady = false;
+uint    g_glow[];                    // the background without lines, kept between redraws
+uint    g_back[];                    // the background as shown
+int     g_backW = 0, g_backH = 0;
+string  g_backKey = "", g_panelKey = "";
+long    g_chartOld[];                // the chart's own values, by LOOK_PROPS index
+bool    g_chartChanged[];
+
+// What the theme changes. The old values are kept in hidden objects on the
+// chart, so they survive a terminal that closed without calling OnDeinit.
+ENUM_CHART_PROPERTY_INTEGER LOOK_PROPS[] = {
+   CHART_COLOR_BACKGROUND, CHART_COLOR_FOREGROUND, CHART_COLOR_GRID,
+   CHART_COLOR_CHART_UP, CHART_COLOR_CHART_DOWN, CHART_COLOR_CANDLE_BULL,
+   CHART_COLOR_CANDLE_BEAR, CHART_COLOR_CHART_LINE, CHART_COLOR_BID,
+   CHART_COLOR_ASK, CHART_COLOR_STOP_LEVEL, CHART_SHOW_GRID,
+   CHART_MODE, CHART_FOREGROUND, CHART_SHIFT
+};
+long LOOK_VALUES[] = {
+   C'8,7,14', C'176,168,214', C'38,34,62',
+   C'222,215,255', C'132,108,240', C'222,215,255',
+   C'104,80,214', C'222,215,255', C'120,110,170',
+   C'120,110,170', C'255,143,118', false,
+   CHART_CANDLES, false, true
+};
+
+// The official logo, 294x40, one hex digit of opacity per pixel.
+const string LOOK_LOGO[] = {
+   "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "000000000000000003656666666562000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "00000000000000001DFFFFFFFFFFF8000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "00000000000000005FFFFFFFFFFFF9000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "0000000000000000BFFFFFFFFFFFFA000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "0000000000000003FFFFFFEEFFFFFC000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "0000000000000009FFFFFE2BFFFFFD000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "000000000000001EFFFFFA0AFFFFFE100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "000000000000007FFFFFF408FFFFFF200222222222200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "00000000000000CFFFFFC007FFFFFF404EFFFFFFFFA00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "00000000000005FFFFFF6006FFFFFF51DFFFFFFFFF800000000000000000000000000000000000000000000000000000000004555300000000355555554310000015555555555555145554000000004555300000000004552035455555555555511555555442000000000000155400000000155555544200000000025555555555551025555554420000000001589973000000",
+   "0000000000000AFFFFFE1004FFFFFF69FFFFFFFFFF60000000000000000000000000000000000000000000000000000000002EFFFE10000000AFFFFFFFFFEA30004FFFFFFFFFFFFF25FFFF30000004FFFF40000000005FFF609FFFFFFFFFFFFFF33FFFFFFFFFC600000000006FFF200000003FFFFFFFFED930000008FFFFFFFFFFFF408FFFFFFFFEB50000006DFFFFFFB20000",
+   "0000000000003FFFFFF90003FFFFFFDFFFFE7FFFFF40000000000000000000000000000000000000000000000000000000006FFFFF60000000AFFFFFFFFFFFF6004FFFFFFFFFFFFF30AFEFC000000CFEF80000000001DFFF607DCDDDEFFDDDDDD23FFEDDDDEFFFA000000000BFEF700000003FFEDDDDEFFFF9100008FFDDDDDDDDDD307FFEDDDDEFFF700007FFFB9AEFFD2000",
+   "0000000000008FFFFFF30002FFFFFFFFFFF42FFFFE2000000000000000000000000000000000000000000000000000000000BFFFFFB0000000AFFFDDDDDFFFFF404FFFECCCCCCCCC202EFFF700006FFFD1000000000AFEEF600000008FF30000004FF7111125CFF800000002FFFFC00000003FF80111237DFFC10008FF3000000000007FF4111126EFF5002FFD40001AFFB000",
+   "000000000001EFFFFFB00001EFFFFFFFFF906FFFFD0000000000000000000000000000000000000000000000000000000003FFFFFFE2000000AFFF400013CFFFB04FFFA0000000000006FFFE2001EFFF50000000006FF7EF600000008FF30000004FF60000001DFE10000007FEAFF30000003FF700000001AFFA0008FF3000000000007FF30000004EFB007FF6000000DFF200",
+   "000000000006FFFFFF600001DFFFFFFFFC008FFFFB0000000000000000000000000000000000000000000000000000000007FFFCFFF7000000AFFF4000002EFFF14FFFA0000000000000BFFFB009FFFA0000000002EF82FF600000008FF30000004FF700000008FF4000000CFB2EF80000003FF7000000000BFF4008FF3000000000007FF30000000BFE209FF30000007EE400",
+   "00000000000CFFFFFD100000CFFFFFFFE200BFFFF9000000000000000000000000000000000000000000000000000000000CFFD3EFFC000000AFFF4000000CFFF33FFFA00000000000002EFFF62FFFE2000000000BFC03FF600000008FF30000004FF600000006FF6000004FF70BFD1000003FF70000000003FFA008FF3000000000007FF300000009FF30AFF3000000111100",
+   "00000000004FFFFFF8000000BFFFFFFF5000DFFFF7000000000000000000000000000000000000000000000000000000004FFFA0BFFF300000AFFF4000000BFFF33FFFA000000000000007FFFDCFFF60000000007FF303FF600000008FF30000004FF600000006FF5000009FE206FF5000003FF70000000000DFD108FF3000000000007FF300000009FE207FFB100000000000",
+   "0000000000AFFFFFF3000000AFFFFFF80001EFFFF4000000000000000000000000000000000000000000000000000000009FFF506FFF800000AFFF4000002EFFF14FFFA000000000000000CFFFFFFC0000000004FF7003FF600000008FF30000004FF70000000BFF200001DFB002EFA000003FF700000000009FF308FF2000000000007FF40000001DFD102EFFC61000000000",
+   "0000000002EFFFFFB00000008FFFFFF40003FFFFF200000000000000000000000000000000000000000000000000000001DFFD102EFFD10000AFFF400002BFFFC04FFFECCCCCCCC30000003FFFFFF3000000001DFB0003FF600000008FF30000004FF60000006FFB000005FF6000AFE100003FF700000000007FF508FF6454444451007FF30000009FF70004DFFFDA51000000",
+   "0000000008FFFFFF500000008FFFFFF60005FFFFE100000000000000000000000000000000000000000000000000000005FFF9000AFFF50000AFFFCBCCCEFFFF504FFFFFFFFFFFF400000008FFFF80000000009FE20003FF600000008FF30000004FF955557BFFE200000AFE10005FF600003FF700000000006FF608FFFFFFFFFFF5007FF755568CFFB1000029EFFFFD810000",
+   "000000001DFFFFFD10000003EFFFFFF70008FFFFC00000000000000000000000000000000000000000000000000000000AFFF40105FFFA0000AFFFFFFFFFFFF7004FFFFFFFFFFFF40000000CFFFFA000000005FF600003FF600000008FF30000004FFFFFFFFFFB2000002EFA00001EFB00003FF700000000007FF608FFCCCCCCCCC4007FFFFFFFFFF91000000026AEFFFD4000",
+   "000000005FFFFFF70000001DFFFFFFF9000AFFFFA00000000000000000000000000000000000000000000000000000002EFFC00000DFFE1000AFFFFFFFFFEB40004FFFB4444444410000007FFFFFF50000002DFB000003FF600000008FF30000004FFCAAADFF800000006FF4000008FF20003FF700000000008FF508FF3000000000007FFBAAAEFF500000000000026DFFE200",
+   "00000000BFFFFFF7565565BFFFFFFFFA000CFFFF700000000000000000000000000000000000000000000000000000006FFFD9AAA9DFFF6000AFFF8666642000004FFFA000000000000002EFFFFFFD100000AFD1000002FF500000008FF30000004FF60003FFB0000000CFE5444447FF80003FF70000000000AFF308FF3000000000007FF30006FF8000000000000001AFF900",
+   "00000003FFFFFFFFFFFFFFFFFFFFFFFB001EFFFF50000000000000000000000000000000000000000000000000000000BFFFFFFFFFFFFFB000AFFF4000000000004FFFA00000000000000BFFF8CFFF900006FFC888888AFFB89300008FF30000004FF70000AFF5000003FFFFFFFFFFFFC0003FF70000000001DFD108FF3000000000007FF30001DFE2000122100000002EFD00",
+   "00000009FFFFFFFFFFFFFFFFFFFFFFFD103FFFFF30000000000000000000000000000000000000000000000000000003FFFFFFFFFFFFFFF200AFFF4000000000004FFFA00000000000005FFFD04FFFF40009FFFFFFFFFFFFFFF600008FF30000004FF600004FFC000008FFDDDDDDDDEFF4003FF70000000005FF9008FF3000000000007FF300007FF90005EE800000000CFD10",
+   "0000002EFFFFFFFFFFFFFFFFFFFFFFFE104FFFFE10000000000000000000000000000000000000000000000000000008FFFA6666666BFFF700AFFF4000000000004FFFA0000000000001DFFF5009FFFD1006CBBBBBBBBCFFDBC400008FF30000004FF600000BFF50001DFC100000104FF9003FF7000000002DFF3008FF3000000000007FF300001DFE2003FFC00000000CFD00",
+   "0000007FFFFFFFFFFFFFFFFFFFFFFFFFBACFFFFEAAAA700000000000000000000000000000000000000000000000000DFFF300000004FFFC00AFFF4000000000004FFFB2322222220009FFFB0001DFFF80000000000004FF500000008FF30000004FF6000004FFC0004FF7000000000CFD103FF700000004CFF70008FF2000000000007FF3000007FF9000CFF60000005FF900",
+   "000000DFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF800000000000000000000000000000000000000000000000004FFFC000000001DFFF40AFFF4000000000004FFFFFFFFFFFFF303FFFF300005FFFF3000000000004FF600000008FF30000004FF6000000BFF5009FE30000000007FF503FF9343457BFFF900008FF5233333333107FF3000001DFE2004FFF821027EFE300",
+   "000005FFFFFFEDDDDDDEFFFFFFFFFFFFFFFFFFFFFFFF500000000000000000000000000000000000000000000000009FFF70000000008FFF90AFFF4000000000004FFFFFFFFFFFFF30CFFF8000000AFFFC100000000004FF600000008FF30000004FF70000004FFC01EFB00000000002FFB03FFFFFFFFFFFD6000008FFFFFFFFFFFF307FF30000007FF90006EFFEDDEFFF5000",
+   "00000BFFFFFF41111114FFFFFFFFFFFFFFFFFFFFFFFF30000000000000000000000000000000000000000000000001DEEE20000000003EEEC09EEE4000000000004EEEEEEEEEEEEE26EEED10000002DEEE700000000004EE500000007EE30000004EE60000000BEE45EE600000000000AED13EEEEEEEDC9510000008EEEEEEEEEEEE307EE30000001DEE20003AEFFFFEA30000",
+   "00003FFFFFFC00000005EEEEEFFFFFFFFEFFFFFEEEEE2000000000000000000000000000000000000000000000000022210000000000012220121200000000000002222222222222012221000000001212200000000000221000000012200000000221000000012211220000000000001220022211211000000000012111111111110012200000000122100000245542000000",
+   "00008FFFFFF600000001222216FFFFFF95FFFFE322220000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "0001EFFFFFE100000000000004FFFFFFA5FFFFD000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "0006FFFFFF9000000000000003FFFFFFB9FFFFB000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "000CFFFFFF3000000000000002EFFFFFDBFFFF9000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "004FFFFFFC0000000000000001EFFFFFFEFFFF7000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "009EDDDDD50000000000000000BDDDDDDDDDDE4000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "001111111000000000000000001111111111110000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+};
+
+string SyncIssue(int status, string reply)
+{
+   if(StringFind(reply, "ERR=install_mismatch") == 0) return "Secret used elsewhere";
+   if(StringFind(reply, "ERR=upgrade_required") == 0) return "Update ApexBridge";
+   if(StringFind(reply, "ERR=session_conflict") == 0) return "Another chart is connected";
+   if(StringFind(reply, "ERR=session_reconciliation_required") == 0) return "Checking the last order";
+   if(StringFind(reply, "ERR=MT5_ACCOUNT_REFUSED") == 0) return "Account not activated";
+   if(StringFind(reply, "ERR=rotate_required") == 0) return "Create a new secret";
+   if(status == 403) return "Secret not accepted";
+   if(status == 429) return "Waiting to sync";
+   return status < 0 ? "Allow the URL in Options" : "Server not reachable";
+}
+
+void StartLook()
+{
+   RecoverChart();
+   int n = ArraySize(LOOK_PROPS);
+   ArrayResize(g_chartOld, n);
+   ArrayResize(g_chartChanged, n);
+   ArrayInitialize(g_chartChanged, false);
+   for(int i = 0; ApexTheme && i < n; i++)
+   {
+      string name = LOOK_SAVED + (string)(int)LOOK_PROPS[i];
+      // Never change a value that could not be saved first.
+      if(!ChartGetInteger(0, LOOK_PROPS[i], 0, g_chartOld[i]) ||
+         !ObjectCreate(0, name, OBJ_LABEL, 0, 0, 0)) continue;
+      ObjectSetInteger(0, name, OBJPROP_TIMEFRAMES, OBJ_NO_PERIODS);
+      ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+      if(!ObjectSetString(0, name, OBJPROP_TEXT, (string)g_chartOld[i])) continue;
+      g_chartChanged[i] = ChartSetInteger(0, LOOK_PROPS[i], LOOK_VALUES[i]);
+   }
+   DrawLook();
+}
+
+// A terminal that stopped without OnDeinit leaves the theme and its saved values behind.
+void RecoverChart()
+{
+   for(int i = 0; i < ArraySize(LOOK_PROPS); i++)
+   {
+      string name = LOOK_SAVED + (string)(int)LOOK_PROPS[i], text = "";
+      if(ObjectFind(0, name) >= 0 && ObjectGetString(0, name, OBJPROP_TEXT, 0, text) && text != "")
+         ChartSetInteger(0, LOOK_PROPS[i], StringToInteger(text));
+   }
+   ObjectsDeleteAll(0, LOOK_PREFIX);
+}
+
+// While an EA is being removed, MetaTrader accepts chart changes but refuses
+// all but the first two calls that wait for the chart (error 4022). So this
+// writes the values kept in memory, deletes everything in one call, reads nothing.
+void StopLook()
+{
+   for(int i = 0; i < ArraySize(g_chartChanged); i++)
+      if(g_chartChanged[i]) ChartSetInteger(0, LOOK_PROPS[i], g_chartOld[i]);
+   ObjectsDeleteAll(0, LOOK_PREFIX);
+   ChartRedraw();
+   if(g_panelReady) g_panel.Destroy();
+   ResourceFree("::" + LOOK_BACK);
+   ArrayFree(g_chartChanged);
+   g_panelReady = false;
+   g_backW = 0;
+   g_backH = 0;
+   g_backKey = "";
+   g_panelKey = "";
+}
+
+void DrawLook()
+{
+   bool changed = false;
+   if(ApexTheme) changed = DrawBack();
+   if(ApexPanel) changed = DrawPanel() || changed;
+   if(changed) ChartRedraw();
+}
+
+uint Rgb(uint rgb, int alpha = 255) { return ((uint)alpha << 24) | (rgb & 0xFFFFFF); }
+
+uint Mix(uint under, uint over, double opacity)
+{
+   uint k = (uint)(opacity * 256), rest = 256 - k;
+   uint rb = ((under & 0xFF00FF) * rest + (over & 0xFF00FF) * k) >> 8;
+   uint g = ((under & 0x00FF00) * rest + (over & 0x00FF00) * k) >> 8;
+   return 0xFF000000 | (rb & 0xFF00FF) | (g & 0x00FF00);
+}
+
+int LookScale(double size)
+{
+   return (int)MathRound(size * MathMax(96, TerminalInfoInteger(TERMINAL_SCREEN_DPI)) / 96.0);
+}
+
+// The newest position on this chart's symbol, whoever opened it.
+int ChartPosition(ulong &ticket)
+{
+   int found = 0;
+   long newest = -1;
+   ticket = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      found++;
+      long opened = PositionGetInteger(POSITION_TIME_MSC);
+      if(opened > newest) { newest = opened; ticket = t; }
+   }
+   if(ticket != 0 && !PositionSelectByTicket(ticket)) ticket = 0;
+   return found;
+}
+
+string LookPrice(double price)
+{
+   return price > 0 ? DoubleToString(price, _Digits) : "None";
+}
+
+// How far a rounded box is indented on one of its rows.
+int CornerCut(int row, int last, int radius)
+{
+   int edge = MathMin(row, last - row);
+   if(edge >= radius) return 0;
+   return radius - (int)MathRound(MathSqrt(radius * radius - (radius - edge) * (radius - edge)));
+}
+
+//--- background: glow, averages and the open position's levels -------
+void BuildGlow(int w, int h)
+{
+   double ax[], ay[], bx[], by[];
+   ArrayResize(ax, w); ArrayResize(bx, w); ArrayResize(ay, h); ArrayResize(by, h);
+   for(int x = 0; x < w; x++)
+   {
+      ax[x] = MathExp(-MathPow((x - w * .22) / (w * .42), 2));
+      bx[x] = MathExp(-MathPow((x - w * .95) / (w * .38), 2));
+   }
+   for(int y = 0; y < h; y++)
+   {
+      ay[y] = MathExp(-MathPow((y - h * .05) / (h * .62), 2));
+      by[y] = MathExp(-MathPow((y - h) / (h * .55), 2));
+   }
+   ArrayResize(g_glow, w * h);
+   for(int y = 0; y < h; y++)
+      for(int x = 0; x < w; x++)
+      {
+         double a = ax[x] * ay[y], b = bx[x] * by[y];
+         double d = ((x * 7 + y * 13) % 11) / 11.0; // dither, hides colour bands
+         g_glow[y * w + x] = 0xFF000000 | ((uint)(8 + 62 * a + 14 * b + d) << 16) |
+                             ((uint)(7 + 50 * a + 30 * b + d) << 8) |
+                             (uint)(14 + 128 * a + 88 * b + d);
+      }
+}
+
+int PriceY(double price, double top, double bottom, int h)
+{
+   return (int)MathRound((top - price) / (top - bottom) * h);
+}
+
+// Closed bars only, so the line does not move while a bar is forming.
+void DrawAverage(int period, uint rgb, int first, int count, double top, double bottom)
+{
+   double close[];
+   int need = count + period * 4;
+   int newest = MathMax(1, first - count + 1);
+   int got = CopyClose(_Symbol, _Period, newest, need, close);
+   if(got < period * 2) return;
+   double k = 2.0 / (period + 1), ema = close[0];
+   // One lookup for the whole line: asking the chart for every bar is slow.
+   int xFirst = 0, unused = 0, step = 1 << (int)ChartGetInteger(0, CHART_SCALE);
+   if(!ChartTimePriceToXY(0, 0, iTime(_Symbol, _Period, first), top, xFirst, unused)) return;
+   int px = -1, py = 0;
+   for(int i = 1; i < got; i++)
+   {
+      ema += k * (close[i] - ema);
+      int shift = newest + got - 1 - i;
+      if(shift > first || i < period) continue;
+      int x = xFirst + (first - shift) * step;
+      int y = PriceY(ema, top, bottom, g_backH);
+      if(px >= 0 && x > px)
+         for(int q = MathMax(0, px); q < MathMin(x, g_backW); q++)
+         {
+            double exact = py + (double)(y - py) * (q - px) / (x - px);
+            for(int row = (int)exact - 9; row <= (int)exact + 10; row++)
+            {
+               if(row < 0 || row >= g_backH) continue;
+               double off = MathAbs(row - exact);
+               double alpha = MathMax(MathMin(1, MathMax(0, 1.5 - off)), .3 * MathExp(-off * off / 24));
+               int at = row * g_backW + q;
+               g_back[at] = Mix(g_back[at], rgb, alpha);
+            }
+         }
+      px = x;
+      py = y;
+   }
+}
+
+void DrawZone(int x0, int from, int to, uint rgb)
+{
+   int height = MathAbs(to - from);
+   if(height == 0) return;
+   int step = to > from ? 1 : -1;
+   for(int i = 0; i < height; i++)
+   {
+      int y = from + i * step;
+      if(y < 0 || y >= g_backH) continue;
+      double alpha = .08 + .28 * i / height;
+      for(int x = MathMax(0, x0); x < g_backW; x++)
+         g_back[y * g_backW + x] = Mix(g_back[y * g_backW + x], rgb, alpha);
+   }
+}
+
+void DrawLevel(int x0, int y, uint rgb, string text)
+{
+   if(y < 0 || y >= g_backH) return;
+   for(int row = MathMax(0, y - 1); row <= y; row++)
+      for(int x = MathMax(0, x0); x < g_backW; x++) g_back[row * g_backW + x] = Rgb(rgb);
+   TextSetFont(LOOK_FONT, -90, FW_BOLD);
+   uint tw = 0, th = 0;
+   TextGetSize(text, tw, th);
+   int w = (int)tw + LookScale(20), hh = LookScale(11), radius = LookScale(5);
+   int right = g_backW - LookScale(8);
+   for(int row = MathMax(0, y - hh); row <= MathMin(g_backH - 1, y + hh); row++)
+   {
+      int cut = CornerCut(row - y + hh, 2 * hh, radius);
+      for(int x = MathMax(0, right - w + cut); x <= right - cut; x++) g_back[row * g_backW + x] = Rgb(rgb);
+   }
+   TextOut(text, right - w / 2, y, TA_CENTER | TA_VCENTER, g_back, g_backW, g_backH,
+           Rgb(0x0B0913), COLOR_FORMAT_ARGB_NORMALIZE);
+}
+
+bool DrawBack()
+{
+   int w = (int)ChartGetInteger(0, CHART_WIDTH_IN_PIXELS);
+   int h = (int)ChartGetInteger(0, CHART_HEIGHT_IN_PIXELS, 0);
+   double top = ChartGetDouble(0, CHART_PRICE_MAX, 0), bottom = ChartGetDouble(0, CHART_PRICE_MIN, 0);
+   if(w < 50 || h < 50 || w > 8000 || h > 5000 || top <= bottom) return false;
+   int first = (int)ChartGetInteger(0, CHART_FIRST_VISIBLE_BAR);
+   int count = (int)ChartGetInteger(0, CHART_VISIBLE_BARS);
+   ulong ticket;
+   ChartPosition(ticket);
+   double entry = 0, sl = 0, tp = 0;
+   if(ticket != 0)
+   {
+      entry = PositionGetDouble(POSITION_PRICE_OPEN);
+      sl = PositionGetDouble(POSITION_SL);
+      tp = PositionGetDouble(POSITION_TP);
+   }
+   string key = StringFormat("%d|%d|%d|%d|%I64d|%.8f|%.8f|%I64u|%.8f|%.8f|%.8f", w, h, first, count,
+                             (long)iTime(_Symbol, _Period, 0), top, bottom, ticket, entry, sl, tp) +
+                "|" + (string)ChartGetInteger(0, CHART_SCALE);
+   if(key == g_backKey) return false;
+
+   if(w != g_backW || h != g_backH)
+   {
+      g_backW = w;
+      g_backH = h;
+      BuildGlow(w, h);
+   }
+   ArrayCopy(g_back, g_glow);
+   DrawAverage(LOOK_FAST_EMA, LOOK_FAST_RGB, first, count, top, bottom);
+   DrawAverage(LOOK_SLOW_EMA, LOOK_SLOW_RGB, first, count, top, bottom);
+   if(entry > 0)
+   {
+      int x0 = 0, unused = 0;
+      int bar = iBarShift(_Symbol, _Period, (datetime)PositionGetInteger(POSITION_TIME));
+      if(bar < 0 || !ChartTimePriceToXY(0, 0, iTime(_Symbol, _Period, bar), entry, x0, unused)) x0 = 0;
+      bool buy = PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY;
+      int ye = PriceY(entry, top, bottom, h);
+      // A stop moved past the entry protects profit, so it is not drawn as risk.
+      bool risk = sl > 0 && (buy ? sl < entry : sl > entry);
+      if(tp > 0) DrawZone(x0, ye, PriceY(tp, top, bottom, h), LOOK_GREEN);
+      if(risk) DrawZone(x0, ye, PriceY(sl, top, bottom, h), LOOK_RED);
+      if(tp > 0) DrawLevel(x0, PriceY(tp, top, bottom, h), LOOK_GREEN, "TARGET " + LookPrice(tp));
+      if(sl > 0) DrawLevel(x0, PriceY(sl, top, bottom, h), LOOK_RED, "STOP " + LookPrice(sl));
+      DrawLevel(x0, ye, LOOK_INK, (buy ? "BUY " : "SELL ") + DoubleToString(PositionGetDouble(POSITION_VOLUME), 2));
+   }
+   if(!ResourceCreate("::" + LOOK_BACK, g_back, w, h, 0, 0, w, COLOR_FORMAT_XRGB_NOALPHA)) return false;
+   if(ObjectFind(0, LOOK_BACK) < 0)
+   {
+      if(!ObjectCreate(0, LOOK_BACK, OBJ_BITMAP_LABEL, 0, 0, 0)) return false;
+      ObjectSetInteger(0, LOOK_BACK, OBJPROP_BACK, true);
+      ObjectSetInteger(0, LOOK_BACK, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, LOOK_BACK, OBJPROP_HIDDEN, true);
+      ObjectSetInteger(0, LOOK_BACK, OBJPROP_ZORDER, -10);
+   }
+   ObjectSetString(0, LOOK_BACK, OBJPROP_BMPFILE, 0, "::" + LOOK_BACK);
+   g_backKey = key;
+   return true;
+}
+
+//--- panel -----------------------------------------------------------
+// Filled row by row: overlapping translucent shapes would show their seams.
+void RoundedBox(CCanvas &canvas, int x1, int y1, int x2, int y2, int radius, uint argb)
+{
+   for(int y = y1; y <= y2; y++)
+   {
+      int cut = CornerCut(y - y1, y2 - y1, radius);
+      for(int x = x1 + cut; x <= x2 - cut; x++) canvas.PixelSet(x, y, argb);
+   }
+}
+
+int LogoAlpha(int x, int y)
+{
+   ushort c = StringGetCharacter(LOOK_LOGO[y], x);
+   return (c <= '9' ? c - '0' : c - 'A' + 10) * 17;
+}
+
+void DrawLogo(int left, int top, int width, uint under)
+{
+   int height = width * 40 / 294;
+   for(int y = 0; y < height; y++)
+      for(int x = 0; x < width; x++)
+      {
+         int x1 = x * 294 / width, x2 = MathMax(x1 + 1, (x + 1) * 294 / width);
+         int y1 = y * 40 / height, y2 = MathMax(y1 + 1, (y + 1) * 40 / height);
+         int sum = 0;
+         for(int v = y1; v < y2; v++)
+            for(int u = x1; u < x2; u++) sum += LogoAlpha(u, v);
+         double alpha = sum / 255.0 / ((x2 - x1) * (y2 - y1));
+         if(alpha > 0) g_panel.PixelSet(left + x, top + y, Mix(under, LOOK_INK, alpha));
+      }
+}
+
+// What the platform connection is really doing right now.
+void LookStatus(string &text, uint &rgb)
+{
+   rgb = LOOK_AMBER;
+   if(!TerminalInfoInteger(TERMINAL_CONNECTED)) text = "MetaTrader is offline";
+   else if(g_syncIssue != "") text = g_syncIssue;
+   else if(GetTickCount64() - g_lastSync > (ulong)MathMax(60, SyncSeconds * 3) * 1000) text = "Waiting to sync";
+   else if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) || !MQLInfoInteger(MQL_TRADE_ALLOWED))
+      text = "Algo Trading is off";
+   else if(OpensPaused()) text = "Paused by loss limits";
+   else { text = "Connected"; rgb = LOOK_GREEN; }
+}
+
+bool DrawPanel()
+{
+   string status;
+   uint dot;
+   LookStatus(status, dot);
+   ulong ticket;
+   int open = ChartPosition(ticket);
+   string label[5] = {"Account", "Position", "Stop", "Target", "Result"};
+   string value[5];
+   uint shade[5] = {LOOK_INK, LOOK_INK, LOOK_RED, LOOK_GREEN, LOOK_INK};
+   string mode = AccountModeString();
+   // Without a login MetaTrader still reports the demo mode.
+   if(AccountInfoInteger(ACCOUNT_LOGIN) == 0) value[0] = "Not signed in";
+   else value[0] = mode == "DEMO" ? "Demo" : (mode == "REAL" ? "Live" : mode);
+   int rows = 2;
+   value[1] = "None on " + _Symbol;
+   if(ticket != 0)
+   {
+      rows = 5;
+      value[1] = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY ? "BUY " : "SELL ") +
+                 DoubleToString(PositionGetDouble(POSITION_VOLUME), 2) +
+                 (open > 1 ? " (newest of " + (string)open + ")" : "");
+      double sl = PositionGetDouble(POSITION_SL), tp = PositionGetDouble(POSITION_TP);
+      double result = PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+      value[2] = LookPrice(sl);
+      value[3] = LookPrice(tp);
+      if(tp <= 0) shade[3] = LOOK_MUTED;
+      value[4] = (result > 0 ? "+" : "") + DoubleToString(result, 2) + " " + AccountInfoString(ACCOUNT_CURRENCY);
+      shade[4] = result > 0 ? LOOK_GREEN : (result < 0 ? LOOK_RED : LOOK_INK);
+   }
+   string key = status + "|" + (string)rows + "|" + (string)LookScale(96);
+   for(int i = 0; i < rows; i++) key += "|" + value[i];
+   if(key == g_panelKey) return false;
+
+   int w = LookScale(264), rowH = LookScale(27), head = LookScale(82);
+   int h = head + (rows + (ApexTheme ? 1 : 0)) * rowH + LookScale(8);
+   if(!g_panelReady)
+   {
+      g_panelReady = g_panel.CreateBitmapLabel(LOOK_PANEL, LookScale(18), LookScale(26), w, h,
+                                               COLOR_FORMAT_ARGB_NORMALIZE);
+      if(!g_panelReady) return false;
+      ObjectSetInteger(0, LOOK_PANEL, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, LOOK_PANEL, OBJPROP_HIDDEN, true);
+   }
+   else if(g_panel.Width() != w || g_panel.Height() != h)
+   {
+      if(!g_panel.Resize(w, h)) return false;
+   }
+   uint face = 0x15121F;
+   g_panel.Erase(0);
+   RoundedBox(g_panel, 0, 0, w - 1, h - 1, LookScale(12), Rgb(0x4A4468, 235));
+   RoundedBox(g_panel, 1, 1, w - 2, h - 2, LookScale(11), Rgb(face, 235));
+   int pad = LookScale(16);
+   DrawLogo(pad, LookScale(15), LookScale(147), face);
+   g_panel.FillCircle(pad + LookScale(4), LookScale(57), LookScale(4), Rgb(dot));
+   g_panel.FontSet(LOOK_FONT, -105, FW_BOLD);
+   g_panel.TextOut(pad + LookScale(16), LookScale(57), status, Rgb(LOOK_INK), TA_LEFT | TA_VCENTER);
+   for(int i = 0; i < rows; i++)
+   {
+      int y = head + i * rowH;
+      g_panel.FillRectangle(pad, y - 1, w - pad, y - 1, Rgb(0x2C2740));
+      g_panel.FontSet(LOOK_FONT, -90);
+      g_panel.TextOut(pad, y + rowH / 2, label[i], Rgb(LOOK_MUTED), TA_LEFT | TA_VCENTER);
+      g_panel.FontSet(LOOK_FONT, -90, FW_BOLD);
+      g_panel.TextOut(w - pad, y + rowH / 2, value[i], Rgb(shade[i]), TA_RIGHT | TA_VCENTER);
+   }
+   if(ApexTheme) // names the two lines the theme draws; they are not trading signals
+   {
+      int y = head + rows * rowH;
+      g_panel.FillRectangle(pad, y - 1, w - pad, y - 1, Rgb(0x2C2740));
+      g_panel.FontSet(LOOK_FONT, -90);
+      string slow = "EMA " + (string)LOOK_SLOW_EMA;
+      g_panel.TextOut(pad, y + rowH / 2, "Lines", Rgb(LOOK_MUTED), TA_LEFT | TA_VCENTER);
+      g_panel.TextOut(w - pad, y + rowH / 2, slow, Rgb(LOOK_SLOW_RGB), TA_RIGHT | TA_VCENTER);
+      g_panel.TextOut(w - pad - g_panel.TextWidth(slow) - LookScale(12), y + rowH / 2,
+                      "EMA " + (string)LOOK_FAST_EMA, Rgb(LOOK_FAST_RGB), TA_RIGHT | TA_VCENTER);
+   }
+   g_panel.Update(false);
+   g_panelKey = key;
+   return true;
+}
