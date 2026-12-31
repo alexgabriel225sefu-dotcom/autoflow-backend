@@ -336,6 +336,11 @@ describe("markers", () => {
     expect(plugin.markers).toEqual([expect.objectContaining({ time: T0 + 2 * STEP, text: "Evaluated here", color: "#1a7f4b" })]);
   });
 
+  it("draws the shape and side it is asked for", () => {
+    render(<PriceChart candles={BASE} markers={[{ time: T0, label: "Buy", tone: "long", shape: "arrowUp", at: "below" }]} />);
+    expect(lwc.markerPlugins[0].markers).toEqual([expect.objectContaining({ shape: "arrowUp", position: "belowBar" })]);
+  });
+
   it("creates no marker plugin when there are none", () => {
     render(<PriceChart candles={BASE} />);
     expect(lwc.markerPlugins).toHaveLength(0);

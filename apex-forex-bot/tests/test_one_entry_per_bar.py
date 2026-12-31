@@ -33,7 +33,7 @@ def check(name, cond):
 guard = SRC.find("already entered on this bar")
 cooldown = SRC.find("Post-loss cooldown: the worst trade after a stop-out")
 order = SRC.find('print(f"[UserLoop:{user_id}] ORDER {_order_line}")')
-mark = SRC.find("entered_bar[_nrm(symbol)] = candles[-1].get(\"time\")")
+mark = SRC.find("entered_bar[_nrm(symbol)] = _bar_id(candles[-1])")
 state = SRC.find("entered_bar = {}")
 
 check("the per-bar entry state exists", state != -1)

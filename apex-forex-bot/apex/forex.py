@@ -1,7 +1,8 @@
 """Forex domain math — pips, position sizing, leverage, market hours.
 
 Instruments use underscore notation: EUR_USD, GBP_JPY, XAU_USD …
-Account currency is assumed to be USD.
+Account currency is assumed to be USD. MT5 accounts in any other currency, or
+one not reported yet, are refused before sizing (mt5_bridge._currency_issue).
 """
 from datetime import datetime, timezone
 

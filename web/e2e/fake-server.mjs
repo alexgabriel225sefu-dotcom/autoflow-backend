@@ -82,6 +82,14 @@ const api = {
       { id: "XAUUSD", class: "metal", tradeable: true, reason: null },
     ],
   }),
+  "risk/shield": () => ({
+    account: String(ACCOUNT.ctid), halt: null,
+    limits: { dailyLossPercent: 4, accountLossPercent: 25, maxConsecutiveLosses: 5, exposureAlertPercent: 5 },
+    bounds: {
+      dailyLossPercent: { min: 0.5, max: 4 }, accountLossPercent: { min: 2, max: 25 },
+      maxConsecutiveLosses: { min: 1, max: 5 }, exposureAlertPercent: { min: 0.5, max: 20 },
+    },
+  }),
   "trade/min-lot": () => ({ connected: true, status: "unavailable", reason: "not stubbed" }),
   journal: () => ({
     status: "ok", total: 2, limit: 25, offset: 0, hasMore: false,

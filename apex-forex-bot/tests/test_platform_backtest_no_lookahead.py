@@ -92,21 +92,21 @@ flat = [bar(i, 1.1, 1.1002, 1.0998, 1.1) for i in range(4)]
 t = run(flat, on({0}))["trades"][0]
 check("still open at the end is closed at the last close and says so",
       t["exitReason"].startswith("still open"), str(t))
-t = run(flat, on({0}), rule={"stopLoss": {"mode": "atr", "atrMultiple": 2}})["trades"][0]
-check("no fixed stop or target holds the fill bar only", t["index"] == 1 and t["exitIndex"] == 1
+t = run(flat, on({0}), rule={})["trades"][0]
+check("no stop or target holds the fill bar only", t["index"] == 1 and t["exitIndex"] == 1
       and "one bar held" in t["exitReason"], str(t))
 r = run([bar(0, 1.1, 1.1, 1.1, 1.1), {"time": 1, "open": None}, *candles[1:]], on({0}))
 check("an unreadable bar is skipped and counted", r["skippedCandles"] == 1, str(r["skippedCandles"]))
 check("the result states its assumptions",
       r["assumptions"]["entry"] == "the open of the bar after the signal"
-      and r["assumptions"]["stopPips"] == 20.0)
+      and r["assumptions"]["stop"] == "20 pips")
 r = run(candles, on({1}), cost=2.0)
 check("costs come off in pips", abs(r["trades"][0]["pnl"] + 0.0022) < 1e-9, str(r["trades"][0]["pnl"]))
 
 print("\n[4] the public entry point uses this path for a rule")
 calls = []
 orig = BT._rule_signal
-BT._rule_signal = lambda rule, symbol, timeframe: on({1})
+BT._rule_signal = lambda *_a: on({1})
 try:
     r = BT.run(candles, rule=RULE, symbol="EURUSD", timeframe="1h")
 finally:

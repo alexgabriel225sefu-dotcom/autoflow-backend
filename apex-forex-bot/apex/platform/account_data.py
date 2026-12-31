@@ -61,6 +61,10 @@ _A4T_CATEGORY = {
     "jentry": "journal", "jindex": "journal", "jlock": "journal",
     "jnote": "journal",
     "notify": "notifications", "notifylock": "notifications",
+    "shield": "riskLimits", "shieldlock": "riskLimits",
+    # The storage key is notification-delivery; keep the prefix token mapped
+    # too because the key-kind audit intentionally scans identifier prefixes.
+    "notification-delivery": "notifications", "notification": "notifications",
     "licence": "licence",
     "ctrader": "ctraderLink", "ctlink": "ctraderLink",
     "automation": "automation", "autolock": "automation",
@@ -80,7 +84,7 @@ _REPORTED = ("rules", "journal", "notifications", "licence", "ctraderLink",
 # Never exported: locks, indexes, counters, and the raw broker link (its
 # public metadata is exported through `ctrader_link.public_status`, which
 # carries no token).
-_NOT_EXPORTED = {"rules", "jindex", "jlock", "notifylock", "autolock",
+_NOT_EXPORTED = {"rules", "jindex", "jlock", "notifylock", "autolock", "shieldlock",
                  "suggclaim", "rl", "orderrate", "ctrader", "ctlink",
                  "licence", "uver", "tver"}
 

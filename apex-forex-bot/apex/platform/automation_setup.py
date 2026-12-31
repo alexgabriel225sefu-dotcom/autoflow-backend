@@ -426,6 +426,43 @@ def build_doc(user_id, body, account_id, source_doc=None):
     return _rd.normalise_symbols(doc)
 
 
+def backtest_rule(user_id, body):
+    """The rule a half-finished setup would run, for a backtest. Not stored.
+
+    Only the terms a backtest reads are checked and used: instrument,
+    timeframe, strategy or own method, stop and target. The document is built
+    here from validated values; one sent by the browser is never run.
+    """
+    body = body if isinstance(body, dict) else {}
+    problems = []
+    syms = body.get("symbols")
+    sym = syms[0] if isinstance(syms, list) and syms else None
+    if not isinstance(sym, str) or not _fx.is_tradeable(sym):
+        _add(problems, "symbols", "choose an instrument this platform trades")
+    if body.get("timeframe") not in TIMEFRAMES:
+        _add(problems, "timeframe", "must be one of " + ", ".join(TIMEFRAMES))
+    _between(problems, "stopLossPips", body.get("stopLossPips"), STOP_MIN, STOP_MAX)
+    _between(problems, "takeProfitPips", body.get("takeProfitPips"), TARGET_MIN, TARGET_MAX)
+    strategy, source = body.get("strategy"), body.get("sourceRuleId")
+    if bool(strategy) == bool(source):
+        _add(problems, "strategy", "choose one library strategy, or one method of your own")
+    elif strategy and strategy not in set(_catalogue().ids()):
+        _add(problems, "strategy", "is not a strategy this release offers")
+    if problems:
+        raise SetupInvalid(problems)
+    doc = _rd.blank(user_id=user_id, account_id="", symbols=[sym], timeframe=body["timeframe"])
+    if strategy:
+        doc = _catalogue().apply_to(doc, strategy)
+    else:
+        src = _store.get(user_id, str(source))              # raises NotFound: ownership
+        doc = dict(doc, entry=src.get("entry"), exit=src.get("exit"),
+                   sides=src.get("sides") or "BOTH")
+    return _rd.normalise_symbols(dict(
+        doc,
+        stopLoss={"mode": "pips", "pips": float(body["stopLossPips"]), "atrMultiple": None},
+        takeProfit={"mode": "pips", "pips": float(body["takeProfitPips"]), "rr": None}))
+
+
 def preview(user_id):
     """What the wizard renders. The live state is the gate's, read fresh."""
     out = library()

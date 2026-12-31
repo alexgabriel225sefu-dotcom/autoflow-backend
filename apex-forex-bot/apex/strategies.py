@@ -7,11 +7,19 @@ The Seykota loss-streak defense — stand aside after three losses in a row —
 was removed at the owner's instruction. The streak is still counted; it just
 no longer stops or shrinks anything. See `should_stop`.
 """
+import math
 import time
-from datetime import date
+from datetime import datetime, timezone
 
 _sessions = {}  # user_id → per-user session dict (thread-safe: each user has its own)
+_unread = set()  # users whose stored session could not be read yet
 _symbol_sessions = {}  # (user_id, symbol) → per-symbol loss-streak dict
+
+
+def _trading_day():
+    """The trading day is the UTC date: not the server's zone, not the broker's."""
+    return datetime.now(timezone.utc).date().isoformat()
+
 
 def _default_session():
     return {
@@ -20,7 +28,7 @@ def _default_session():
         "dailyTrades": 0,
         "dailyPnL": 0.0,
         "dailyPnLPct": 0.0,
-        "lastResetDay": date.today().isoformat(),
+        "lastResetDay": _trading_day(),
         "peakBalance": None,
         "totalTrades": 0,
         "lastLossAt": 0.0,
@@ -31,33 +39,81 @@ session = _default_session()  # legacy compat for single-user code paths
 def get_session(user_id=None):
     if user_id is None:
         return session
-    if user_id not in _sessions:
-        s = _default_session()
+    if user_id not in _sessions or user_id in _unread:
         # Restore the persisted copy so a restart can't wipe the circuit
         # breakers (daily loss/trade counters, consecutive losses, peak
         # balance for the drawdown limit) mid-day.
         try:
             from apex import user_store
-            saved = user_store.load(user_id).get("strategy_session")
-            if isinstance(saved, dict):
-                s.update({k: saved[k] for k in s if k in saved})
-        except Exception:
-            pass
+            saved = user_store.read_field_strict(user_id, "strategy_session")
+        except Exception as e:
+            # Not a clean day: an unknown one. daily_pnl() answers None, nothing
+            # is persisted over the stored copy, and the next call tries again.
+            if user_id not in _unread:
+                print(f"[STRATEGY:{user_id}] stored session could not be read "
+                      f"({type(e).__name__}); no new trades until it is")
+            _unread.add(user_id)
+            return _sessions.setdefault(user_id, _default_session())
+        s = _default_session()
+        if isinstance(saved, dict):
+            s.update({k: saved[k] for k in s if k in saved})
+        _unread.discard(user_id)
+        since = _sessions.get(user_id)
         _sessions[user_id] = s
         # Roll the day over right here, before anything reads this session —
         # a restored session can be several days stale (see _roll_day), and a
         # reader that never calls should_stop()/record_trade() first (the
         # dashboard, /report) must not be the one to see yesterday's count.
         _roll_day(s, user_id)
+        if since:
+            _add_since_outage(s, since, user_id)
     return _sessions[user_id]
+
+
+def _add_since_outage(s, since, user_id):
+    """Add what happened while the stored session could not be read."""
+    peaks = [p for p in (s["peakBalance"], since["peakBalance"]) if p is not None]
+    s["peakBalance"] = max(peaks) if peaks else None
+    if not since["totalTrades"] and not since["dailyPnL"]:
+        return
+    s["totalTrades"] += since["totalTrades"]
+    if since["lastResetDay"] == s["lastResetDay"]:
+        for key in ("dailyTrades", "dailyPnL", "dailyPnLPct"):
+            if isinstance(s[key], (int, float)):  # otherwise it stays unknown
+                s[key] += since[key]
+    if since["consecutiveWins"]:
+        s["consecutiveWins"], s["consecutiveLosses"] = since["consecutiveWins"], 0
+    elif since["consecutiveLosses"]:
+        s["consecutiveLosses"] += since["consecutiveLosses"]
+        s["consecutiveWins"] = 0
+    s["lastLossAt"] = max(s["lastLossAt"], since["lastLossAt"])
+    _persist_session(user_id)
+
+
+def daily_pnl(user_id):
+    """Today's realised P&L, or None when it is not known.
+
+    None is never zero: a caller that sizes or allows a trade must refuse it.
+    """
+    value = get_session(user_id).get("dailyPnL")
+    if user_id in _unread or isinstance(value, bool):
+        return None
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
 
 
 def _persist_session(user_id):
     if user_id is None:
         return
+    session_now = get_session(user_id)
+    if user_id in _unread:
+        return  # never write a partial day over the stored one
     try:
         from apex import user_store
-        user_store.update(user_id, {"strategy_session": dict(get_session(user_id))})
+        user_store.update(user_id, {"strategy_session": dict(session_now)})
     except Exception as e:
         print(f"[STRATEGY:{user_id}] session persist failed: {e}")
 
@@ -153,7 +209,7 @@ def _roll_day(s, user_id):
     several of its call sites in the tick loop run BEFORE should_stop() — a
     trade that closes early in the first tick after a restart would otherwise
     increment and persist YESTERDAY's stale count instead of today's."""
-    today = date.today().isoformat()
+    today = _trading_day()
     if s["lastResetDay"] != today:
         s["dailyTrades"] = 0
         s["dailyPnL"] = 0.0
@@ -185,9 +241,10 @@ def should_stop(balance, start_balance, max_daily_loss_pct=3.0,
     """
     _reset_daily_if_needed(user_id)
     s = get_session(user_id)
-    reasons = []
+    reasons, codes = [], []
     if s["peakBalance"] is None or balance > s["peakBalance"]:
         s["peakBalance"] = balance
+        _persist_session(user_id)      # a restart must not forget a new high
     # THE SEYKOTA "3 LOSSES IN A ROW" STAND-ASIDE IS REMOVED, at the owner's
     # instruction. It used to halt entries on an instrument for an hour after
     # three consecutive losses.
@@ -222,21 +279,25 @@ def should_stop(balance, start_balance, max_daily_loss_pct=3.0,
             _float_loss = _f
     except (TypeError, ValueError):
         _float_loss = 0.0
-    _day = s["dailyPnL"] + _float_loss
+    # An unknown day does not halt the loop, which also manages open positions.
+    # The entry path refuses new trades on it instead (see daily_pnl).
+    _day = (daily_pnl(user_id) or 0.0) + _float_loss
     daily_dd_pct = (_day / start_balance) * 100 if start_balance else 0
     if daily_dd_pct < -abs(max_daily_loss_pct):
         _incl = (f" incl. ${abs(_float_loss):.2f} floating" if _float_loss else "")
         reasons.append(f"Daily loss exceeded -{abs(max_daily_loss_pct):g}% "
                        f"(${abs(_day):.2f}{_incl}) — daily stop")
+        codes.append("DAILY_LOSS")
     peak_dd = ((balance - s["peakBalance"]) / s["peakBalance"]) * 100 if s["peakBalance"] else 0
     if peak_dd < -abs(max_dd_pct):
         reasons.append(
             f"Drawdown from peak: {peak_dd:.1f}% (limit {abs(max_dd_pct):g}%) "
             f"— balance ${balance:,.2f} vs peak ${s['peakBalance']:,.2f} "
             f"— capital protection stop")
+        codes.append("ACCOUNT_LOSS")
     if balance < 1:
         reasons.append("Balance under $1 — cannot trade")
-    return {"stop": len(reasons) > 0, "reasons": reasons}
+    return {"stop": len(reasons) > 0, "reasons": reasons, "codes": codes}
 
 
 def turtle_breakout(candles):
@@ -367,6 +428,18 @@ def record_trade(won, pnl_amount, start_balance, user_id=None, symbol=None):
     _persist_session(user_id)
     if symbol:
         _persist_symbol_session(user_id, symbol)
+
+
+def record_partial(pnl_amount, start_balance, user_id=None):
+    """Count the closed part of a position that is still open.
+
+    It is today's money, but not a finished trade: the trade count and the
+    winning or losing streak wait for the rest of the position."""
+    _reset_daily_if_needed(user_id)
+    s = get_session(user_id)
+    s["dailyPnL"] += pnl_amount
+    s["dailyPnLPct"] = (s["dailyPnL"] / start_balance) * 100 if start_balance else 0
+    _persist_session(user_id)
 
 
 def cooldown_remaining(cooldown_min, user_id=None, symbol=None):

@@ -1,5 +1,5 @@
 """Performance statistics from the per-user trade journal — /stats + terminal."""
-from datetime import datetime
+from datetime import datetime, timezone
 
 
 def compute(trades, skips_today=0):
@@ -9,7 +9,7 @@ def compute(trades, skips_today=0):
     losses = [t for t in closed if t["netPnl"] <= 0]
     gross_w = sum(t["netPnl"] for t in wins)
     gross_l = abs(sum(t["netPnl"] for t in losses))
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     t_today = [t for t in closed if str(t.get("time", "")).startswith(today)]
     # ── equity curve: TRADING result, not account balance ──────────────
     #

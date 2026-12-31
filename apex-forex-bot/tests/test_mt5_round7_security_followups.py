@@ -148,6 +148,8 @@ store.install()
 from apex import user_store as us                       # noqa: E402
 from apex.platform import mt5_link as _mt5link           # noqa: E402
 from apex.brokers import mt5_bridge as mb                # noqa: E402
+from mt5_clock import confirmed
+confirmed(mb)
 
 EA_SRC = (Path(ROOT) / "mt5" / "ApexBridge.mq5").read_text()
 
@@ -311,7 +313,7 @@ try:
           "actually returns true — otherwise it stays silent for the "
           "next sync to ask again",
           "if(Tombstone(id))" in EA_SRC)
-    check("EA reports v2.23", '#property version   "2.23.1"' in EA_SRC)
+    check("EA reports v2.28", '#property version   "2.28"' in EA_SRC)
 
 finally:
     store.restore()

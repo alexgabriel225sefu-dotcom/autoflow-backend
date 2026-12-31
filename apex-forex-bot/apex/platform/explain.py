@@ -25,6 +25,19 @@ INFRASTRUCTURE = "infrastructure"  # our own systems could not do it safely
 ACCOUNT = "account"              # licence, entitlement, release switch
 UNKNOWN = "unknown"
 
+
+def notification_text(notification):
+    """Return the canonical human text used by every notification channel.
+
+    Delivery channels must not invent a second copy of product language. The
+    notification centre already receives the server-authored title and body;
+    this small pure adapter gives email and push one shared source.
+    """
+    row = notification if isinstance(notification, dict) else {}
+    title = str(row.get("title") or "Apex4Traders notification").strip()
+    body = str(row.get("body") or "").strip()
+    return {"title": title[:200], "body": body[:1000]}
+
 # code -> (category, guard or area, plain sentence)
 _CODES = {
     "RULE_INVALID": (STRATEGY, "rule validation", "The rule does not pass validation, so it cannot run."),

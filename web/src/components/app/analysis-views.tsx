@@ -215,13 +215,14 @@ function RiskCard({ d }: { d: RiskAccount }) {
   );
 }
 
-export function RiskView() {
+export function RiskView({ children }: { children?: React.ReactNode }) {
   const r = useRead<Risk>("risk", 30_000);
   const d = r.result?.ok ? r.result.data : null;
   const cards = d?.accounts?.length ? d.accounts : d ? [d] : [];
   return (
     <main>
-      <Head title="Portfolio risk map" sub="Risk across open positions, per account" r={r} />
+      <Head title="Risk" sub="Your loss limits and the risk in open positions" r={r} />
+      {children}
       {r.loading && !r.result ? <Spinner /> : null}
       {r.result && !r.result.ok ? <ErrorNotice error={r.result} onRetry={r.reload} /> : null}
       {cards.map((card, i) => <RiskCard key={`${card.mode ?? "account"}-${card.accountId ?? i}`} d={card} />)}

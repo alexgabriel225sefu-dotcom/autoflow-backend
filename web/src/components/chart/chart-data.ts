@@ -220,6 +220,9 @@ export type ChartMarker = {
   time: number;
   label: string;
   tone: "long" | "short" | "neutral";
+  /** A circle above the bar when left out. */
+  shape?: "circle" | "arrowUp" | "arrowDown";
+  at?: "above" | "below";
 };
 
 export function snapMarkers(markers: readonly ChartMarker[], bars: readonly ChartBar[]): ChartMarker[] {
@@ -232,7 +235,9 @@ export function snapMarkers(markers: readonly ChartMarker[], bars: readonly Char
       if (d < bestD) { bestD = d; best = b.time; }
     }
     return { ...m, time: best };
-  });
+    // The library needs them in time order; sort is stable, so an entry and an
+    // exit on one bar keep theirs.
+  }).sort((a, b) => a.time - b.time);
 }
 
 /* ── staleness ────────────────────────────────────────────────────────── */

@@ -12,6 +12,8 @@ os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="mt5-session-lease-")
 
 from apex import config, user_store
 from apex.brokers import mt5_bridge as bridge
+from mt5_clock import confirmed
+confirmed(bridge)
 
 config.PAPER_TRADING = False
 uid = "portable-terminal"
@@ -60,7 +62,7 @@ with patch.object(bridge.time, "time", side_effect=lambda: clock[0]):
     assert bridge._outcome_for(uid, cmd) == "FILLED"
     assert sync("session-b")[1].startswith("ERR=session_conflict")
     clock[0] += bridge.SESSION_LEASE_SECONDS
-    assert sync("session-b") == (200, "OK\n")
+    assert sync("session-b") == (200, "OK\nHALTED=0\n")
     fresh = enqueue("next-decision")
     assert sync("session-a")[1].startswith("ERR=session_conflict")
     assert f"CMD={fresh}|" in sync("session-b")[1]
@@ -101,7 +103,7 @@ ea = (Path(__file__).resolve().parents[1] / "mt5" / "ApexBridge.mq5").read_text(
 init = ea.split("int OnInit()", 1)[1].split("void OnDeinit", 1)[0]
 assert 'g_sessionId = NewSessionId();' in init and 'if(g_sessionId == "")' in init
 assert 'body += "SESSION=" + g_sessionId' in ea
-assert '#property version   "2.23.1"' in ea
+assert '#property version   "2.28"' in ea
 assert 'RELEASE=1' in ea and 'ReleaseSession();' in ea
 
 print("MT5 atomic session admission, takeover and in-flight fencing passed")
@@ -110,7 +112,7 @@ print("MT5 atomic session admission, takeover and in-flight fencing passed")
 # terminal's local receipt, after lease expiry. No inference from absence.
 from apex.platform import mt5_link
 with patch.object(bridge.time, "time", side_effect=lambda: clock[0]):
-    info = "EA_VERSION=2.23.1\n"
+    info = "EA_VERSION=2.28\n"
     recovery = info + f"RECOVERY_SESSION=session-winner\nRECOVERY_ACK={command}|FILLED|1.2|77\n"
     assert sync("restart", recovery)[0] == 409
     assert not bridge._outcome_for(uid, command)
@@ -122,7 +124,7 @@ with patch.object(bridge.time, "time", side_effect=lambda: clock[0]):
         assert f"RECOVER={command}\n" in sync("restart", bad)[1]
         assert not bridge._outcome_for(uid, command)
     assert sync("restart", recovery, mode="REAL")[0] == 409
-    assert sync("restart", recovery) == (200, "OK\n")
+    assert sync("restart", recovery) == (200, "OK\nHALTED=0\n")
     assert bridge._intent_result(uid, command)["ticket"] == "77"
     status = mt5_link.public_status(uid)
     assert not status["needsReconciliation"] and status["eaVersion"] == status["expectedEaVersion"]

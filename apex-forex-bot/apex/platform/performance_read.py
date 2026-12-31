@@ -36,7 +36,7 @@ WHAT THIS ADDS, AND WHY EACH THING IS HERE
   `note`, and an empty journal is `trades: 0`, not "no losses".
 """
 import math
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from apex import performance as _perf
 from apex.platform import pnl_series
@@ -126,9 +126,9 @@ def _ranked(groups, label_fn):
 
 
 def _stamp(ts):
-    """'YYYY-MM-DD HH:MM:SS' (server-local, as the journal writes it), or ''."""
+    """'YYYY-MM-DD HH:MM:SS' (UTC, as the journal writes it), or ''."""
     try:
-        return datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M:%S")
+        return datetime.fromtimestamp(float(ts), timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     except (TypeError, ValueError, OverflowError, OSError):
         return ""
 
@@ -217,7 +217,7 @@ def read(user_id, *, period="all", mode="demo", ctid=None, deals_reader=None,
     # rows carry no account id, which is why "All time" is stated as not tied to
     # one account.) Decided by the window's start, not by the oldest deal: an
     # account with no deals at all must not pull in its whole journal.
-    now = now or datetime.now()
+    now = now or datetime.now(timezone.utc)
     if period == "all":
         window_start = (now - timedelta(days=BROKER_ALL_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
         for j in journal:

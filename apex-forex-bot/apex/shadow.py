@@ -14,7 +14,7 @@ Phantoms are pure bookkeeping — no order is ever placed. They persist on the
 user record so a redeploy does not lose the answer half way through.
 """
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 from apex import forex, user_store
 
@@ -70,7 +70,7 @@ def open_shadow(user_id, symbol, side, price, sl, tp, blocked_by,
         "sl": round(float(sl), 6),
         "tp": round(float(tp), 6),
         "opened": _now(),
-        "openedAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "openedAt": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
         "blockedBy": blocked_by,
         "reasoning": (reasoning or "")[:300],
         "confidence": confidence,
@@ -100,7 +100,7 @@ def _resolve(ph, outcome, price):
         **ph,
         "outcome": outcome,
         "exit": round(float(price), 6),
-        "closedAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "closedAt": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
         "r": round(_r_of(ph, price), 2),
         "pips": round(move_pips, 1),
     }

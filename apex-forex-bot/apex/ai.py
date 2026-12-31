@@ -40,18 +40,18 @@ def _extract_json(text):
     return json.loads(m.group(0))
 
 
-def _call_groq(prompt):
+def _call_groq(prompt, *, max_tokens=400, timeout=15):
     if not cfg.GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY missing")
     r = requests.post(
         "https://api.groq.com/openai/v1/chat/completions",
         json={"model": "llama-3.3-70b-versatile",
               "messages": [{"role": "user", "content": prompt}],
-              "max_tokens": 400, "temperature": 0},
+              "max_tokens": max_tokens, "temperature": 0},
         headers={"Authorization": f"Bearer {cfg.GROQ_API_KEY}", "Content-Type": "application/json"},
-        timeout=15)
+        timeout=timeout)
     text = r.json()["choices"][0]["message"]["content"].strip()
-    print("[AI] ✅ Groq (free) — signal generated")
+    print("[AI] ✅ Groq (free) answered")
     return _extract_json(text)
 
 

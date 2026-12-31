@@ -42,6 +42,7 @@ os.environ.setdefault("CTRADER_CLIENT_SECRET", "test-only-oauth-signing-secret")
 os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="apex-liveexec-")
 
 from apex import gates, account_mode as am  # noqa: E402
+from known_account import FLAT  # noqa: E402
 
 failures = []
 
@@ -60,7 +61,7 @@ gates.live_entitlement = lambda uid, u=None: ("allowed", "test: entitled")
 
 BROKERED = {"paper": False, "ctrader_account_id": 47765456,
             "ctrader_access_token": "test-token"}
-GUARD = {"riskGuard": {"halted": False}}
+GUARD = {**FLAT, "riskGuard": {"halted": False}}
 _n = [0]
 
 

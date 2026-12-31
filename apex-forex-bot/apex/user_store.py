@@ -323,6 +323,35 @@ def _raw_user_record(user_id, *, strict=False):
         return {}
 
 
+def read_field_strict(user_id, field):
+    """`read_fields_strict` for a single field."""
+    return read_fields_strict(user_id, field)[field]
+
+
+def read_fields_strict(user_id, *fields):
+    """Non-secret fields of a user record, each None when it is not there.
+
+    Raises StoreUnavailable when the record could not be read, so a caller whose
+    default is permissive never mistakes "could not ask" for "nothing stored".
+    """
+    try:
+        if _USE_REDIS:
+            raw = _redis_get_strict(f"{_NS}:user:{user_id}")
+        else:
+            try:
+                with open(_path(user_id), encoding="utf-8") as fh:
+                    raw = fh.read()
+            except FileNotFoundError:
+                raw = None
+        record = json.loads(raw) if raw else {}
+    except (OSError, TypeError, ValueError) as exc:
+        raise StoreUnavailable(
+            f"user record could not be read: {type(exc).__name__}") from exc
+    if not isinstance(record, dict):
+        raise StoreUnavailable("user record is not an object")
+    return {field: record.get(field) for field in fields}
+
+
 def _has_plaintext_sensitive(data):
     """Return whether a raw record contains a non-empty legacy secret."""
     for field in _SENSITIVE_FIELDS:

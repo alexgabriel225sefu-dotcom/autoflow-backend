@@ -262,6 +262,9 @@ export default function ConnectMt5Page() {
               {data.lastSyncAgoSec != null && data.expectedEaVersion && data.eaVersion !== data.expectedEaVersion && (
                 <p role="alert">ApexBridge {data.eaVersion || "(version unknown)"} detected. Download and reattach version {data.expectedEaVersion} for reliable sync.</p>
               )}
+              {data.openBlockReason && (
+                <p className="notice notice-warn" role="alert">{data.openBlockReason} You can still close positions and change stops.</p>
+              )}
               {data.accountMismatch && (
                 <p role="alert">Switch MT5 back to the activated demo login and server before restarting automation.</p>
               )}
@@ -373,7 +376,7 @@ export default function ConnectMt5Page() {
               </li>
               <li style={{ marginBottom: ".5rem" }}>
                 Open Market Watch (Ctrl+M) and add the instruments you want to trade.
-                Attach <strong>ApexBridge {data?.expectedEaVersion ?? "2.23.1"}</strong> once to any chart.
+                Attach <strong>ApexBridge {data?.expectedEaVersion ?? "2.28"}</strong> once to any chart.
                 Set the EA timeframe to match your strategy (M5 by default). Paste the bridge secret from Step 1 into
                 the EA&rsquo;s <code className="mono">Secret</code> input.
               </li>

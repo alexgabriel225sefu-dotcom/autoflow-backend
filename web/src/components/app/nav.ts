@@ -40,7 +40,7 @@ export const NAV: NavItem[] = [
   { href: "/replay", label: "Replay", icon: History, group: "operations" },
   { href: "/backtest", label: "Backtest", icon: BarChart3, group: "operations" },
   { href: "/forward", label: "Forward test", icon: TrendingUp, group: "operations" },
-  { href: "/risk", label: "Risk map", icon: ShieldCheck, group: "operations" },
+  { href: "/risk", label: "Risk", icon: ShieldCheck, group: "operations" },
   { href: "/incidents", label: "Incidents", icon: Bell, group: "operations" },
   { href: "/health", label: "Automation health", icon: ShieldCheck, group: "operations" },
   { href: "/rule-layer", label: "Rule layer", icon: ListChecks, group: "operations" },

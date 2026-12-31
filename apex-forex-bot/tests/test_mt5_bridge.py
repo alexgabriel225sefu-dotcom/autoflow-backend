@@ -92,6 +92,8 @@ store = MemStore()
 store.install()
 
 from apex.brokers import mt5_bridge as mb  # noqa: E402
+from mt5_clock import confirmed
+confirmed(mb)
 
 try:
     print("\nMT5 BRIDGE TESTS\n")

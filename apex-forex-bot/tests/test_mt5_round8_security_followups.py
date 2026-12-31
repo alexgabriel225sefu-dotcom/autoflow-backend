@@ -128,6 +128,8 @@ store.install()
 from apex import user_store as us                       # noqa: E402
 from apex.platform import mt5_link as _mt5link           # noqa: E402
 from apex.brokers import mt5_bridge as mb                # noqa: E402
+from mt5_clock import confirmed
+confirmed(mb)
 
 
 def sync(secret, install="inst-1", login="123456", server="broker-server-A",

@@ -1016,6 +1016,7 @@ class CtraderBroker:
             req.fromTimestamp = now_ms - (lookback_ms or 20 * 60 * 1000)
             req.maxRows = 50
             res = self._rpc(req, ProtoOADealListRes)
+            found = None      # a position closed in parts has one deal per part
             for d in res.deal:
                 if d.positionId != int(position_id):
                     continue
@@ -1064,10 +1065,14 @@ class CtraderBroker:
                     pass
                 print(f"[cTrader] closed-deal pnl positionId={position_id} "
                       f"gross={gross:.2f} swap={swap:.2f} commission={commission:.2f} -> net={net:.2f}")
-                return {"netPnl": net, "grossPnl": round(gross, 2),
-                        "swap": round(swap, 2), "commissionUsd": round(commission, 2),
-                        "exitPrice": _exit, "entryPrice": _entry,
-                        "balance": _bal, "closedAt": _closed_at}
+                row = {"netPnl": net, "grossPnl": round(gross, 2),
+                       "swap": round(swap, 2), "commissionUsd": round(commission, 2),
+                       "units": (getattr(cpd, "closedVolume", 0)
+                                 or getattr(d, "volume", 0)) / 100.0,
+                       "exitPrice": _exit, "entryPrice": _entry,
+                       "balance": _bal, "closedAt": _closed_at}
+                found = _merge_close_rows(found, row) if found else row
+            return found
         except Exception as e:
             print(f"[cTrader] get_closed_deal_pnl lookup failed: {e}")
         return None

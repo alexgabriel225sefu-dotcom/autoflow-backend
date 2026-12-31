@@ -150,6 +150,8 @@ from apex import user_store as us                       # noqa: E402
 from apex import ledger                                  # noqa: E402
 from apex.platform import mt5_link as _mt5link           # noqa: E402
 from apex.brokers import mt5_bridge as mb                # noqa: E402
+from mt5_clock import confirmed
+confirmed(mb)
 
 EA_SRC = (Path(ROOT) / "mt5" / "ApexBridge.mq5").read_text()
 
@@ -268,7 +270,7 @@ try:
           'AckRedeliverable(id, "WRONG_POSITION")' in EA_SRC)
     check("the EA reports v2.16 — this round is logic-only, no new "
           "wire fields",
-          '#property version   "2.23.1"' in EA_SRC)
+          '#property version   "2.28"' in EA_SRC)
 
     print("\n[3b] the server only marks a command delivered=True when it "
           "actually passes the symbol filter that decides the CMD= "
