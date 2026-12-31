@@ -1233,6 +1233,11 @@ def _dispatch(method, route, headers, body, query=None):
     # operator on A4T_OPERATOR_USER_IDS, the same check the live approval
     # routes use. GET only. A fresh session, because the answer is every
     # connected account, not one client's own dashboard.
+    if route == "admin/broker/metrics":
+        p = _authenticate(headers, fresh=True)
+        from apex.platform import broker_admin as _broker_admin
+        return _broker_admin.handle(method, route, p, query or {})
+
     if route == "admin" or route.startswith("admin/"):
         p = _authenticate(headers, fresh=True)
         from apex.platform import admin_audit as _admin_audit

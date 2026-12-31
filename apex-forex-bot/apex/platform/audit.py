@@ -68,7 +68,8 @@ REFUSAL = "refusal"
 ENTITLEMENT = "entitlement_change"
 CONSENT = "consent_change"
 MODE_VERIFICATION = "mode_verification"
-KINDS = (LIVE_ORDER, REFUSAL, ENTITLEMENT, CONSENT, MODE_VERIFICATION)
+ADMIN_READ = "admin_read"
+KINDS = (LIVE_ORDER, REFUSAL, ENTITLEMENT, CONSENT, MODE_VERIFICATION, ADMIN_READ)
 
 # Declared, and declared as None, so the absence is a decision somebody made
 # rather than a line nobody wrote. journal_store caps at 5000 and deletes the
