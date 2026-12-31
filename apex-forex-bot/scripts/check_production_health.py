@@ -132,6 +132,10 @@ def check_readyz() -> Result:
 # re-approved, the token is the thing the whole palette is defined against.
 STYLESHEET_MARKER = os.getenv("A4T_MONITOR_CSS_MARKER", "--a4t-accent")
 _CSS_HREF = re.compile(r'href="(/_next/static/[^"]+\.css)"')
+# A page links several files and the build decides their order, so the one that
+# matters can be any of them. Far above what a page links, but still a bound:
+# a monitor must not crawl.
+MAX_ASSETS = 40
 
 
 def check_web() -> Result:
@@ -157,10 +161,11 @@ def check_web_stylesheet() -> Result:
     unreadable, and it is the landing page an advertisement pays to put in
     front of a stranger.
 
-    So this follows the stylesheet the home page actually links, rather than
-    guessing a path, and asks whether the app's own tokens are in it. A chunk
-    that 200s with the wrong contents is the whole point; checking only that
-    the URL answers would miss it exactly as the content check does.
+    So this follows every stylesheet the home page actually links, rather than
+    guessing a path, and asks whether one of them DEFINES the app's own tokens
+    (a component that only uses them proves nothing). A chunk that 200s with
+    the wrong contents is the whole point; checking only that the URL answers
+    would miss it exactly as the content check does.
     """
     status, body, error = fetch(WEB_HOME)
     if error or status != 200:
@@ -169,27 +174,31 @@ def check_web_stylesheet() -> Result:
         return Result("web_css", True, "skipped: the home page is already alerting",
                       {"skipped": True})
 
-    hrefs = _CSS_HREF.findall(body)
+    hrefs = list(dict.fromkeys(_CSS_HREF.findall(body)))[:MAX_ASSETS]
     if not hrefs:
         return Result("web_css", False,
                       "the home page links no stylesheet at all",
                       {"url": WEB_HOME})
 
-    href = hrefs[0]
-    url = WEB_HOME.rstrip("/") + href
-    status, css, error = fetch(url)
-    if error:
-        return Result("web_css", False, f"stylesheet transport failure: {error}", {"url": url})
-    if status != 200:
-        return Result("web_css", False, f"stylesheet returned HTTP {status}", {"url": url})
-    if STYLESHEET_MARKER not in css:
+    defines = re.compile(re.escape(STYLESHEET_MARKER) + r"\s*:")
+    found, total = False, 0
+    for href in hrefs:
+        url = WEB_HOME.rstrip("/") + href
+        status, css, error = fetch(url)
+        if error:
+            return Result("web_css", False, f"stylesheet transport failure: {error}", {"url": url})
+        if status != 200:
+            return Result("web_css", False, f"stylesheet returned HTTP {status}", {"url": url})
+        found = found or bool(defines.search(css))
+        total += len(css)
+    if not found:
         return Result(
             "web_css", False,
-            f"the served stylesheet does not define {STYLESHEET_MARKER} — "
+            f"no served stylesheet defines {STYLESHEET_MARKER} — "
             f"the page will render unstyled",
-            {"url": url, "bytes": len(css)})
-    return Result("web_css", True, "the served stylesheet carries the app tokens",
-                  {"bytes": len(css)})
+            {"stylesheets": hrefs, "bytes": total})
+    return Result("web_css", True, "the served stylesheets carry the app tokens",
+                  {"stylesheets": len(hrefs), "bytes": total})
 
 
 _LOGIN_PAGE = WEB_HOME.rstrip("/") + "/login"
@@ -238,7 +247,7 @@ def check_auth() -> Result:
     key = _ANON_KEY.search(page)
     # Next.js puts them in a chunk rather than the HTML, so follow the scripts
     # the page itself loads. Bounded, because a monitor must not crawl.
-    for href in list(dict.fromkeys(_JS_HREF.findall(page)))[:8]:
+    for href in list(dict.fromkeys(_JS_HREF.findall(page)))[:MAX_ASSETS]:
         if base and key:
             break
         _s, js, _e = fetch(WEB_HOME.rstrip("/") + href)

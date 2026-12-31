@@ -80,6 +80,32 @@ M.fetch = _serve('<html><title>Apex4Traders</title></html>', 200, "")
 r = M.check_web_stylesheet()
 check("a page linking no stylesheet at all fails", r.ok is False, r.message)
 
+# The build decides the order of the files. The monitor read only the first and
+# reported a healthy site as broken on every run.
+def _serve_many(*sheets):
+    page = "<html><title>Apex4Traders</title>" + "".join(
+        f'<link rel="stylesheet" href="/_next/static/chunks/{i}.css">'
+        for i in range(len(sheets))) + "</html>"
+
+    def fetch(url):
+        if url.endswith(".css"):
+            return (*sheets[int(url.rsplit("/", 1)[1][:-4])], None)
+        return (200, page, None)
+    return fetch
+
+
+TOKENS = (200, ":root{--a4t-accent:#c81228}")
+OTHER = (200, ".a{color:red}")
+M.fetch = _serve_many(OTHER, TOKENS, OTHER)
+r = M.check_web_stylesheet()
+check("the tokens may be in any linked stylesheet", r.ok is True, r.message)
+M.fetch = _serve_many(TOKENS, (404, ""))
+r = M.check_web_stylesheet()
+check("another stylesheet that 404s still fails", r.ok is False and "404" in r.message, r.message)
+M.fetch = _serve_many(OTHER, (200, ".b{color:var(--a4t-accent)}"))
+r = M.check_web_stylesheet()
+check("using the token is not defining it", r.ok is False, r.message)
+
 # One outage must not page twice. check_web already alerts when the home page
 # is down; this one stands aside rather than repeating it.
 M.fetch = lambda url: (503, "", None)
@@ -155,6 +181,19 @@ try:
     check("and the probe sends the apikey header",
           _seen_headers.get("Apikey".lower()) == _KEY,
           str(sorted(_seen_headers)))
+
+    # The chunk that carries the project can be any script the page loads. It
+    # was the tenth when the monitor gave up after eight.
+    _many = "".join(f'<script src="/_next/static/chunks/{i}.js"></script>' for i in range(13))
+
+    def _tenth(url):
+        if url.endswith(".js"):
+            return (200, _CHUNK if url.endswith("/9.js") else "const nothing=1;", None)
+        return (200, f"<html>{_many}</html>", None)
+    M.fetch = _tenth
+    r = M.check_auth()
+    check("the project is found in a late script", r.ok is True, r.message)
+    M.fetch = _serve_login()
 
     # A PAUSED project answers 503. The message has to name the remedy,
     # because it is a restore of something we do not deploy.
