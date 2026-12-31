@@ -95,18 +95,19 @@ export function Plans({ waitlist }: { waitlist: ReactNode }) {
 }
 
 const FAQS = [
-  ["Does it place real orders?", "Only on demo accounts in this release. Live trading is not available yet."],
   ["Do I need a broker account?", "Yes. You connect your own cTrader account, or a MetaTrader 5 demo account through ApexBridge."],
   ["What happens if data is unavailable?", "The screen says when a read is unavailable and names the next step. It does not fill in a guess."],
   ["Can I write my own rules?", "Yes. Describe the rule in plain words or combine named conditions, then read it back before you test it."],
 ] as const;
 
-export function Questions() {
+/** The first answer states the limit of this release. The page itself passes it in. */
+export function Questions({ realOrders }: { realOrders: string }) {
+  const faqs = [["Does it place real orders?", realOrders], ...FAQS];
   return (
     <section className="ld-wrap ld-faq" id="faq" aria-labelledby="faq-title">
       <h2 id="faq-title" data-reveal>Questions, answered plainly.</h2>
       <div>
-        {FAQS.map(([question, answer], i) => (
+        {faqs.map(([question, answer], i) => (
           <details key={question} open={i === 0} data-reveal>
             <summary>{question}</summary>
             <p>{answer}</p>

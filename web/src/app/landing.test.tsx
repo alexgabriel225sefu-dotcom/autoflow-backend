@@ -57,6 +57,12 @@ describe("landing page", () => {
     for (const h of articles) expect(articleBySlug(h.replace("/guide/", "")), h).toBeTruthy();
   });
 
+  it("says in an open answer that live trading is not available", () => {
+    render(<Landing />);
+    const answer = screen.getByText(/live trading is not available/i);
+    expect(answer.closest("details")?.open).toBe(true);
+  });
+
   it("the waitlist form is on the page, folded until it is asked for", () => {
     const { container } = render(<Landing />);
     const fold = container.querySelector("details.ld-waitlist") as HTMLDetailsElement;
