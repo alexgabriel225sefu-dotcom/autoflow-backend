@@ -1247,15 +1247,19 @@ def _market_watch(records, previous, clock=None, minutes=None, offset=None):
             # plausibly live: past max(2*timeframe, 300s) with no new bar,
             # it is stale, and get_candles() should raise its normal "no
             # candle data" error rather than serve data this old forever.
-            # A window converted with another offset is never carried over.
+            # A window converted with another offset, or made of another
+            # timeframe's bars, is never carried over.
             prev_candles = (prev_markets.get(raw, {}).get("candles", [])
-                            if previous.get("utc_offset") == offset else [])
+                            if previous.get("utc_offset") == offset
+                            and prev_markets.get(raw, {}).get("bars_minutes") == minutes else [])
             if prev_candles:
                 now_ref = clock if clock is not None else time.time()
                 threshold = max(2 * (minutes * 60 if minutes else 0), 300)
                 kept_age = now_ref - prev_candles[-1]["brokerTime"]
                 if kept_age < threshold:
                     market["candles"] = prev_candles
+                    market["bars_received"] = prev_markets[raw].get("bars_received")
+                    market["bars_minutes"] = minutes
                     kept_symbols += 1
                 else:
                     _warn_candle_drop(previous, raw, "kept window expired (no BAR= for too long)",
@@ -1278,6 +1282,8 @@ def _market_watch(records, previous, clock=None, minutes=None, offset=None):
                                broker_time=clock, timeframe_min=minutes, age=age)
             window = []
         market["candles"] = window
+        market["bars_received"] = (time.time(), clock if clock is not None else time.time())
+        market["bars_minutes"] = minutes
         if window:
             kept_symbols += 1
     bar_line_count = sum(len(w) for w in bars.values())
@@ -1294,6 +1300,25 @@ def _market_watch(records, previous, clock=None, minutes=None, offset=None):
                   f"{len(bars)} symbol(s) with candles; {kept_symbols}/{len(markets)} "
                   f"watched symbol(s) kept a candle window")
     return markets, positions
+
+
+# A window stays requested past the loop's next tick, so it is fresh when read.
+_BARS_REQUEST_S = max(180, getattr(cfg, "LOOP_INTERVAL_MS", 300_000) / 1000 + 120)
+
+
+def _window_stale(market, minutes, now):
+    """Whether a bar has closed since this symbol's candles were received.
+
+    The last candle was still forming when it arrived. Once its time is up it
+    would be read as a finished bar, with a close, high and low that are not
+    final, and the bar after it is missing.
+    """
+    received = market.get("bars_received")
+    if not received or not minutes:
+        return False
+    arrived, broker_clock = received
+    bar = minutes * 60
+    return (broker_clock + (now - arrived)) // bar > broker_clock // bar
 
 
 def _can_open(market, side):
@@ -1785,7 +1810,7 @@ def _sync_account(user_id, token, fields, candles, deals, acks, records):
         # Before any CMD: a 2.26+ EA refuses OPEN unless this reply says HALTED=0.
         out = f"OK\nHALTED={int(halted)}\n"
         for raw, market in st.get("markets", {}).items():
-            if time.time() - market["requested"] < 180:
+            if time.time() - market["requested"] < _BARS_REQUEST_S:
                 out += f"BARS={raw}\n"
         if allow_dispatch and not account_refused:
             try:
@@ -2010,6 +2035,9 @@ class MT5Broker:
         candles = list(market["candles"])
         if not candles:
             raise RuntimeError("MT5 bridge: no candle data received from the EA yet")
+        if _window_stale(market, have_min, time.time()):
+            raise RuntimeError("MT5 bridge: a bar has closed since the last candles arrived. "
+                               "Waiting for fresh candles from the EA")
         return candles[-(limit or cfg.CANDLES):]
 
     def list_symbols(self):
