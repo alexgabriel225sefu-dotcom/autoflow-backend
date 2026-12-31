@@ -46,6 +46,7 @@ from apex.platform import identity as _id
 from apex.platform import journal_store as _jstore
 from apex.platform import journal_notes as _jnotes
 from apex.platform import notifications as _notify
+from apex.platform import notification_delivery as _delivery
 from apex.platform import performance_read as _perfread
 from apex.platform import trades_read as _tradesread
 from apex.platform import preview as _preview
@@ -1152,6 +1153,30 @@ def _dispatch(method, route, headers, body, query=None):
             return _err(409, e.code, _safe_error(e.detail))
 
     # ── notifications ───────────────────────────────────────────────────
+    if route == "notification-channels" and method == "GET":
+        p = _authenticate(headers)
+        return _ok(_delivery.status(p.user_id))
+
+    if route == "notification-channels/preferences" and method == "POST":
+        p = _authenticate(headers)
+        data = _body(body) or {}
+        try:
+            return _ok(_delivery.set_preference(
+                p.user_id, data.get("channel"),
+                enabled=bool(data.get("enabled")), principal=p))
+        except PermissionError as exc:
+            return _err(403, "CONTACT_NOT_VERIFIED", str(exc))
+
+    if route == "notification-channels/push-subscription" and method == "POST":
+        p = _authenticate(headers)
+        return _ok(_delivery.add_push_subscription(
+            p.user_id, (_body(body) or {}).get("subscription"), principal=p))
+
+    if route == "notification-channels/unsubscribe" and method == "POST":
+        p = _authenticate(headers)
+        return _ok(_delivery.unsubscribe(
+            p.user_id, (_body(body) or {}).get("channel")))
+
     if route == "notifications":
         p = _authenticate(headers)
         q = query or {}

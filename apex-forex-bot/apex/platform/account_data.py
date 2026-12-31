@@ -61,6 +61,7 @@ _A4T_CATEGORY = {
     "jentry": "journal", "jindex": "journal", "jlock": "journal",
     "jnote": "journal",
     "notify": "notifications", "notifylock": "notifications",
+    "notification": "notifications",
     "licence": "licence",
     "ctrader": "ctraderLink", "ctlink": "ctraderLink",
     "automation": "automation", "autolock": "automation",

@@ -107,6 +107,7 @@ LIMITS = {
     # review of commit a38a1e3 found it unmetered entirely — see
     # ratelimit.check_mt5_sync.
     "mt5_sync": (120, 60), "mt5_sync_addr": (240, 60),
+    "notification": (30, 60),
 }
 for name, (limit, window) in LIMITS.items():
     lim = RL.LIMITERS[name]
@@ -116,7 +117,7 @@ for name, (limit, window) in LIMITS.items():
 check("the operator audit has a bucket of its own, no looser than before",
       "admin" in RL.LIMITERS and RL.LIMITERS["admin"].limit <= 30
       and RL.LIMITERS["admin"].window_s == 60)
-check("and nothing else was added",
+check("and only the documented notification bucket was added",
       set(RL.LIMITERS) == set(LIMITS) | {"admin"}, str(sorted(RL.LIMITERS)))
 
 # ── 2. each route is charged to the bucket that describes it ───────────────
@@ -157,6 +158,8 @@ MAPPING = [
     ("POST", "rules/abc/preview", "preview"),
     ("POST", "emergency/stop", "emergency"),
     ("POST", "billing/webhook", "webhook"),
+    ("POST", "notification-channels/preferences", "notification"),
+    ("POST", "notification-channels/push-subscription", "notification"),
     ("POST", "billing/checkout", "default"),
     ("POST", "waitlist", "waitlist"),
     ("GET", "live/status", "default"),

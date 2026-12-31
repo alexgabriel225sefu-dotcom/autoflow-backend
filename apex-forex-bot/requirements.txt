@@ -27,6 +27,7 @@
 # with urllib3 >= 2.7.0, and 2.8.0 is what installs). Needs Python >= 3.10;
 # matplotlib below already requires >= 3.11, so this raises no floor.
 requests==2.34.2
+pywebpush==2.5.0
 redis==8.1.0
 python-dotenv==1.2.2
 # Field-level encryption of broker tokens at rest (Fernet, in

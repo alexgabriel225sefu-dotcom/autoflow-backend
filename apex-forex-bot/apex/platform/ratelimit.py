@@ -96,6 +96,10 @@ _BUCKETS = {
     # a list full of addresses nobody typed. Five a minute is generous for a
     # human correcting a typo and useless for a script.
     "waitlist": ("RL_A4T_WAITLIST_PER_MIN", 5, 60),
+    # Optional email and browser-push sends. Delivery is best effort, but a
+    # bounded provider budget prevents one user's notification history from
+    # becoming an outbound-mail or push flood.
+    "notification": ("RL_A4T_NOTIFICATION_PER_MIN", 30, 60),
     # Everything else: reads the dashboard polls.
     "default": ("RL_A4T_DEFAULT_PER_MIN", 240, 60),
     # PER NETWORK ADDRESS, before the token is known to be real. The buckets
@@ -164,6 +168,8 @@ def classify(method, route):
         return "webhook"
     if route == "waitlist":
         return "waitlist"
+    if route.startswith("notification-channels"):
+        return "notification"
     if route.startswith("ctrader/"):
         # A GET of the link status is a poll — the shell and the accounts
         # page both refresh it every 60 seconds, and two open tabs would
