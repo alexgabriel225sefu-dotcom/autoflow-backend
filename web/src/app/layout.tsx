@@ -8,11 +8,12 @@ import { PressGlowListener } from "@/components/ui/press-glow-listener";
 
 // One typeface for the whole product, the landing page and the platform:
 // Poppins (SIL Open Font License, so free to self-host and ship). Weights are
-// the four the interface uses. Numbers and code keep Geist Mono below.
+// the four the interface uses, plus the light cut the landing page sets large.
+// Numbers and code keep Geist Mono below.
 const poppins = Poppins({
   variable: "--font-poppins",
   subsets: ["latin"],
-  weight: ["400", "500", "600", "700"],
+  weight: ["300", "400", "500", "600", "700"],
   display: "swap",
 });
 

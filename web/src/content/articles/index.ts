@@ -10,6 +10,9 @@ import { TRUST_CHECKLIST } from "./trust-checklist";
 import { PREVIEW_VS_RUN } from "./preview-vs-run";
 import { RISK_GUARD } from "./risk-guard";
 import { NO_TRADE } from "./no-trade";
+import { AI_DOES_NOT_WRITE } from "./ai-does-not-write";
+import { UNKNOWN_IS_NOT_NO } from "./unknown-is-not-no";
+import { ONE_COMMAND } from "./one-command";
 
 export type { Article, ArticleFaq, ArticleSection, ArticleTable } from "./types";
 
@@ -26,6 +29,9 @@ export const ARTICLES: readonly Article[] = [
   PREVIEW_VS_RUN,
   RISK_GUARD,
   NO_TRADE,
+  AI_DOES_NOT_WRITE,
+  UNKNOWN_IS_NOT_NO,
+  ONE_COMMAND,
 ];
 
 export function articleBySlug(slug: string): Article | undefined {
