@@ -43,6 +43,9 @@ describe("DescribeStrategy", () => {
     serve({ ok: true, status: 200, data: answer });
     await describeIt();
     await screen.findByText("Taken from your text");
+    // The host reports its draft from an effect, which can run just after the
+    // text is on the page.
+    await waitFor(() => expect(latest().symbols).toBe("XAUUSD"));
     const now = latest();
     expect([now.symbols, now.riskPercent, now.name, now.automationLevel])
       .toEqual(["XAUUSD", "0.5", "Mine", "approval"]);
