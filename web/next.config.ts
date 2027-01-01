@@ -143,6 +143,10 @@ const nextConfig: NextConfig = {
   turbopack: {
     root: path.resolve(__dirname),
   },
+  async redirects() {
+    // The menu calls it "Blog"; its address has always been /guide.
+    return [{ source: "/blog", destination: "/guide", permanent: true }];
+  },
   async headers() {
     return [
       {

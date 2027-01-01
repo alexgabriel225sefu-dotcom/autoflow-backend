@@ -48,8 +48,8 @@ export function RouteNotFound() {
           be mistyped.
         </p>
         <div className="btn-row" style={{ marginTop: ".7rem" }}>
-          <Link className="btn" href="/dashboard">Back to the dashboard</Link>
-          <Link className="btn btn-ghost" href="/">Home</Link>
+          <Link className="btn" href="/">Home</Link>
+          <Link className="btn btn-ghost" href="/dashboard">Back to the dashboard</Link>
         </div>
       </section>
     </main>

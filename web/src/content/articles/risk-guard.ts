@@ -4,7 +4,7 @@ export const RISK_GUARD: Article = {
   slug: "risk-guard-explained",
   title: "Risk guard explained: limits that stop a rule from acting",
   description:
-    "The risk guard checks account state before a rule acts and blocks when a limit is reached or when the data cannot be read. What it checks and why it fails closed.",
+    "The risk guard checks account state before a rule acts and blocks when a limit is reached or data cannot be read. What it checks and why it fails closed.",
   summary:
     "The risk guard is a set of checks on account state that run before a rule is allowed to act. It blocks on consecutive losses, the number of trades today and observed slippage. It also blocks when it cannot read the data, because an unknown state is treated as unsafe. A block means the rule waits; it does not change the rule.",
   published: "2026-11-28",

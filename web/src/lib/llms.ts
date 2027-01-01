@@ -11,7 +11,7 @@ import { SITE_URL } from "@/lib/site";
  * the pages themselves stay the source of truth.
  */
 const ABOUT =
-  "Apex4Traders is software that runs trading rules you configure, on a cTrader account you connect yourself. " +
+  "Apex4Traders is software that runs trading rules you configure, on a cTrader account or a MetaTrader 5 demo account you connect yourself. " +
   "You build a rule from named conditions, read it back in plain language, preview what it would decide and test it on a demo account.";
 
 const FACTS = [

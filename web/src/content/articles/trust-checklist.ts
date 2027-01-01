@@ -4,7 +4,7 @@ export const TRUST_CHECKLIST: Article = {
   slug: "questions-to-ask-before-trusting-an-automation-platform",
   title: "Questions to ask before trusting a trading automation platform",
   description:
-    "A plain checklist for judging any trading automation platform: promises, broker access, testing, limits, support and price. Includes how Apex4Traders answers each.",
+    "A plain checklist for judging any trading automation platform: promises, broker access, testing, limits, support and price. With our own answers.",
   summary:
     "Before you connect a trading account to any automation platform, check six things: whether it promises results, how it reaches your broker, how it explains testing, what limits you control, how you reach support and what it costs. Be wary of any claim about results and of any form that asks for your broker password. Here is each question and how Apex4Traders answers it.",
   published: "2026-11-28",

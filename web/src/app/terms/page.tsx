@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { legalMetadata } from "@/lib/page-metadata";
 import Link from "next/link";
 import { CompanyBlock, DraftShell } from "@/components/legal/draft-shell";
 import { Pending } from "@/components/legal/pending";
@@ -14,7 +15,11 @@ import {
   WITHDRAWAL_CONSENT_LABEL,
 } from "@/content/refund-policy";
 
-export const metadata: Metadata = { title: "Terms of Service — Apex4Traders" };
+export const generateMetadata = (): Metadata => legalMetadata({
+  path: "/terms",
+  title: "Terms of Service | Apex4Traders",
+  description: "The terms for using Apex4Traders, with the risk disclosure and the limits of the demo.",
+});
 
 // Read A4T_LEGAL_PUBLISH on each request. A static build would freeze the
 // draft banner even after the owner sets the variable.

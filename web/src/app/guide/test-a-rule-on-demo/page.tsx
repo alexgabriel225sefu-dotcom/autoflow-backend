@@ -3,24 +3,18 @@ import Link from "next/link";
 import { ArticleCover } from "@/components/marketing/article-cover";
 import styles from "@/components/marketing/article-view.module.css";
 import { BlogShell } from "@/components/marketing/blog-shell";
+import { articleMetadata } from "@/lib/page-metadata";
 import { GUIDE_STEPS } from "@/content/guide";
 
 const TITLE = "How to test a trading rule on a demo account";
 const DESCRIPTION =
   "A step-by-step guide: create an account, connect a cTrader demo account, choose a ready-made strategy, preview a decision, start on demo and read the journal.";
 
-export const metadata: Metadata = {
+export const metadata: Metadata = articleMetadata({
+  path: "/guide/test-a-rule-on-demo",
   title: TITLE,
   description: DESCRIPTION,
-  alternates: { canonical: "/guide/test-a-rule-on-demo" },
-  openGraph: {
-    type: "article",
-    url: "/guide/test-a-rule-on-demo",
-    siteName: "Apex4Traders",
-    title: TITLE,
-    description: DESCRIPTION,
-  },
-};
+});
 
 export default function TestARuleOnDemoGuide() {
   return (

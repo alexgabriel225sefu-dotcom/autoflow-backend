@@ -4,7 +4,7 @@ export const AI_DOES_NOT_WRITE: Article = {
   slug: "why-our-ai-does-not-write-your-rule",
   title: "Why our AI is not allowed to write your rule",
   description:
-    "You describe a rule in plain words and the form fills in. The AI only points at your words, and fixed code decides what to keep. How it works and where it can fail.",
+    "You describe a rule in plain words and the form fills in. The AI only points at your words, and fixed code decides what to keep. How it works and its limits.",
   summary:
     "In Apex4Traders the AI does not write your trading rule. It points at a part of your sentence and names the field and value those words describe. Fixed code then checks that the field exists, that the quoted words are really in your text, and that every number is one you wrote. A value that fails a check is not used, and you see it listed.",
   published: "2026-12-31",
