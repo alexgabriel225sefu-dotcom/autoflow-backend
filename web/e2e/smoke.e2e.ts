@@ -48,6 +48,17 @@ test.describe("public pages", () => {
     await expect(doors).toBeHidden();
   });
 
+  test("blog filters by topic and opens an article", async ({ page }) => {
+    await page.goto("/guide");
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("How it works, in plain words.");
+    await page.getByRole("button", { name: "Risk", exact: true }).click();
+    await expect(page.getByRole("link", { name: /Risk guard explained/ })).toBeVisible();
+    await expect(page.getByRole("link", { name: /Unknown is never a no/ })).toBeHidden();
+    await page.getByRole("button", { name: "All", exact: true }).click();
+    await page.getByRole("link", { name: /Unknown is never a no/ }).click();
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Unknown is never a no");
+  });
+
   test("landing with reduced motion has no opening and hides nothing", async ({ page }) => {
     await page.emulateMedia({ reducedMotion: "reduce" });
     await page.goto("/");

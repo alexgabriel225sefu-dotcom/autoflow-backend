@@ -1,9 +1,8 @@
-import Link from "next/link";
 import { Play } from "lucide-react";
 import { HeroCanvas } from "./hero-canvas";
 import { OPENING_SCRIPT } from "./opening-script";
+import { CTA, SiteHeader } from "./site-header";
 
-export const CTA = "Try free for 14 days";
 const HEADLINE = "Trade by rules you can read.";
 
 /** One half of the doors: half of the mark and a line of light on its edge. */
@@ -30,36 +29,12 @@ export function Opening() {
   );
 }
 
-function LandingHeader() {
-  return (
-    <header className="ld-head">
-      <Link href="/" aria-label="Apex4Traders, home" className="ld-logo">
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src="/apex4traders-logo-light.png" alt="Apex4Traders" width={1116} height={152} />
-      </Link>
-      <nav aria-label="Sections">
-        <a href="#product">Product</a>
-        <a href="#how-it-works">How it works</a>
-        <a href="#technology">Technology</a>
-        <a href="#brokers">Brokers</a>
-        <Link href="/guide">Blog</Link>
-        <a href="#pricing">Pricing</a>
-        <a href="#faq">FAQ</a>
-      </nav>
-      <div className="ld-head-actions">
-        <a href="/login">Log in</a>
-        <a className="ld-btn ld-btn-sm" href="/signup">{CTA}</a>
-      </div>
-    </header>
-  );
-}
-
 export function Hero() {
   return (
     <div className="ld-hero">
       <HeroCanvas />
       <div className="ld-wrap">
-        <LandingHeader />
+        <SiteHeader onLanding />
         <div className="ld-hero-copy">
           <h1>
             {HEADLINE.split(" ").map((word, i) => (

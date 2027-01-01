@@ -30,6 +30,7 @@ export const AI_DOES_NOT_WRITE: Article = {
         "The quoted words are in your text.",
         "Every number is one you wrote.",
       ],
+      checks: { passed: "Checked", failLabel: "One check fails", failResult: "The value is not used" },
     },
     {
       heading: "What you did not say",
