@@ -78,6 +78,7 @@ rows = te.recent(U)["events"]
 check("the event is readable back", len(rows) == 1, str(len(rows)))
 e = rows[0]
 check("it has a unique event id", e["event_id"] == eid)
+check("the event is tagged with its active broker", e["broker"] in ("unknown", "ctrader", "mt5"))
 check("the symbol is normalised", e["symbol"] == "EURUSD", e["symbol"])
 check("the strategy version is kept", e["strategy_version"] == "1.0.0")
 check("the risk version is stamped", e["risk_version"] == te.RISK_VERSION)

@@ -426,6 +426,43 @@ def build_doc(user_id, body, account_id, source_doc=None):
     return _rd.normalise_symbols(doc)
 
 
+def backtest_rule(user_id, body):
+    """The rule a half-finished setup would run, for a backtest. Not stored.
+
+    Only the terms a backtest reads are checked and used: instrument,
+    timeframe, strategy or own method, stop and target. The document is built
+    here from validated values; one sent by the browser is never run.
+    """
+    body = body if isinstance(body, dict) else {}
+    problems = []
+    syms = body.get("symbols")
+    sym = syms[0] if isinstance(syms, list) and syms else None
+    if not isinstance(sym, str) or not _fx.is_tradeable(sym):
+        _add(problems, "symbols", "choose an instrument this platform trades")
+    if body.get("timeframe") not in TIMEFRAMES:
+        _add(problems, "timeframe", "must be one of " + ", ".join(TIMEFRAMES))
+    _between(problems, "stopLossPips", body.get("stopLossPips"), STOP_MIN, STOP_MAX)
+    _between(problems, "takeProfitPips", body.get("takeProfitPips"), TARGET_MIN, TARGET_MAX)
+    strategy, source = body.get("strategy"), body.get("sourceRuleId")
+    if bool(strategy) == bool(source):
+        _add(problems, "strategy", "choose one library strategy, or one method of your own")
+    elif strategy and strategy not in set(_catalogue().ids()):
+        _add(problems, "strategy", "is not a strategy this release offers")
+    if problems:
+        raise SetupInvalid(problems)
+    doc = _rd.blank(user_id=user_id, account_id="", symbols=[sym], timeframe=body["timeframe"])
+    if strategy:
+        doc = _catalogue().apply_to(doc, strategy)
+    else:
+        src = _store.get(user_id, str(source))              # raises NotFound: ownership
+        doc = dict(doc, entry=src.get("entry"), exit=src.get("exit"),
+                   sides=src.get("sides") or "BOTH")
+    return _rd.normalise_symbols(dict(
+        doc,
+        stopLoss={"mode": "pips", "pips": float(body["stopLossPips"]), "atrMultiple": None},
+        takeProfit={"mode": "pips", "pips": float(body["takeProfitPips"]), "rr": None}))
+
+
 def preview(user_id):
     """What the wizard renders. The live state is the gate's, read fresh."""
     out = library()
@@ -446,10 +483,12 @@ RISK_PREVIEW_NOTE = (
 def _preview_validate(body):
     """Problems with a risk-preview request. Empty means it may be read.
 
-    Deliberately smaller than `validate()` above: a preview has no strategy,
-    no sourceRuleId and no capitalAllocated — the balance it sizes against is
-    read from the broker, live, not typed in by the client (see
-    risk_preview's docstring for why that is the more honest number).
+    Deliberately smaller than `validate()` above: a preview has no strategy
+    and no sourceRuleId. `capitalAllocated` IS accepted here, but optional —
+    unlike `validate()`, where the setup being stored always carries one —
+    because the preview exists for every step of the wizard, including
+    before the client has typed a capital figure; when absent, the preview
+    sizes against the account's whole real balance, as it always did.
     """
     problems = []
     if not isinstance(body, dict):
@@ -492,6 +531,9 @@ def _preview_validate(body):
     elif src == "client":
         _between(problems, "stopLossPips", body.get("stopLossPips"),
                  STOP_MIN, STOP_MAX)
+    if body.get("capitalAllocated") is not None:
+        _between(problems, "capitalAllocated", body.get("capitalAllocated"),
+                 CAPITAL_MIN, CAPITAL_MAX)
     return problems
 
 
@@ -501,10 +543,12 @@ def risk_preview(user_id, body, **kw):
     stored rule, and no side effect on the account's broker selection.
 
     Sizes against the account's REAL current balance, read fresh from the
-    broker, rather than a `capitalAllocated` figure the client typed in —
-    the live number is the one the real trade would actually be sized
-    against, and a preview that used a stale or wrong typed-in balance would
-    be confidently wrong in exactly the way this feature exists to prevent.
+    broker — never a stale or wrong typed-in figure standing in for it —
+    capped at the client's own `capitalAllocated` when the body carries one
+    and it is smaller: this automation was told to use only that much of
+    the account, and a balance built from other activity or a shared
+    account must never size a trade as if the whole balance were this
+    rule's to risk.
 
     Uses the broker's own minimum order size (`broker.min_units`) when the
     connected adapter reports one; `minLotSource` says which — "broker" or,
@@ -530,6 +574,8 @@ def risk_preview(user_id, body, **kw):
         stop_source=body.get("stopSource") or "default",
         stop_loss_pips=(float(body["stopLossPips"])
                         if body.get("stopSource") == "client" else None),
+        capital_allocated=(float(body["capitalAllocated"])
+                           if body.get("capitalAllocated") is not None else None),
         note=RISK_PREVIEW_NOTE, **kw)
 
 

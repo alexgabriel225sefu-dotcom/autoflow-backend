@@ -140,6 +140,25 @@ try:
     check("it is a new-order request",
           type(c.sent[0]).__name__ == "ProtoOANewOrderReq",
           type(c.sent[0]).__name__)
+
+    from apex import ledger
+    b, c = _broker()
+    b._vol_rules = lambda sid: (25, 5)
+    check("only pre-risk sizing raises to the known minimum",
+          b.order_units("EURUSD", 0.02) == b.min_units("EURUSD") == 0.25)
+    check("fractional hundredths never round up to the next step",
+          b.order_units("EURUSD", 0.2999) == 0.25)
+    try:
+        b.place_order("BUY", 0.24, "EURUSD")
+    except ValueError:
+        pass
+    check("wire refuses to inflate a subminimum order", not c.sent)
+    for symbol in ("EURUSD", "EUR_USD"):
+        rid = ledger.request_id("u", symbol, "BUY", 0.25, now=1200)
+        b.place_order("BUY", 0.2999, "EURUSD", client_order_id=rid)
+    check("both wire volumes match pre-risk sizing", [r.volume for r in c.sent] == [25, 25])
+    check("equivalent intents carry the same ledger ID to cTrader",
+          rid and [r.clientOrderId for r in c.sent] == [rid, rid])
 finally:
     cfg.CTRADER_MAX_SLIPPAGE_POINTS = _real
 

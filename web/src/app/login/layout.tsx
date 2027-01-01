@@ -1,7 +1,12 @@
 import type { Metadata } from "next";
+import { pageMetadata } from "@/lib/page-metadata";
 
-// Without this the page inherits the home page canonical from the root layout.
-export const metadata: Metadata = { alternates: { canonical: "/login" } };
+// The page is a client component, so its metadata lives here.
+export const metadata: Metadata = pageMetadata({
+  path: "/login",
+  title: "Log in to Apex4Traders",
+  description: "Log in to your Apex4Traders account to open your rules, positions and journal.",
+});
 
 export default function Layout({ children }: { children: React.ReactNode }) {
   return children;

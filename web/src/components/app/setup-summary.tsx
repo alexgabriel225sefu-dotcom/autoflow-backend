@@ -25,7 +25,8 @@ export function summaryTiles(
     { key: "risk", label: "Risk per trade", value: pct(c.riskPercent) },
     { key: "dayStop", label: "Stop the day at", value: pct(c.dailyLossPercent) },
     { key: "account", label: "Account",
-      value: opts.accountId != null && opts.accountId !== "" ? `#${opts.accountId}` : DASH },
+      value: opts.accountId === "mt5" ? "MT5"
+        : opts.accountId != null && opts.accountId !== "" ? `#${opts.accountId}` : DASH },
     { key: "mode", label: "Mode",
       value: c.account === "live" ? "Live" : c.account === "demo" ? "Demo" : DASH },
   ];

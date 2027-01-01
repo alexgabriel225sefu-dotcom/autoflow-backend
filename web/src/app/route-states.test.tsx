@@ -1,4 +1,6 @@
 import { fireEvent, render, screen } from "@testing-library/react";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 vi.mock("next/link", () => ({
@@ -11,7 +13,6 @@ import AppError from "./(app)/error";
 import RootError from "./error";
 import GlobalError from "./global-error";
 import NotFound from "./not-found";
-import Loading from "./loading";
 import AppLoading from "./(app)/loading";
 
 const leaky = Object.assign(new Error("SELECT * FROM secrets; at /srv/app/db.ts:41"), {
@@ -46,9 +47,14 @@ describe("route states", () => {
     expect(screen.getByRole("link", { name: /dashboard/i }).getAttribute("href")).toBe("/dashboard");
   });
 
-  it("loading states announce themselves", () => {
-    render(<Loading />);
+  it("the loading state announces itself", () => {
     render(<AppLoading />);
-    expect(screen.getAllByRole("status").length).toBe(2);
+    expect(screen.getAllByRole("status").length).toBe(1);
+  });
+
+  it("public pages have no loading screen of their own", () => {
+    // A root loading.tsx wraps every public page. Without JavaScript they then
+    // read "Loading…" and nothing else.
+    expect(existsSync(join(__dirname, "loading.tsx"))).toBe(false);
   });
 });

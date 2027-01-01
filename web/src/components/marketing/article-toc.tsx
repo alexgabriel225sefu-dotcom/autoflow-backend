@@ -38,7 +38,7 @@ export function ArticleToc({ items }: { items: readonly TocItem[] }) {
 
   return (
     <ol className={styles.tocList}>
-      {items.map((item, i) => (
+      {items.map((item) => (
         <li key={item.id}>
           <a
             href={`#${item.id}`}
@@ -46,8 +46,7 @@ export function ArticleToc({ items }: { items: readonly TocItem[] }) {
             data-active={active === item.id ? "true" : undefined}
             aria-current={active === item.id ? "location" : undefined}
           >
-            <span className={styles.tocNum} aria-hidden="true">{String(i + 1).padStart(2, "0")}</span>
-            <span>{item.label}</span>
+            {item.label}
           </a>
         </li>
       ))}

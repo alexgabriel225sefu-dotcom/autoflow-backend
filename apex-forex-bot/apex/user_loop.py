@@ -1,13 +1,15 @@
 """Per-user trading loop manager — each client gets their own isolated loop."""
+import math
 import os
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from apex import user_store, indicators, ai, strategies, forex, news, market
 from apex import access, sentinel, institutional, cot, ledger
 from apex import automation, gates, ownership, news_alerts, regime_gate
 from apex import strategy_api
 from apex import loss_brake
+from apex.cash_ledger import CashLedger
 # Registering the shipped modules is what makes strategy_api.get() return
 # anything. Without this the registry is empty, every lookup misses, and the
 # loop silently falls back to calling the engine directly -- working, but with
@@ -349,6 +351,39 @@ def leverage_for_symbol(broker, cfg, symbol, *, user_id=None, now=None):
             except Exception:
                 pass
     return None
+
+
+_DAILY_PNL_UNKNOWN = ("today's profit and loss could not be read, so no new trade "
+                      "was opened")
+
+
+def _realised_today(user_id):
+    """Today's realised P&L. Unknown raises: it must never size a trade as zero."""
+    realised = strategies.daily_pnl(user_id)
+    if realised is None:
+        raise RuntimeError(_DAILY_PNL_UNKNOWN)
+    return realised
+
+
+def _open_loss(dash):
+    """The dashboard's open loss (never a gain). Raises when it is not a number."""
+    try:
+        floating = float((dash or {}).get("floatingPnl") or 0)
+    except (TypeError, ValueError):
+        floating = math.nan
+    if not math.isfinite(floating):
+        raise RuntimeError(_DAILY_PNL_UNKNOWN)
+    return min(0.0, floating)
+
+
+def _daily_order_pnl(user_id, dash):
+    """Match the daily stop by counting broker floating losses, never open gains."""
+    realised = _realised_today(user_id)
+    if (dash or {}).get("closesUnsaved"):
+        raise RuntimeError(_DAILY_PNL_UNKNOWN)
+    if dash and dash.get("equitySource") == "broker":
+        realised += _open_loss(dash)
+    return realised
 
 
 def broker_min_units(broker, symbol, fallback=0.0):
@@ -1560,6 +1595,75 @@ def _make_broker(user, user_id=None, ctid=None):
     return broker, fake_cfg
 
 
+def _apply_shield(user_id, cfg):
+    """Tighten this cfg to the client's own loss limits, read now.
+
+    Returns the shield's state, or raises risk_shield.Unreadable. The rule's own
+    limits are kept aside, so a client who loosens the shield gets them back.
+    """
+    from apex.platform import risk_shield
+    account = _shield_account(user_id, cfg)
+    state = risk_shield.read(user_id, account)
+    if not hasattr(cfg, "RULE_LOSS_LIMITS"):
+        cfg.RULE_LOSS_LIMITS = (
+            float(getattr(cfg, "MAX_DAILY_LOSS_PCT", risk_shield.DEFAULTS["dailyLossPercent"])),
+            float(getattr(cfg, "MAX_DD_PCT", risk_shield.DEFAULTS["accountLossPercent"])))
+    limits = state["limits"]
+    cfg.MAX_DAILY_LOSS_PCT = min(cfg.RULE_LOSS_LIMITS[0], limits["dailyLossPercent"])
+    cfg.MAX_DD_PCT = min(cfg.RULE_LOSS_LIMITS[1], limits["accountLossPercent"])
+    cfg.MAX_CONSECUTIVE_LOSSES = limits["maxConsecutiveLosses"]
+    return {**state, "account": account}
+
+
+def _account_now(broker, dash, balance):
+    """What the order gate needs when no loop has priced the open positions.
+
+    None leaves it to the loop's figures. A broker that does not answer gives an
+    unknown open result, which the gate refuses.
+    """
+    if (dash or {}).get("equitySource"):
+        return None
+    rows = None
+    try:
+        rows = broker.get_all_positions() or []
+        if hasattr(broker, "floating_loss"):
+            floating = broker.floating_loss()
+        else:
+            priced = broker.get_positions_pnl() if rows else {}
+            floating = sum(float(priced[str(row["positionId"])]) for row in rows)
+    except Exception as exc:
+        print(f"[Shield] open result could not be read: {type(exc).__name__}")
+        floating = None
+    return {"balance": balance, "floating": floating, "positions": rows}
+
+
+def _shield_account(user_id, cfg):
+    from apex.platform import risk_shield
+    return risk_shield.account_for(user_id, user_store.load(user_id),
+                                   _gate_binding(cfg)["bound_account"])
+
+
+def _ledger_account(user_id, cfg):
+    """The account a balance belongs to, or None when it cannot be told."""
+    try:
+        return _shield_account(user_id, cfg)
+    except Exception as exc:                                      # noqa: BLE001
+        print(f"[Ledger:{user_id}] account could not be read: {type(exc).__name__}")
+        return None
+
+
+def _settle_cash(ledger_, broker, balance, user_id, start_balance):
+    """Apply what the balance change was. Returns the cash moved, None if unknown."""
+    found = ledger_.reconcile(broker, balance)
+    if found is None:
+        return None
+    for _pid, net in found["partial"]:
+        strategies.record_partial(net, start_balance, user_id=user_id)
+    if found["cash"]:
+        strategies.rescale_peak(balance - found["cash"], balance, user_id=user_id)
+    return found["cash"]
+
+
 def _gate_binding(cfg):
     """What `gates.authorize_order`'s bound_account/bound_env/bound_paper
     should say for the broker THIS cfg is actually bound to.
@@ -1956,6 +2060,49 @@ def _manage_trailing(broker, cfg, pos, symbol, price, initial_risk=None,
     return None
 
 
+def _bar_id(candle):
+    """A bar's stable identity, never a time to compare with the clock.
+
+    MT5 keeps the broker's raw stamp here: its UTC `time` is None until the
+    offset is confirmed, and an identity that moved with the offset would let
+    one signal be sent twice.
+    """
+    raw = (candle or {}).get("brokerTime")
+    return raw if raw is not None else (candle or {}).get("time")
+
+
+def _bar_label(candle):
+    """The bar's open time for a log line, saying which clock it is on."""
+    utc = (candle or {}).get("time")
+    stamp = utc if utc is not None else _bar_id(candle)
+    if stamp is None:
+        return "unknown"
+    return (datetime.fromtimestamp(stamp, timezone.utc).strftime("%m-%d %H:%M")
+            + ("UTC" if utc is not None else " broker time"))
+
+
+def _open_block(broker):
+    """Why this broker cannot take a new entry right now, or None."""
+    ask = getattr(broker, "open_block_reason", None)
+    return ask() if callable(ask) else None
+
+
+def _mt5_signal_id(timeframe, symbol, action, bar):
+    if bar is None or not str(bar).strip():
+        raise RuntimeError("MT5 signal has no stable bar identity")
+    return f"signal:{timeframe}:{symbol}:{action}:{bar}"
+
+
+def _mt5_open_ok(broker, user_id, dash, balance, limit_pct, units, symbol, price, stop):
+    """A daily ceiling is binding even inside the per-trade sizing tolerance."""
+    realised = _realised_today(user_id)
+    # Use the larger loss from account equity or the dashboard. Ignore open gains.
+    floating = min(broker.floating_loss(), _open_loss(dash))
+    remaining = forex.daily_loss_headroom_usd(balance, limit_pct, realised + floating)
+    return bool(units > 0 and stop and stop > 0 and
+                0 < forex.floor_risk_at(units, symbol, price, stop) <= remaining)
+
+
 def _mt5_decision_args(broker, intent_id):
     """Use a stable decision identity on MT5, without changing cTrader's API."""
     return {"intent_id": intent_id} if hasattr(broker, "decision_result") else {}
@@ -2081,6 +2228,8 @@ def _loop(user_id, alert_fn, gen=None):
     if not forex.is_tradeable(symbol):
         symbol = watchlist[0] if watchlist else "EUR_USD"
     paper_balance = cfg.PAPER_BALANCE
+    _cash = CashLedger(user_id, None if cfg.PAPER_TRADING else _ledger_account(user_id, cfg))
+    _base_settled = True    # False: startBalance already holds cash not yet explained
     # REAL mode: the stored seed goes stale the moment a trade closes — read
     # the broker's actual balance BEFORE the first status can be asked for,
     # and persist it so any future restart seeds correctly too.
@@ -2092,9 +2241,12 @@ def _loop(user_id, alert_fn, gen=None):
             # withdrawal and the drawdown peak has to follow it. (A position
             # that closed during the outage is the other case, and the restart
             # recovery below journals that as a real trade instead.)
+            _known = _cash.known
+            _base_settled = _settle_cash(_cash, broker, paper_balance, user_id,
+                                         paper_balance) is not None
             _prev_seed = float(cfg.PAPER_BALANCE or 0)
             _flat_when_down = not (user.get("open_position_snapshot") or {}).get("symbol")
-            if _prev_seed and _flat_when_down and abs(paper_balance - _prev_seed) >= 0.01:
+            if not _known and _prev_seed and _flat_when_down and abs(paper_balance - _prev_seed) >= 0.01:
                 strategies.rescale_peak(_prev_seed, paper_balance, user_id=user_id)
             user_store.update(user_id, {"paper_balance": round(paper_balance, 2)})
         except Exception as e:
@@ -2122,7 +2274,7 @@ def _loop(user_id, alert_fn, gen=None):
     # Closes since the last known win whose result could not be read. They are
     # counted as possible losses by the brake, never as zero.
     unread_closes = _stored_unread or 0
-    streak_unreadable_day = (datetime.now().strftime("%Y-%m-%d")
+    streak_unreadable_day = (datetime.now(timezone.utc).strftime("%Y-%m-%d")
                              if _stored_streak is None or _stored_unread is None
                              else None)
     brake_alerted = {}  # day -> True once the client was told (fallback when there is no shared store)
@@ -2152,8 +2304,8 @@ def _loop(user_id, alert_fn, gen=None):
         # last close of any kind: the newest of the two is when it last moved.
         anchor = max(last_loss_at if loss_streak else 0,
                      last_close_at if unread_closes else 0)
-        day = datetime.fromtimestamp(anchor).strftime("%Y-%m-%d")
-        if day == datetime.now().strftime("%Y-%m-%d"):
+        day = datetime.fromtimestamp(anchor, timezone.utc).strftime("%Y-%m-%d")
+        if day == datetime.now(timezone.utc).strftime("%Y-%m-%d"):
             return False
         print(f"[UserLoop:{user_id}] loss streak of {loss_streak}"
               f"{f' (+{unread_closes} unread)' if unread_closes else ''} was from "
@@ -2179,6 +2331,56 @@ def _loop(user_id, alert_fn, gen=None):
 
     if _cleared_at_start:
         _persist_risk_state()
+
+    def _count_untracked_closes(positions, current):
+        """Count closes that no other path counted.
+
+        The other paths need to have seen the position open. One that opened and
+        closed between two checks, that closed while the loop was down, or that
+        shared its symbol with another is only in the broker's closing deals. A
+        close from the app is journalled there but not counted.
+        """
+        nonlocal loss_streak, unread_closes, streak_unreadable_day
+        nonlocal last_loss_at, last_close_at
+        closed = _cash.closed
+        if positions is None or not closed:
+            return
+        # Seen open this tick: the path that tracks it reports it on the next one.
+        tracked = {str(p.get("positionId")) for p in [*positions, current or {}]}
+        journal = {str(row.get("positionId")): row.get("closeReason")
+                   for row in user_store.load_trades(user_id)}
+        for pid, row in closed.items():
+            if pid in tracked or (hasattr(broker, "close_pending") and broker.close_pending(pid)):
+                continue
+            if pid in journal and journal[pid] not in ("MANUAL", "EMERGENCY_STOP"):
+                _cash.counted(pid)
+                continue
+            whole, net = _cash.split(pid, row["net"], False)
+            rec = {"action": "CLOSE", "symbol": row["symbol"], "side": row["side"],
+                   "entryPrice": row["entryPrice"], "price": row["exitPrice"],
+                   "positionId": pid, "grossPnl": row["grossPnl"],
+                   "costUsd": abs(row["commissionUsd"] or 0.0), "netPnl": whole,
+                   "balance": round(paper_balance, 2),
+                   "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                   "reasoning": "closed at broker", "closeReason": "BROKER_CLOSE"}
+            if pid not in journal:
+                _log_trade(user_id, rec)
+                dash["trades"] = [rec, *dash["trades"]][:50]
+            last_close_at = time.time()
+            if whole < 0:
+                loss_streak += 1
+                last_loss_at = last_close_at
+            elif whole > 0:
+                loss_streak = 0
+                unread_closes = 0   # a known win ends the run, unread closes included
+                streak_unreadable_day = None
+            _persist_risk_state()
+            strategies.record_trade(whole > 0, net, dash.get("startBalance") or paper_balance,
+                                    user_id=user_id, symbol=row["symbol"])
+            _cash.counted(pid)
+            if alert_fn and pid not in journal:
+                alert_fn(user_id, {"action": "BROKER_CLOSE_MULTI", "symbol": row["symbol"],
+                                   "netPnl": whole, "balance": round(paper_balance, 2)})
 
     def _persist_open_snapshot(pos):
         return _persist_open_position(user_id, cfg, pos)
@@ -2384,7 +2586,7 @@ def _loop(user_id, alert_fn, gen=None):
                 _pos_id = _snap.get("positionId")
                 if _pos_id:
                     try:
-                        _deal = broker.get_closed_deal_pnl(_pos_id)
+                        _deal = _cash.closed_deal(broker, _pos_id)
                     except Exception as e:
                         print(f"[UserLoop:{user_id}] closed-deal lookup failed: {e}")
                 if _deal is not None:
@@ -2417,13 +2619,14 @@ def _loop(user_id, alert_fn, gen=None):
                                  if net is not None else
                                  "closed at the broker during a restart — exact P&L "
                                  "couldn't be verified safely, check cTrader history")
+                net, _uncounted = _cash.split(_pos_id, net, _deal is not None)
                 result = {"action": "BROKER_CLOSE", "symbol": _snap["symbol"],
                           "side": _snap.get("side", ""), "price": exit_price,
                           "entryPrice": _snap.get("entryPrice"), "netPnl": net,
                           "grossPnl": gross_pnl, "costUsd": cost_usd,
                           "balance": round(paper_balance, 2),
                           "openedAt": _snap.get("openedAt"),
-                          "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                          "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
                           "reasoning": reasoning, "closeReason": "BROKER_CLOSE"}
                 # _snap is the persisted open-position snapshot, which carries
                 # the entry decision fields — so a trade closed during a
@@ -2449,7 +2652,7 @@ def _loop(user_id, alert_fn, gen=None):
                     last_close_at = time.time()
                     _persist_risk_state()
                     if net is not None:
-                        strategies.record_trade(net > 0, net, dash.get("startBalance") or paper_balance,
+                        strategies.record_trade(net > 0, _uncounted, dash.get("startBalance") or paper_balance,
                                                 user_id=user_id, symbol=_snap["symbol"])
                     if alert_fn:
                         alert_fn(user_id, result)
@@ -2567,7 +2770,7 @@ def _loop(user_id, alert_fn, gen=None):
         same primitive the order ledger uses. The dict stays as the fallback
         for when there is no Redis configured.
         """
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         if dash.get("skipsDay") != today:
             # Day rolled over. Send yesterday's recap BEFORE the counters are
             # cleared — a summary is only worth sending while the day it
@@ -2583,7 +2786,7 @@ def _loop(user_id, alert_fn, gen=None):
                     print(f"[UserLoop:{user_id}] daily summary failed: {e}")
         dash["skipsToday"] = dash.get("skipsToday", 0) + 1
         lst = dash.setdefault("skips", [])
-        lst.insert(0, {"time": datetime.now().strftime("%H:%M"), "reason": str(reason)[:120]})
+        lst.insert(0, {"time": datetime.now(timezone.utc).strftime("%H:%M"), "reason": str(reason)[:120]})
         del lst[30:]
 
         # The dashboard copy above is in memory, last thirty, and carries no
@@ -2785,7 +2988,7 @@ def _loop(user_id, alert_fn, gen=None):
                     _deal = None
                     if det.get("positionId"):
                         try:
-                            _deal = broker.get_closed_deal_pnl(det["positionId"])
+                            _deal = _cash.closed_deal(broker, det["positionId"])
                         except Exception as e:
                             print(f"[UserLoop:{user_id}] closed-deal lookup failed: {e}")
                     est_pnl = None
@@ -2819,6 +3022,8 @@ def _loop(user_id, alert_fn, gen=None):
                                     xp = None
                         except Exception:
                             est_pnl = None
+                    est_pnl, _uncounted = _cash.split(
+                        det.get("positionId"), est_pnl, _deal is not None)
                     # cTrader's own balance after this close. Every OTHER close
                     # path does `paper_balance += net` before journalling; this
                     # one never did, so each broker-closed trade was filed with
@@ -2830,8 +3035,8 @@ def _loop(user_id, alert_fn, gen=None):
                     if _bal_after is not None:
                         paper_balance = float(_bal_after)
                     elif est_pnl is not None:
-                        paper_balance += float(est_pnl)
-                    now2 = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        paper_balance += float(_uncounted)
+                    now2 = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
                     rec = {"action": "CLOSE", "symbol": det.get("symbol", cs),
                            "entryPrice": det.get("entry"), "price": xp,
                            # Direction, from the position we recorded when it
@@ -2870,7 +3075,7 @@ def _loop(user_id, alert_fn, gen=None):
                     last_close_at = time.time()
                     _persist_risk_state()
                     if est_pnl is not None:
-                        strategies.record_trade(est_pnl > 0, est_pnl,
+                        strategies.record_trade(est_pnl > 0, _uncounted,
                                                 dash.get("startBalance") or paper_balance,
                                                 user_id=user_id, symbol=det.get("symbol", cs))
                     pos_details.pop(cs, None)
@@ -3055,7 +3260,7 @@ def _loop(user_id, alert_fn, gen=None):
 
             tick += 1
             price = candles[-1]["close"]
-            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
             dash["currentPrice"] = price
             dash["lastTick"] = now_str
             dash["lastTickTs"] = time.time()  # epoch — status shows "Xm ago", timezone-proof
@@ -3066,11 +3271,11 @@ def _loop(user_id, alert_fn, gen=None):
             # A frozen feed never produces a signal, so
             # the bot would sit silent forever. Detect it, mark the symbol so
             # Auto-Pilot rotates to a live one, and tell the user once.
-            _bt = candles[-1]["time"]
+            _bt = _bar_id(candles[-1])
             # Diagnostic: shows whether the newest candle advances (fresh feed)
             # or repeats (frozen feed) — visible in the host logs.
             print(f"[UserLoop:{user_id}] tick {tick} {symbol} px={price} "
-                  f"newest_bar={datetime.utcfromtimestamp(_bt).strftime('%m-%d %H:%M')}UTC "
+                  f"newest_bar={_bar_label(candles[-1])} "
                   f"bars={len(candles)}")
             _bs = bar_seen.get(_nrm(symbol))
             if _bs and _bs[0] == _bt:
@@ -3299,17 +3504,17 @@ def _loop(user_id, alert_fn, gen=None):
                     print(f"[UserLoop:{user_id}] balance read error: {e}")
                 if not open_pos and dash.get("manualHold"):
                     dash["manualHold"] = False
-                # A balance jump with NO position close = deposit/withdrawal.
-                # Shift the baseline so profit % keeps measuring TRADING only.
-                if (abs(paper_balance - prev_balance) >= 0.01
-                        and not (prev_pos and not open_pos)):
-                    _cash_delta = paper_balance - prev_balance
-                    dash["startBalance"] = dash.get("startBalance", prev_balance) + _cash_delta
-                    # The drawdown breaker reads strategy_session["peakBalance"],
-                    # which this used to leave untouched — so a withdrawal made
-                    # the account look like it had crashed and halted the bot
-                    # with no way to clear it.
-                    strategies.rescale_peak(prev_balance, paper_balance, user_id=user_id)
+                # Money in or out shifts the baseline, so profit % keeps
+                # measuring TRADING only. The broker's closing deals decide
+                # which part of a balance change that is: a partial close, or
+                # a close of another position, is a result and not a deposit.
+                if not dash["balStale"]:
+                    _in_out = _settle_cash(_cash, broker, paper_balance, user_id,
+                                           dash.get("startBalance") or paper_balance)
+                    dash["closesUnsaved"] = _cash.unsaved
+                    if _in_out and _base_settled:
+                        dash["startBalance"] = dash.get("startBalance", prev_balance) + _in_out
+                    _base_settled = _base_settled or _in_out is not None
                 # cTrader executed the SL/TP server-side: the position we were
                 # managing vanished between ticks. Tell the client — silence
                 # here made broker-side exits invisible in the platform.
@@ -3331,7 +3536,7 @@ def _loop(user_id, alert_fn, gen=None):
                     _pos_id = prev_pos.get("positionId")
                     if _pos_id and not cfg.PAPER_TRADING:
                         try:
-                            _deal = broker.get_closed_deal_pnl(_pos_id)
+                            _deal = _cash.closed_deal(broker, _pos_id)
                         except Exception as e:
                             print(f"[UserLoop:{user_id}] closed-deal lookup failed: {e}")
                     if _deal is not None:
@@ -3342,6 +3547,7 @@ def _loop(user_id, alert_fn, gen=None):
                         pnl_est = round(paper_balance - prev_balance, 2) if not dash.get("balStale") else None
                         gross_pnl = pnl_est
                         cost_usd = 0.0
+                    pnl_est, _uncounted = _cash.split(_pos_id, pnl_est, _deal is not None)
                     # The closed position's OWN symbol and price — never the
                     # loop's current focus. Auto-Pilot rotates between ticks, so
                     # by the time a broker-side close is noticed the focus can
@@ -3389,7 +3595,7 @@ def _loop(user_id, alert_fn, gen=None):
                             last_close_at = time.time()
                         _persist_risk_state()
                         if pnl_est is not None:
-                            strategies.record_trade(pnl_est > 0, pnl_est,
+                            strategies.record_trade(pnl_est > 0, _uncounted,
                                                     dash.get("startBalance") or paper_balance,
                                                     user_id=user_id, symbol=_closed_sym)
                         dash["trades"].insert(0, result)
@@ -3398,6 +3604,7 @@ def _loop(user_id, alert_fn, gen=None):
                             alert_fn(user_id, result)
                     # Clear the snapshot either way — the position is gone.
                     _persist_open_snapshot(None)
+                _count_untracked_closes(all_positions, open_pos)
 
                 # Client-side protective stop: if the broker somehow holds the
                 # position without a stop — or price already crossed it — close
@@ -4199,6 +4406,20 @@ def _loop(user_id, alert_fn, gen=None):
                                if (not cfg.PAPER_TRADING
                                    and dash.get("equitySource") == "broker")
                                else None)
+            _shield = None
+            _shield_why = None
+            if not cfg.PAPER_TRADING:
+                from apex.platform import risk_shield
+                try:
+                    _shield = _apply_shield(user_id, cfg)
+                    if _shield["peakReset"]:
+                        # The client resumed after an account-loss pause.
+                        strategies.reset_peak(paper_balance, user_id=user_id)
+                        risk_shield.peak_was_reset(user_id, _shield["account"])
+                    if _shield["halt"]:
+                        _shield_why = _shield["halt"]["reason"]
+                except risk_shield.Unreadable as _she:
+                    _shield_why = str(_she)
             stop_check = strategies.should_stop(
                 paper_balance, dash["startBalance"],
                 max_daily_loss_pct=getattr(cfg, "MAX_DAILY_LOSS_PCT", 3.0),
@@ -4213,6 +4434,16 @@ def _loop(user_id, alert_fn, gen=None):
             dash["riskGuard"] = {"halted": bool(stop_check["stop"]),
                                  "reasons": list(stop_check["reasons"]),
                                  "ts": time.time()}
+            if _shield:
+                try:
+                    for _code, _why in zip(stop_check["codes"], stop_check["reasons"]):
+                        risk_shield.halt(user_id, _shield["account"], _code,
+                                         f"{_why}. New trades are paused")
+                    risk_shield.exposure_alert(
+                        user_id, _shield["account"], dash.get("positions"),
+                        paper_balance, _shield["limits"])
+                except Exception as _she:
+                    print(f"[UserLoop:{user_id}] risk shield: {type(_she).__name__}: {_she}")
             if stop_check["stop"]:
                 print(f"[UserLoop:{user_id}] Strategy stop: {stop_check['reasons']}")
                 # Alert once on the edge into the stop, not every tick for the
@@ -4278,7 +4509,7 @@ def _loop(user_id, alert_fn, gen=None):
                         "price": price, "atr": (ind or {}).get("atr"),
                         "spread_pips": _recent_spread(),
                         "regime": (regime or {}).get("regime"),
-                        "bar_time": candles[-1].get("time") if candles else None,
+                        "bar_time": _bar_id(candles[-1]) if candles else None,
                         "expires_at": time.time() + max(
                             60, sentinel.default_ttl(cfg.TIMEFRAME)),
                     }
@@ -4345,7 +4576,7 @@ def _loop(user_id, alert_fn, gen=None):
             # night is a handful of lines, not one per tick.
             if action == "HOLD" and getattr(cfg, "EXACT_RULE", False) and candles:
                 try:
-                    _hb = candles[-1].get("time")
+                    _hb = _bar_id(candles[-1])
                     if hold_logged.get(_nrm(symbol)) != _hb:
                         hold_logged[_nrm(symbol)] = _hb
                         _hr = (signal.get("reasoning") or signal.get("reason")
@@ -4353,9 +4584,9 @@ def _loop(user_id, alert_fn, gen=None):
                         from apex.platform import signals as _psig
                         _psig.record_hold(
                             user_id, symbol=symbol, reason=_hr, price=price,
-                            bar_time=_hb, regime=(regime or {}).get("regime"))
+                            bar_time=candles[-1].get("time"), regime=(regime or {}).get("regime"))
                         print(f"[UserLoop:{user_id}] HOLD {symbol}: {str(_hr)[:160]} "
-                              f"(bar {datetime.utcfromtimestamp(_hb).strftime('%m-%d %H:%M')}UTC)")
+                              f"(bar {_bar_label(candles[-1])})")
                 except Exception as _e:
                     print(f"[UserLoop:{user_id}] hold record failed: {_e}")
 
@@ -4460,6 +4691,19 @@ def _loop(user_id, alert_fn, gen=None):
             # Real entry quality control lives in the EV gate below, which
             # scores on a measured probability instead of an indicator count.
             entry_ok = action in ("BUY", "SELL") and not open_pos and confidence >= cfg.MIN_CONFIDENCE
+            # Only the entry is refused: closes and stop changes run elsewhere.
+            _blocked = _open_block(broker) if entry_ok else None
+            if _blocked:
+                entry_ok = False
+                _skip(_blocked)
+                # The client's own journal too, once per bar like a HOLD.
+                if hold_logged.get(_nrm(symbol)) != _bar_id(candles[-1]):
+                    hold_logged[_nrm(symbol)] = _bar_id(candles[-1])
+                    from apex.platform import signals as _psig
+                    _psig.record_hold(
+                        user_id, symbol=symbol, reason=_blocked, price=price,
+                        bar_time=candles[-1].get("time"),
+                        regime=(regime or {}).get("regime"))
             # Signal TTL: if analysis took too long the market moved on. The AI
             # confirmation itself takes 2-8s when it runs (only on BUY/SELL
             # candidates) — a 5s TTL made a successful-but-slow AI confirm
@@ -4514,6 +4758,15 @@ def _loop(user_id, alert_fn, gen=None):
             # which would also abandon management of an open position.
             # 0 = unlimited, so the cap can be switched off deliberately
             # instead of by accident.
+            #
+            # Both limits read the same counters. If those could not be read,
+            # neither limit can be checked, so nothing new opens.
+            if entry_ok:
+                try:
+                    _daily_order_pnl(user_id, dash)
+                except RuntimeError as _dpe:
+                    entry_ok = False
+                    _skip(str(_dpe))
             if entry_ok:
                 _max_td = int(getattr(cfg, "MAX_TRADES_DAY", 0) or 0)
                 if _max_td > 0:
@@ -4581,15 +4834,27 @@ def _loop(user_id, alert_fn, gen=None):
             # the entry; it never closes, orders or changes what the rule
             # decides. Unread results count as possible losses, an unreadable
             # stored streak holds entries for the day, and no history is 0.
+            if entry_ok and _shield_why:
+                entry_ok = False
+                _skip(_shield_why, alert=False)
             if entry_ok:
                 _lb = loss_brake.decide(
                     loss_streak, unread_closes,
+                    limit=getattr(cfg, "MAX_CONSECUTIVE_LOSSES", None),
                     unreadable=(streak_unreadable_day
-                                == datetime.now().strftime("%Y-%m-%d")))
+                                == datetime.now(timezone.utc).strftime("%Y-%m-%d")))
                 if _lb["block"]:
                     entry_ok = False
                     _skip(_lb["reason"], alert=False)
-                    _brake_day = datetime.now().strftime("%Y-%m-%d")
+                    if _shield and _lb["code"] == loss_brake.LIMIT:
+                        try:
+                            risk_shield.halt(user_id, _shield["account"],
+                                             risk_shield.STREAK, f"{_lb['reason']}. "
+                                             "New trades are paused until 00:00 UTC")
+                        except Exception as _she:
+                            print(f"[UserLoop:{user_id}] risk shield: "
+                                  f"{type(_she).__name__}: {_she}")
+                    _brake_day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
                     if alert_fn and not brake_alerted.get(_brake_day):
                         # One message a day. The shared claim survives a restart
                         # or a second instance; the dict covers no shared store.
@@ -4612,7 +4877,7 @@ def _loop(user_id, alert_fn, gen=None):
             # on purpose. This leaves the rule alone and only stops it from
             # trading one bar's signal more than once.
             if entry_ok and _exact_rule and candles:
-                _eb = candles[-1].get("time")
+                _eb = _bar_id(candles[-1])
                 if _eb is not None and entered_bar.get(_nrm(symbol)) == _eb:
                     entry_ok = False
                     _skip("already entered on this bar: one entry per signal bar",
@@ -5063,16 +5328,9 @@ def _loop(user_id, alert_fn, gen=None):
                     units = forex.calc_units(sizing_balance, per_trade_risk,
                                              stop_pips_eff, symbol, price,
                                              leverage=_lev, mult=risk_mult)
-                    floor = forex.safe_min_units(symbol, paper_balance, price,
-                                                 _lev, cfg.MARGIN_CAP)
-                # The BROKER's own minimum, when it will tell us. place_order
-                # raises anything below it up to that minimum — correct for the
-                # wire, but it happens after sizing, so without asking here the
-                # risk check below validates a number the broker will replace.
-                # 0.5% of $3,221 over a $48 stop is 0.33 oz of gold; the broker
-                # minimum is 1 oz, and the account has been trading gold at
-                # ~1.5% risk with nothing reporting it.
-                floor = max(floor, broker_min_units(broker, symbol, floor))
+                    floor = broker_min_units(broker, symbol, forex.min_units(symbol))
+                    if forex.required_margin(floor, symbol, price, _lev) > paper_balance * cfg.MARGIN_CAP:
+                        floor = 0
                 if not _lev:
                     pass
                 elif floor == 0:
@@ -5085,7 +5343,17 @@ def _loop(user_id, alert_fn, gen=None):
                     # This has to be decided HERE, before the branch below that
                     # actually places the order — setting entry_ok inside that
                     # branch would be read too late to stop anything.
-                    units = forex.round_units(max(units, floor), symbol)
+                    if hasattr(broker, "mt5_order_units"):
+                        try:
+                            units = broker.mt5_order_units(units, symbol)
+                        except RuntimeError as exc:
+                            _skip(str(exc))
+                            entry_ok = False
+                            units = 0
+                    elif hasattr(broker, "order_units"):
+                        units = broker.order_units(symbol, units)
+                    else:
+                        units = forex.round_units(max(units, floor), symbol)
                     _budget = sizing_balance * per_trade_risk
                     # The client's OWN hard limit, not a multiple of the sizing
                     # target. A broker minimum is not negotiable, so refusing
@@ -5098,11 +5366,7 @@ def _loop(user_id, alert_fn, gen=None):
                     # whole limit let a second minimum-lot trade through after
                     # the first had already lost most of it, and the day ended
                     # at -4.9% against a 3% stop.
-                    try:
-                        _day_pnl = float(strategies.get_session(user_id)
-                                         .get("dailyPnL") or 0.0)
-                    except Exception:
-                        _day_pnl = 0.0
+                    _day_pnl = _daily_order_pnl(user_id, dash)
                     _hard = forex.daily_loss_headroom_usd(
                         sizing_balance,
                         float(getattr(cfg, "MAX_DAILY_LOSS_PCT", 4.0)),
@@ -5124,6 +5388,12 @@ def _loop(user_id, alert_fn, gen=None):
                         print(f"[UserLoop:{user_id}] LIVE REFUSED {action} "
                               f"{symbol}: {_live_why}")
                         _skip(_live_why)
+                        entry_ok = False
+                    elif hasattr(broker, "mt5_order_units") and not _mt5_open_ok(
+                            broker, user_id, dash, sizing_balance, cfg.MAX_DAILY_LOSS_PCT,
+                            units, symbol, price, stop_pips_eff):
+                        if units:
+                            _skip("MT5 order exceeds remaining daily loss limit")
                         entry_ok = False
                     elif not forex.floor_risk_ok(units, symbol, price,
                                                stop_pips_eff, _budget,
@@ -5265,7 +5535,7 @@ def _loop(user_id, alert_fn, gen=None):
                             # Marked when the order is attempted, not when it
                             # fills: a rejected or ambiguous submit must not be
                             # retried on the same bar either.
-                            entered_bar[_nrm(symbol)] = candles[-1].get("time")
+                            entered_bar[_nrm(symbol)] = _bar_id(candles[-1])
                         try:
                             from apex import control as _ctl
                             _ctl.event("order", f"{action} {symbol} units={units} @~{price} "
@@ -5374,15 +5644,16 @@ def _loop(user_id, alert_fn, gen=None):
                                         "pending": True}) is False and _is_live_cfg(cfg):
                                     raise _IntentNotRecorded()
                                 if hasattr(broker, "decision_result"):
-                                    bar = candles[-1].get("time") if candles else None
-                                    if bar is None:
-                                        raise RuntimeError("MT5 signal has no stable bar identity")
-                                    _signal_intent = f"signal:{cfg.TIMEFRAME}:{symbol}:{action}:{bar}"
+                                    bar = _bar_id(candles[-1]) if candles else None
+                                    _signal_intent = _mt5_signal_id(cfg.TIMEFRAME, symbol, action, bar)
                                 else:
                                     _signal_intent = None
+                                if _stop_requested(user_id):
+                                    _persist_open_snapshot(_prev_snap)
+                                    raise _StopBeforeSend()
                                 _order_res = broker.place_order(
                                     action, units, symbol, sl=sl_price, tp=tp_price,
-                                    client_order_id=_rid,
+                                    client_order_id=_signal_intent or _rid,
                                     **_mt5_decision_args(broker, _signal_intent))
                                 ledger.record(_rid, _order_res)
                                 if (_order_res or {}).get("replayed"):
@@ -5475,6 +5746,7 @@ def _loop(user_id, alert_fn, gen=None):
                                 streak_unreadable_day = None
                             result = {"action": "CLOSE", "symbol": symbol, "price": exit_fill,
                                       "entryPrice": entry_fill, "grossPnl": round(gross, 2),
+                                      "positionId": _order_res.get("positionId"),
                                       "costUsd": round(cost_usd, 2), "netPnl": round(net, 2),
                                       "balance": round(paper_balance, 2), "time": now_str,
                                       "reasoning": "broker rejected the stop-loss attach — "
@@ -6237,7 +6509,7 @@ def clear_suggestion(user_id):
 _DEFINITE_REJECTIONS = (
     "insufficient", "not enough", "rejected", "invalid", "not found",
     "no such", "market closed", "not tradeable", "not tradable",
-    "position not open", "forbidden", "unauthor", "denied",
+    "position not open", "new trades are paused", "forbidden", "unauthor", "denied",
 )
 _AMBIGUOUS_MARKERS = (
     "timed out", "timeout", "connection", "reset by peer", "broken pipe",
@@ -6340,6 +6612,15 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
     if hasattr(broker, "decision_result") and intent_id is None:
         return _mt5_intent_error({"broker_kind": "mt5"}, intent_id)
     sym = (symbol or cfg.SYMBOL).upper()
+    blocked = _open_block(broker)
+    if not blocked and not getattr(cfg, "PAPER_TRADING", False):
+        from apex.platform import risk_shield
+        try:
+            blocked = (_apply_shield(user_id, cfg)["halt"] or {}).get("reason")
+        except risk_shield.Unreadable as exc:
+            blocked = str(exc)
+    if blocked:
+        return {"ok": False, "error": blocked, "side": side, "symbol": sym}
     # Crypto, indices, stocks, ETFs and USD-less FX crosses are all refused,
     # each for a concrete reason — see forex.is_tradeable. Accepting one would
     # not fail loudly: it would size a position in the wrong currency, or trade
@@ -6409,7 +6690,12 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
 
     balance = user.get("paper_balance") or cfg.PAPER_BALANCE
     dash = get_dash(user_id)
-    if dash:
+    if hasattr(broker, "mt5_order_units"):
+        try:
+            balance = broker.get_balance()
+        except RuntimeError as exc:
+            return {"ok": False, "error": str(exc)}
+    elif dash:
         balance = dash.get("balance", balance)
     # Size off the SAME baseline the automatic path uses. Reading the live
     # balance here meant a manual /buy compounded: the identical setup produced
@@ -6431,7 +6717,35 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
                                   else cfg.RISK_PER_TRADE),
                                  stop_pips_eff, sym, price,
                                  leverage=_lev)
-    units = forex.round_units(max(units, forex.min_units(sym)), sym)
+    if hasattr(broker, "mt5_order_units"):
+        try:
+            if lots is not None and lots <= 0:
+                raise RuntimeError("MT5 volume must be positive")
+            units = broker.mt5_order_units(units, sym)
+            if not _mt5_open_ok(broker, user_id, dash, sizing_balance, cfg.MAX_DAILY_LOSS_PCT,
+                                units, sym, price, stop_pips_eff):
+                raise RuntimeError("MT5 order exceeds remaining daily loss limit")
+        except RuntimeError as exc:
+            return {"ok": False, "side": side, "symbol": sym, "error": str(exc)}
+    elif hasattr(broker, "order_units"):
+        try:
+            units = broker.order_units(sym, units, allow_minimum=lots is None)
+        except Exception:
+            return {"ok": False, "side": side, "symbol": sym,
+                    "error": "cannot validate order against broker volume limits"}
+        try:
+            day_pnl = _daily_order_pnl(user_id, dash)
+        except RuntimeError as exc:
+            return {"ok": False, "side": side, "symbol": sym, "error": str(exc)}
+        headroom = forex.daily_loss_headroom_usd(
+            sizing_balance, float(getattr(cfg, "MAX_DAILY_LOSS_PCT", 4.0)), day_pnl)
+        if not forex.floor_risk_ok(units, sym, price, stop_pips_eff,
+                                   sizing_balance * cfg.RISK_PER_TRADE,
+                                   hard_ceiling_usd=headroom):
+            return {"ok": False, "side": side, "symbol": sym,
+                    "error": "order exceeds remaining daily loss limit"}
+    else:
+        units = forex.round_units(max(units, forex.min_units(sym)), sym)
     # Same unbounded-floor defect the automatic path had: when the risk-correct
     # size lands below the minimum lot, taking the lot anyway spends more than
     # the configured risk, without limit. An explicit `lots` is the client
@@ -6478,7 +6792,8 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
 
     _decision, _rid = gates.authorize_order(
         user_id, symbol=sym, side=side, units=units, sl=sl_price, tp=tp_price,
-        origin=origin, user=user, **_gate_binding(cfg))
+        origin=origin, user=user, account=_account_now(broker, dash, balance),
+        **_gate_binding(cfg))
     gates.audit(user_id, f"{side} {sym}", _decision, origin=origin, rid=_rid)
     _claim_ok, _claim_why = _decision.allowed, _decision.reason
     if not _claim_ok:
@@ -6524,16 +6839,19 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
     _intent = {"side": side, "entryPrice": price, "symbol": sym,
                "units": units, "stopLoss": sl_price, "takeProfit": tp_price,
                "initialStop": sl_price, "entrySpreadPips": spread,
-               "openedAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+               "openedAt": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
                "pending": True}
     if _persist_open_position(user_id, cfg, _intent) is False and _live_acct:
         print(f"[UserLoop:{user_id}] {origin} {side} {sym} refused: the order "
               f"intent could not be recorded, so nothing was sent")
         return {"ok": False, "error": "SNAPSHOT_UNAVAILABLE",
                 "side": side, "symbol": sym}
+    if origin in _STOPPABLE_ORIGINS and _stop_requested(user_id):
+        _persist_open_position(user_id, cfg, _prev_snapshot)
+        return _stopped_refusal(user_id, origin, side, sym)
     try:
         _res = broker.place_order(side, units, sym, sl=sl_price, tp=tp_price,
-                                   client_order_id=_rid,
+                                   client_order_id=intent_id or _rid,
                                    **_mt5_decision_args(broker, intent_id))
         ledger.record(_rid, _res)
     except Exception as e:
@@ -6600,7 +6918,7 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
             "symbol": sym, "units": units,
             "stopLoss": None, "takeProfit": tp_price, "initialStop": None,
             "entrySpreadPips": spread,
-            "openedAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
+            "openedAt": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")})
         # `force_trade` takes no alert function — Approve and /buy both call
         # it without one — so the sink is resolved the same way a loop's is.
         # For a platform client that reaches the safety notification; for a
@@ -6633,7 +6951,7 @@ def force_trade(user_id, side, symbol=None, lots=None, *,
                            "the broker would not accept a stop-loss, so the "
                            "position was closed again immediately")}
 
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     open_pos = {"side": side, "entryPrice": price, "symbol": sym,
                 "units": units, "stopLoss": sl_price, "takeProfit": tp_price,
                 # Record the original stop so the loop trails this manual trade
@@ -6825,7 +7143,7 @@ def force_close(user_id, origin="manual", emergency=False, *, intent_id=None, mt
                 new_bal = round(broker.get_balance(), 2)
             except Exception:
                 new_bal = round(old_bal + net, 2)
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         result = {"action": "CLOSE", "symbol": sym, "price": price,
                   "entryPrice": open_pos.get("entryPrice"),
                   "grossPnl": round(gross, 2), "costUsd": round(cost_usd, 2),
@@ -6887,8 +7205,9 @@ def force_close_all(user_id, *, intent_id=None):
     intent_error = _mt5_intent_error(user, intent_id)
     if intent_error is not None:
         return intent_error
-    # MT5 exposes one current position through its bridge. Delegate it
-    # once using the caller's action ID so replay cannot sweep newer trades.
+    # The chat intent authorizes one tracked MT5 ticket. Never sweep
+    # later tickets on replay. The platform close-all route gates each
+    # ticket in its own snapshot separately (platform.position_close).
     if user.get("broker_kind") == "mt5":
         return force_close(user_id, intent_id=intent_id)
 

@@ -158,7 +158,9 @@ try:
           got != "ALREADY_RUNNING",
           "revive=True must clear BOTH idempotency guards")
     # And the guard still protects the case it is actually for: a client
-    # starting a second rule while one runs.
+    # starting a second rule while one runs — a genuinely alive one, since
+    # the guard now asks `is_actually_running`, not the raw stored state.
+    user_loop.is_running = lambda uid: True
     got2 = None
     try:
         AUTO.start(PLATFORM_USER, "a-different-rule")
@@ -166,6 +168,7 @@ try:
         got2 = e.code
     check("but a normal start of a second rule still IS refused",
           got2 == "ALREADY_RUNNING", str(got2))
+    user_loop.is_running = lambda uid: False
 
     print("\n[4c] a lapsed licence is marked blocked and is not started")
     calls.clear()

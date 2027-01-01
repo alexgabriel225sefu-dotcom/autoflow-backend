@@ -1,10 +1,15 @@
 import type { Metadata } from "next";
+import { legalMetadata } from "@/lib/page-metadata";
 import { CompanyBlock, DraftShell } from "@/components/legal/draft-shell";
 import { Pending } from "@/components/legal/pending";
 import { LEGAL_FACTS, hasFact } from "@/lib/legal-facts";
 import { LegalSection, LegalSections } from "@/components/legal/legal-section";
 
-export const metadata: Metadata = { title: "Tax notice — Apex4Traders" };
+export const generateMetadata = (): Metadata => legalMetadata({
+  path: "/tax",
+  title: "Tax notice | Apex4Traders",
+  description: "What Apex4Traders can and cannot tell you about tax on a licence and on trading results.",
+});
 
 export const dynamic = "force-dynamic";
 

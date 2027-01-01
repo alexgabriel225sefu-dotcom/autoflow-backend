@@ -4,8 +4,8 @@ import { NextResponse, type NextRequest } from "next/server";
 /**
  * Paths a signed-out visitor may see. Everything else needs a session.
  *
- * Deny by default: a route added under `(app)/` is protected because it is
- * absent from this list, not because anything was remembered.
+ * A route added under `(app)/` must also be covered by PROTECTED_ROOTS below.
+ * app/routes.test.ts fails until it is.
  *
  * `/configurator` is here because it is the return URL the PREVIOUS checkout
  * used. Somebody following an old link from an old receipt has no session on
@@ -18,6 +18,23 @@ export const PUBLIC_PATHS = [
   "/", "/login", "/signup", "/auth/confirm", "/auth/reset",
   "/auth/callback", "/terms", "/refunds", "/tax", "/privacy", "/pricing",
   "/configurator", "/faq", "/guide", "/guide/test-a-rule-on-demo",
+];
+
+/**
+ * The first part of every address that exists and needs a session.
+ *
+ * A signed-out visitor is sent to sign in only for these. Any other address
+ * does not exist, and answers "not found": it used to redirect to /login, so a
+ * mistyped link looked like a locked page and a search engine never learned
+ * that the page was gone. The list cannot fall behind quietly:
+ * app/routes.test.ts walks the filesystem and fails when a protected page is
+ * missing here.
+ */
+export const PROTECTED_ROOTS = [
+  "/accounts", "/admin", "/backtest", "/connect", "/dashboard", "/forward",
+  "/health", "/help", "/incidents", "/journal", "/license", "/live",
+  "/notifications", "/orders", "/overfit", "/performance", "/positions",
+  "/replay", "/risk", "/rule-layer", "/rules", "/settings", "/trade", "/trades",
 ];
 
 /**
@@ -72,6 +89,11 @@ export function isPublic(pathname: string) {
   return PUBLIC_PATHS.some((p) => pathname === p || pathname.startsWith(`${p}/`));
 }
 
+export function needsSession(pathname: string) {
+  return !isPublic(pathname)
+    && PROTECTED_ROOTS.some((p) => pathname === p || pathname.startsWith(`${p}/`));
+}
+
 /**
  * Route protection, and the refreshed session cookie.
  *
@@ -102,7 +124,7 @@ export async function updateSession(request: NextRequest) {
   const { data: { user } } = await supabase.auth.getUser();
   const { pathname } = request.nextUrl;
 
-  if (!user && !isPublic(pathname)) {
+  if (!user && needsSession(pathname)) {
     const to = request.nextUrl.clone();
     to.pathname = "/login";
     // Where they were headed, INCLUDING the query: a broker-link nonce lives

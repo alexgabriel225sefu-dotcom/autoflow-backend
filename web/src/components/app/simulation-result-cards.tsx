@@ -1,30 +1,6 @@
 "use client";
 
 import { ShieldCheck } from "lucide-react";
-import type { Candle } from "@/lib/api";
-import { PriceChart } from "@/components/chart/price-chart";
-
-export type BacktestResult = {
-  status: string;
-  hypothetical: boolean;
-  tradeCount: number;
-  totalPnl: number;
-  endingBalance: number | null;
-  assumptions: Record<string, number>;
-  notModelled: string[];
-  trades: { pnl: number; timestamp?: number; side?: string }[];
-  netProfit?: number | null;
-  maxDrawdown?: number | null;
-  profitFactor?: number | null;
-  expectancy?: number | null;
-  averageWin?: number | null;
-  averageLoss?: number | null;
-  longestLosingStreak?: number | null;
-  recoveryFactor?: number | null;
-  equityCurve?: { index?: number; timestamp?: number; equity?: number | null; pnl?: number }[];
-  resultsPerMonth?: { month: string; trades: number; pnl: number }[];
-  longVsShort?: { long: { trades: number; pnl: number | null }; short: { trades: number; pnl: number | null } };
-};
 
 export type ForwardEvent = {
   symbol?: string;
@@ -42,28 +18,6 @@ export type RuleLayerResult =
 
 function Metric({ label, value }: { label: string; value: unknown }) {
   return <div className="stat"><span className="stat-k">{label}</span><strong className="stat-v">{value == null ? "unknown" : String(value)}</strong></div>;
-}
-
-export function BacktestResultCard({ result, equityCandles }: { result: BacktestResult; equityCandles: Candle[] }) {
-  return (
-    <section className="card" aria-live="polite">
-      <div className="grid grid-3">
-        <Metric label="Trades" value={result.tradeCount} />
-        <Metric label="Net profit" value={result.netProfit} />
-        <Metric label="Max drawdown" value={result.maxDrawdown} />
-        <Metric label="Profit factor" value={result.profitFactor} />
-        <Metric label="Expectancy" value={result.expectancy} />
-        <Metric label="Losing streak" value={result.longestLosingStreak} />
-      </div>
-      {equityCandles.length ? <><h2>Equity curve</h2><PriceChart candles={equityCandles} symbol="equity" timeframe="trade" height={260} /></> : null}
-      <p className="muted">Ending balance: {result.endingBalance ?? "unknown"}; average win {result.averageWin ?? "unknown"}; average loss {result.averageLoss ?? "unknown"}; recovery factor {result.recoveryFactor ?? "unknown"}.</p>
-      {!result.tradeCount ? <p className="empty">The selected rule produced no hypothetical trades in this window.</p> : null}
-      <h2>Assumptions</h2>
-      <ul className="plain-list">{Object.entries(result.assumptions).map(([key, value]) => <li key={key}><strong>{key}</strong> <span className="muted">{value}</span></li>)}</ul>
-      <h2>Not modelled</h2>
-      <ul className="plain-list">{result.notModelled.map((value) => <li key={value}>{value}</li>)}</ul>
-    </section>
-  );
 }
 
 export function ForwardLedger({ events }: { events: ForwardEvent[] }) {

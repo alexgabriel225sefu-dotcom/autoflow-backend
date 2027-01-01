@@ -20,6 +20,8 @@ export interface ArticleSection {
   readonly heading: string;
   readonly paragraphs: readonly string[];
   readonly bullets?: readonly string[];
+  /** Shows the bullets as a list of checks, ending with what happens when one fails. */
+  readonly checks?: { readonly passed: string; readonly failLabel: string; readonly failResult: string };
   readonly steps?: readonly string[];
   readonly table?: ArticleTable;
 }

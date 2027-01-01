@@ -11,7 +11,7 @@ import { SITE_URL } from "@/lib/site";
  * the pages themselves stay the source of truth.
  */
 const ABOUT =
-  "Apex4Traders is software that runs trading rules you configure, on a cTrader account you connect yourself. " +
+  "Apex4Traders is software that runs trading rules you configure, on a cTrader account or a MetaTrader 5 demo account you connect yourself. " +
   "You build a rule from named conditions, read it back in plain language, preview what it would decide and test it on a demo account.";
 
 const FACTS = [
@@ -19,7 +19,7 @@ const FACTS = [
   "It connects to cTrader through cTrader's own authorisation (OAuth), so it never sees a broker password. You can disconnect at any time.",
   "In this release automation runs on demo accounts only. Live trading and checkout are not open.",
   "The demo is free for 14 days. The price of the paid plan is shown on the pricing page, not here.",
-  "cTrader is available now. MetaTrader 4 and MetaTrader 5 are listed as coming soon, with no dates promised.",
+  "cTrader is available now. MetaTrader 5 demo accounts connect through the ApexBridge EA. MetaTrader 4 is coming soon, with no date promised.",
   "Leveraged trading carries a high risk of loss. A preview never places an order.",
 ];
 

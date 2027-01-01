@@ -54,6 +54,7 @@ export default function ConnectMt5Page() {
   const [copied, setCopied] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState<"connect" | "activate" | "disconnect" | null>(null);
+  const [confirmingDisconnect, setConfirmingDisconnect] = useState(false);
 
   const isLive = data?.mode === "live";
   // The server's own flag, untouched — see this file's own note above for
@@ -84,6 +85,7 @@ export default function ConnectMt5Page() {
     setBusy("disconnect"); setErr(null);
     const r = await api("mt5/disconnect", { method: "POST" });
     setBusy(null);
+    setConfirmingDisconnect(false);
     if (!r.ok) return setErr(plainError(r));
     // A disconnect revokes the secret server-side; nothing still on screen
     // is valid, so the once-shown copy must not linger as if it still were.
@@ -134,10 +136,28 @@ export default function ConnectMt5Page() {
           : ""}. Refused while automation is running through MT5 — stop it
         first.
       </p>
-      <button className="btn btn-danger btn-sm" onClick={() => void disconnect()}
-              disabled={busy !== null}>
-        {busy === "disconnect" ? "Disconnecting…" : "Disconnect MT5"}
-      </button>
+      {!confirmingDisconnect ? (
+        <button className="btn btn-danger btn-sm" onClick={() => setConfirmingDisconnect(true)}
+                disabled={busy !== null}>
+          Disconnect MT5
+        </button>
+      ) : (
+        <div className="btn-row">
+          <span className="muted" style={{ fontSize: ".85rem" }}>
+            This revokes the EA&apos;s link — the EA will no longer be able to
+            sync, and the platform will stop tracking any open MT5 positions
+            until you reconnect. Continue?
+          </span>
+          <button className="btn btn-danger btn-sm" onClick={() => void disconnect()}
+                  disabled={busy !== null}>
+            {busy === "disconnect" ? "Disconnecting…" : "Yes, disconnect"}
+          </button>
+          <button className="btn btn-ghost btn-sm" onClick={() => setConfirmingDisconnect(false)}
+                  disabled={busy !== null}>
+            Cancel
+          </button>
+        </div>
+      )}
     </section>
   ) : null;
 
@@ -153,7 +173,7 @@ export default function ConnectMt5Page() {
       </div>
 
       <div className="notice notice-accent">
-        Your MT5 broker login never reaches this platform. The bridge secret
+        Your MT5 password stays in MetaTrader. The EA shares your account number and server. The bridge secret
         below only authorises your own EA to relay through our server — it
         cannot move money or see your broker credentials.
       </div>
@@ -192,7 +212,7 @@ export default function ConnectMt5Page() {
                   : "pill pill-warn"}>
                   {data.connected ? "Connected"
                     : data.lastSyncAgoSec != null && data.lastSyncAgoSec < 90
-                      ? "Reconnecting…" : "EA offline"}
+                      ? "Reconnecting…" : data.lastSyncAgoSec != null ? "Stale" : "Disconnected"}
                 </span>{" "}
                 {data.mode ? (
                   <span className="pill pill-accent">{data.mode.toUpperCase()}</span>
@@ -200,7 +220,7 @@ export default function ConnectMt5Page() {
                   <span className="pill pill-muted">Mode not reported yet</span>
                 )}{" "}
                 {data.isCurrentBroker
-                  ? "MT5 is your active broker."
+                  ? "MT5 is your active broker. Add or remove instruments in Market Watch. One EA on any chart covers them all."
                   : "MT5 is linked, but cTrader is still your active broker."}
                 {/* A linked-but-inactive account used to require scrolling
                     down to Step 3 to find Activate at all — and Step 3 only
@@ -226,13 +246,31 @@ export default function ConnectMt5Page() {
               </p>
               <p className="muted" style={{ marginTop: ".4rem" }}>
                 Last synced {syncedText(data.lastSyncAgoSec)}.
+                {data.lastSyncAt ? <time dateTime={new Date(data.lastSyncAt * 1000).toISOString()}>
+                  {" "}{new Date(data.lastSyncAt * 1000).toUTCString()}
+                </time> : null}
                 {!data.connected && data.lastSyncAgoSec != null && data.lastSyncAgoSec < 90
                   ? " Restarting the EA can take up to 90 seconds to reconnect — this is expected, not an error."
                   : ""}
                 {data.eaTimeframeMinutes != null
-                  ? ` Chart timeframe: ${eaTimeframeLabel(data.eaTimeframeMinutes)}.`
+                  ? ` EA timeframe: ${eaTimeframeLabel(data.eaTimeframeMinutes)}.`
                   : ""}
               </p>
+              {!data.connected && (
+                <p>Check that MT5 is online, ApexBridge is attached to one chart and the bridge URL is allowed under Tools → Options → Expert Advisors. Check the Experts log for sync errors.</p>
+              )}
+              {data.lastSyncAgoSec != null && data.expectedEaVersion && data.eaVersion !== data.expectedEaVersion && (
+                <p role="alert">ApexBridge {data.eaVersion || "(version unknown)"} detected. Download and reattach version {data.expectedEaVersion} for reliable sync.</p>
+              )}
+              {data.openBlockReason && (
+                <p className="notice notice-warn" role="alert">{data.openBlockReason} You can still close positions and change stops.</p>
+              )}
+              {data.accountMismatch && (
+                <p role="alert">Switch MT5 back to the activated demo login and server before restarting automation.</p>
+              )}
+              {data.needsReconciliation && (
+                <p role="alert">A trade command is unconfirmed. Keep the original terminal online and check positions and deal history before retrying. Contact support if it stays unresolved.</p>
+              )}
               {/* The EA's TIMEFRAME input defaults to M5
                   (mt5/ApexBridge.mq5), independent of whatever timeframe a
                   client's strategy picks in the Trade wizard — nothing
@@ -243,9 +281,9 @@ export default function ConnectMt5Page() {
                   wizard. */}
               {data.eaTimeframeMinutes === 5 ? (
                 <p className="muted" style={{ marginTop: ".4rem", fontSize: ".82rem" }}>
-                  Your EA chart is on the default M5 timeframe. If the
+                  Your EA is using the default M5 timeframe. If the
                   strategy you run through Trade uses a different one,
-                  update the chart (or the EA&rsquo;s TIMEFRAME input) to match —
+                  update the EA&rsquo;s Timeframe input to match —
                   otherwise it cannot read candles for that strategy.
                 </p>
               ) : null}
@@ -322,7 +360,7 @@ export default function ConnectMt5Page() {
               <li style={{ marginBottom: ".5rem" }}>
                 Copy <code className="mono">ApexBridge.mq5</code> into your
                 MetaTrader <code className="mono">MQL5\Experts</code> folder
-                (File &rarr; Open Data Folder).
+                (File &rarr; Open Data Folder). Compile it in MetaEditor (F7).
               </li>
               <li style={{ marginBottom: ".5rem" }}>
                 Tools &rarr; Options &rarr; Expert Advisors &rarr; check
@@ -337,8 +375,9 @@ export default function ConnectMt5Page() {
                 </div>
               </li>
               <li style={{ marginBottom: ".5rem" }}>
-                Attach <strong>ApexBridge</strong> to a <strong>EURUSD,
-                M5</strong> chart. Paste the bridge secret from Step 1 into
+                Open Market Watch (Ctrl+M) and add the instruments you want to trade.
+                Attach <strong>ApexBridge {data?.expectedEaVersion ?? "2.29"}</strong> once to any chart.
+                Set the EA timeframe to match your strategy (M5 by default). Paste the bridge secret from Step 1 into
                 the EA&rsquo;s <code className="mono">Secret</code> input.
               </li>
               <li>Enable the <strong>Algo Trading</strong> toolbar button.</li>

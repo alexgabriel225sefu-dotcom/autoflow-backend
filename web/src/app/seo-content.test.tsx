@@ -78,12 +78,22 @@ describe("copy rules for the new pages", () => {
     [/guaranteed/i, "guaranteed"],
     [/risk[-\s]?free/i, "risk-free"],
     [/crypto/i, "crypto"],
-    [/\bMT[45]\b|metatrader/i, "MT4/MT5"],
+    // MetaTrader 5 works on demo accounts; MetaTrader 4 does not work yet.
+    [/\bMT[45]\b|metatrader(?! 5\b)/i, "MetaTrader 4, or a short form of the name"],
     [/\bbots?\b/i, "bot"],
     [/[$€£]\s?\d|\b\d+\s?(usd|eur|gbp)\b/i, "a price"],
     [/profit/i, "profit"],
   ])("does not contain %s", (pattern) => {
     expect(copy).not.toMatch(pattern);
+  });
+
+  it("never mentions MetaTrader 5 without saying that it is a demo account", () => {
+    const mentions = [
+      ...FAQ_ITEMS.map((i) => i.answer),
+      ...GUIDE_STEPS.map((s) => s.body),
+    ].filter((text) => /metatrader 5/i.test(text));
+    expect(mentions.length).toBeGreaterThan(0);
+    for (const text of mentions) expect(text).toMatch(/MetaTrader 5 demo account/);
   });
 
   it("states that live trading is not available", () => {

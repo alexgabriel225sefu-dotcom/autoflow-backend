@@ -13,7 +13,7 @@
  */
 import Link from "next/link";
 import { Check, Circle, HelpCircle } from "lucide-react";
-import type { ApiResult, AutomationState, CtraderStatus, Me, RuleSummary } from "@/lib/api";
+import type { ApiResult, AutomationState, CtraderStatus, Me, Mt5Status, RuleSummary } from "@/lib/api";
 
 export type StepState = "done" | "todo" | "unknown";
 export type FirstRunStep = {
@@ -25,31 +25,35 @@ export type FirstRunStep = {
 };
 
 type Reads = {
+  mt5?: Mt5Status | null;
   me: ApiResult<Me> | null | undefined;
   ct: ApiResult<CtraderStatus> | null | undefined;
   auto: ApiResult<AutomationState> | null | undefined;
   rules: ApiResult<{ rules: RuleSummary[] }> | null | undefined;
 };
 
-export function firstRunSteps({ me, ct, auto, rules }: Reads): FirstRunStep[] {
+export function firstRunSteps({ me, ct, auto, rules, mt5 }: Reads): FirstRunStep[] {
   const meOk = me?.ok ? me.data : null;
   const ctOk = ct?.ok ? ct.data : null;
   const autoOk = auto?.ok ? auto.data : null;
   const rulesOk = rules?.ok ? rules.data.rules : null;
 
   const email: StepState = meOk ? (meOk.user.emailVerified ? "done" : "todo") : "unknown";
-  const connect: StepState = ctOk ? (ctOk.connected ? "done" : "todo") : "unknown";
-  const account: StepState = ctOk ? (ctOk.connected && ctOk.selected ? "done" : "todo") : "unknown";
+  const bridge = mt5?.isCurrentBroker ? mt5 : null;
+  const connect: StepState = bridge ? (bridge.connected ? "done" : "todo") : ctOk ? (ctOk.connected ? "done" : "todo") : "unknown";
+  const account: StepState = bridge ? (bridge.mode === "demo" ? "done" : "todo") : ctOk ? (ctOk.connected && ctOk.selected ? "done" : "todo") : "unknown";
   const strategy: StepState = rulesOk
     ? (rulesOk.some((r) => r.state !== "archived") ? "done" : "todo") : "unknown";
   const start: StepState = autoOk ? (autoOk.state === "stopped" ? "todo" : "done") : "unknown";
 
   return [
     { id: "email", label: "Confirm your email", state: email, href: "/settings",
-      hint: "Connecting cTrader and activating a rule need a confirmed address." },
-    { id: "connect", label: "Connect cTrader", state: connect, href: "/connect",
-      hint: "Needs a cTrader ID with a demo account. You authorise it yourself; we never see your broker password." },
-    { id: "account", label: "Pick a demo account", state: account, href: "/accounts",
+      hint: "Connecting a broker and activating a rule need a confirmed address." },
+    { id: "connect", label: bridge ? "Connect MT5" : "Connect cTrader", state: connect,
+      href: bridge ? "/connect/mt5" : "/connect",
+      hint: bridge ? "Attach ApexBridge once and add instruments in Market Watch." : "Needs a cTrader ID with a demo account. You authorise it yourself; we never see your broker password." },
+    { id: "account", label: bridge ? "Verify your MT5 demo account" : "Pick a demo account",
+      state: account, href: bridge ? "/connect/mt5" : "/accounts",
       hint: "The selected account is the one every read and order uses." },
     { id: "strategy", label: "Choose a strategy on Trade", state: strategy, href: "/trade",
       hint: "Pick an instrument and a ready-made strategy, then set your risk." },

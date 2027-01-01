@@ -2,15 +2,16 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { BrandLockup } from "@/components/brand/logo";
 import { PricingSection } from "@/components/blocks/pricing-section";
+import { pageMetadata } from "@/lib/page-metadata";
 import { WaitlistForm } from "@/components/blocks/waitlist-form";
 
-export const metadata: Metadata = {
-  alternates: { canonical: "/pricing" },
-  title: "Pricing — Apex4Traders",
+export const metadata: Metadata = pageMetadata({
+  path: "/pricing",
+  title: "Pricing and free 14-day demo | Apex4Traders",
   description:
     "Demo accounts are free. The paid plan's price is the one the server " +
     "publishes. Live purchase is not open in this release.",
-};
+});
 
 /**
  * The price, on its own URL.

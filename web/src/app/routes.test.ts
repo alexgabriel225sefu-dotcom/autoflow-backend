@@ -22,7 +22,7 @@
 import { describe, it, expect } from "vitest";
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { PUBLIC_PATHS, isPublic } from "@/lib/supabase/middleware";
+import { PROTECTED_ROOTS, PUBLIC_PATHS, isPublic, needsSession } from "@/lib/supabase/middleware";
 
 const APP = join(__dirname);
 
@@ -135,8 +135,28 @@ describe("the middleware agrees with the classification", () => {
           : `${route} is reachable without a session — remove it from ` +
             `PUBLIC_PATHS`,
       ).toBe(want === "public");
+      // A signed-out visitor is sent to sign in for every protected page.
+      expect(
+        needsSession(path),
+        `${route}: add its first part to PROTECTED_ROOTS, or remove it there`,
+      ).toBe(want === "protected");
     });
   }
+});
+
+describe("an address that does not exist", () => {
+  it("is not sent to the sign-in page", () => {
+    for (const path of ["/nothing-here", "/.well-known/ard.json", "/dashboardx", "/rulesets"]) {
+      expect(needsSession(path)).toBe(false);
+    }
+  });
+
+  it("every protected root is a page that exists", () => {
+    const ghosts = PROTECTED_ROOTS.filter(
+      (p) => !FOUND.some((r) => r === p || r.startsWith(`${p}/`)),
+    );
+    expect(ghosts).toEqual([]);
+  });
 });
 
 describe("the public list itself stays honest", () => {

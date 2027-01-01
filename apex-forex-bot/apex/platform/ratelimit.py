@@ -96,6 +96,13 @@ _BUCKETS = {
     # a list full of addresses nobody typed. Five a minute is generous for a
     # human correcting a typo and useless for a script.
     "waitlist": ("RL_A4T_WAITLIST_PER_MIN", 5, 60),
+    # A strategy described in words. Each one asks the AI provider, whose free
+    # quota the trading loop shares.
+    "strategy_text": ("RL_A4T_STRATEGY_TEXT_PER_MIN", 5, 60),
+    # Optional email and browser-push sends. Delivery is best effort, but a
+    # bounded provider budget prevents one user's notification history from
+    # becoming an outbound-mail or push flood.
+    "notification": ("RL_A4T_NOTIFICATION_PER_MIN", 30, 60),
     # Everything else: reads the dashboard polls.
     "default": ("RL_A4T_DEFAULT_PER_MIN", 240, 60),
     # PER NETWORK ADDRESS, before the token is known to be real. The buckets
@@ -164,6 +171,8 @@ def classify(method, route):
         return "webhook"
     if route == "waitlist":
         return "waitlist"
+    if route.startswith("notification-channels"):
+        return "notification"
     if route.startswith("ctrader/"):
         # A GET of the link status is a poll — the shell and the accounts
         # page both refresh it every 60 seconds, and two open tabs would
@@ -211,6 +220,8 @@ def classify(method, route):
         # The operator audit reads the broker with its own client. Metered as
         # tightly as before, under a name that says what it is.
         return "admin"
+    if route == "rules/from-text" and method != "GET":
+        return "strategy_text"
     if _PREVIEW_RE.match(route):
         return "preview"
     if _ACTIVATE_RE.match(route):
@@ -229,6 +240,8 @@ def classify(method, route):
         # Closing a position moves money. It sat in "default" (240 a minute),
         # twelve times looser than a Stop.
         return "control"
+    if route.startswith("risk/shield"):
+        return "control" if method != "GET" else "default"
     if route.startswith("automation"):
         # A GET of the automation state is a poll, not a control action.
         return "control" if method != "GET" else "default"

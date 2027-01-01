@@ -27,6 +27,11 @@ def check(label, condition, detail=""):
 
 check.failed = 0
 
+_flat = [{"time": i, "open": 1.0, "high": 1.5, "low": 0.5, "close": 1.0, "volume": 1}
+         for i in range(80)]
+check("20 equal closes give no Bollinger position instead of a crash",
+      indicators.analyze(_flat)["bb_position"] is None)
+
 
 def make_candles(closes, volume=1000):
     """Build OHLCV candles from a list of closes (high/low ±0.5%)."""

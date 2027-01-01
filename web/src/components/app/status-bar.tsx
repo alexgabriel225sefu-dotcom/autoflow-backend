@@ -92,13 +92,18 @@ export function StatusBar({
           slot instead of cTrader — a client trading through MT5 should never
           see a cTrader account number (or "Not connected") here while MT5 is
           actually what their orders go through. */}
-      {mt5Active ? (
+      {mt5 && !mt5.ok ? (
+        <Unknown label="Account" title="Could not confirm the active platform" />
+      ) : mt5 === null ? (
+        <Chip icon={Clock} label="Account" value="Checking…" />
+      ) : mt5Active ? (
         <Chip
           href="/connect/mt5"
           tone={mt5Data?.mode === "live" ? "short" : "long"}
           live={mt5Data?.mode === "live"}
           icon={mt5Data?.mode === "live" ? Radio : FlaskConical}
-          label={mt5Data?.mode === "live" ? "Live account" : "MT5 account"}
+          label={mt5Data.mode === "live" ? "MT5 · Live account"
+            : mt5Data.mode === "demo" ? "MT5 · Demo account" : "MT5 account"}
           value={mt5Data?.connected ? "Connected" : "EA offline"}
           title={mt5Data?.connected
             ? undefined
@@ -127,7 +132,7 @@ export function StatusBar({
           tone={selected.mode === "live" ? "short" : "long"}
           live={selected.mode === "live"}
           icon={selected.mode === "live" ? Radio : FlaskConical}
-          label={selected.mode === "live" ? "Live account" : "Demo account"}
+          label={selected.mode === "live" ? "cTrader · Live account" : "cTrader · Demo account"}
           value={<span className="mono">#{selected.ctid}</span>}
         />
       ) : (

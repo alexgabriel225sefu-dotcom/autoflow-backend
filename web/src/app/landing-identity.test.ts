@@ -2,24 +2,40 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
-const landing = readFileSync(join(__dirname, "page.tsx"), "utf8");
+const read = (name: string) => readFileSync(join(__dirname, name), "utf8");
+const landing = [
+  "page.tsx",
+  "../components/landing/hero.tsx",
+  "../components/landing/sections.tsx",
+  "../components/landing/closing-sections.tsx",
+  "../components/landing/engine.tsx",
+  "../components/landing/film.tsx",
+].map(read).join("\n");
 
-describe("landing provider roadmap", () => {
-  it("keeps cTrader available and labels MT4 and MT5 as coming soon", () => {
+describe("what the landing page says about platforms", () => {
+  it("names cTrader and MetaTrader 5, and limits MetaTrader 5 to demo", () => {
     expect(landing).toContain("cTrader");
-    expect(landing).toContain("Available now");
-    expect(landing).toContain("MetaTrader 4");
-    expect(landing).toContain("MetaTrader 5");
-    expect((landing.match(/Coming soon/g) ?? []).length).toBe(2);
+    expect(landing).toContain("<b>Through ApexBridge.</b> Demo accounts only.");
+    // MetaTrader 4 is not connected, so it is not shown at all.
+    expect(landing).not.toContain("MetaTrader 4");
+    expect(landing).not.toMatch(/coming soon/i);
   });
 
-  it("has no Now / Next / Then roadmap list", () => {
-    expect(landing).not.toContain("lp-road");
-    expect(landing).not.toContain("on demo accounts");
-    expect(landing).not.toContain("Join the waitlist");
+  it("does not promise that a connector needs no install", () => {
+    expect(landing).not.toMatch(/no install|install-free|nothing to install/i);
   });
 
-  it("does not promise that the future connectors are install-free", () => {
-    expect(landing).toContain("No install path promised yet");
+  it("claims no affiliation with the platforms whose logos it shows", () => {
+    expect(landing).toContain("No affiliation or endorsement is implied.");
+  });
+
+  it("says that live trading and white label are not available yet", () => {
+    expect(landing).toContain("Not open yet");
+    expect(landing).toContain("No payment is taken.");
+    expect(landing).toContain("It is not available yet.");
+  });
+
+  it("uses no em dash or en dash in what a visitor reads", () => {
+    expect(landing.replace(/\/\*[\s\S]*?\*\//g, "")).not.toMatch(/[—–]/);
   });
 });

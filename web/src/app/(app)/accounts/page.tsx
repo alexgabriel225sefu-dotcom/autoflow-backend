@@ -78,7 +78,7 @@ export default function AccountsPage() {
         </div>
         <p className="muted" style={{ fontSize: ".85rem" }}>
           Trade through your own MT5 broker with the ApexBridge EA — your
-          broker login never leaves MetaTrader.
+          broker password stays in MetaTrader.
         </p>
         <a className="btn btn-sm" style={{ marginTop: ".6rem" }} href="/connect/mt5">
           <Plug className="ico" aria-hidden /> Connect MetaTrader 5
@@ -92,7 +92,9 @@ export default function AccountsPage() {
               <div className="card-head">
                 <h2>Connected accounts</h2>
                 <span className="dim" style={{ fontSize: ".75rem" }}>
-                  The selected account is the one every read and every order uses.
+                  {mt5?.isCurrentBroker
+                    ? "MT5 is active. These are your linked cTrader accounts."
+                    : "Choose the cTrader account to use for trading."}
                 </span>
               </div>
               {data.accounts.length === 0 ? (
@@ -100,7 +102,7 @@ export default function AccountsPage() {
               ) : null}
               <div className="records">
                 {data.accounts.map((a) => {
-                  const selected = String(data.selected?.ctid) === String(a.ctid);
+                  const selected = !mt5?.isCurrentBroker && String(data.selected?.ctid) === String(a.ctid);
                   const blocked = a.mode === "live" && !data.liveAllowed;
                   return (
                     <div

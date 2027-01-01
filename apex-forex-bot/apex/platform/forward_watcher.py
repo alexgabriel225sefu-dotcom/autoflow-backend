@@ -73,6 +73,8 @@ def run_once(*, now: float | None = None,
             continue
         if not rules:
             continue
+        if _waits_for_reconnect(user_id):
+            continue
         summary["users"] += 1
         # Rule activation is exclusive in the UI. If damaged storage contains
         # more than one active record, follow the same newest-first choice as
@@ -89,8 +91,9 @@ def run_once(*, now: float | None = None,
                 seconds = rule_strategy._sentinel.timeframe_seconds(timeframe, default=0)
                 if not seconds:
                     continue
-                boundary = int(now // seconds) * int(seconds)
-                if _seen.get(seen_key) == boundary and _norm(symbol) not in pending:
+                # Timed from the last bar's real close, not from UTC multiples of
+                # the timeframe: a +2h broker's H4 bars close at 02:00, 06:00...
+                if now < _seen.get(seen_key, 0) + seconds and _norm(symbol) not in pending:
                     continue        # nothing new can have closed since the last read
                 read = candle_reader(user_id, symbol=symbol, timeframe=timeframe,
                                      limit=200)
@@ -102,11 +105,9 @@ def run_once(*, now: float | None = None,
                 if not closed or closed[-1].get("time") is None:
                     continue
                 bar_close_time = float(closed[-1]["time"]) + float(seconds)
-                if bar_close_time >= boundary:
-                    # The bar that closed at this boundary is in hand. If the
-                    # broker had not published it yet, the symbol is read again
-                    # on the next cycle instead of waiting for the next bar.
-                    _seen[seen_key] = boundary
+                # If the broker has not published the next bar when it is due,
+                # the symbol is read again on every cycle until it does.
+                _seen[seen_key] = bar_close_time
                 quote = None
                 if _norm(symbol) in pending:
                     candidate = quote_reader(user_id, symbol=symbol)
@@ -138,6 +139,21 @@ def _run() -> None:
 def _is_platform_account(user_id: str) -> bool:
     from apex.platform import ctrader_link
     return bool(ctrader_link.is_platform_account(user_id))
+
+
+def _waits_for_reconnect(user_id: str) -> bool:
+    """True when every read would be refused until the client reconnects cTrader.
+
+    The refusal is stored on the link, so nothing is asked of the broker and
+    reading resumes on the first cycle after the client reconnects. If this
+    cannot be checked, the read goes ahead and reports its own failure.
+    """
+    from apex.platform import ctrader_link, mt5_link
+    try:
+        return (mt5_link.broker_kind(user_id) != "mt5"
+                and ctrader_link.needs_reconnect(user_id))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _read_candles(user_id: str, *, symbol: str, timeframe: str, limit: int):

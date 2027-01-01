@@ -12,14 +12,14 @@ export const FAQ_ITEMS: readonly FaqItem[] = [
   {
     question: "What is Apex4Traders?",
     answer:
-      "Apex4Traders is software that runs trading rules you configure, on a cTrader account you connect yourself. " +
+      "Apex4Traders is software that runs trading rules you configure, on a cTrader account or a MetaTrader 5 demo account you connect yourself. " +
       "You build a rule from named conditions, preview what it would decide and test it on a demo account. " +
       "It is not financial advice, it does not supply signals and it never takes custody of your funds.",
   },
   {
     question: "What does the 14-day free demo cover?",
     answer:
-      "Demo accounts are free for 14 days. During that time you can connect a cTrader demo account, choose or build a rule, " +
+      "Demo accounts are free for 14 days. During that time you can connect a cTrader or MetaTrader 5 demo account, choose or build a rule, " +
       "preview its decisions, run it on demo and read the journal. The price of the paid plan is shown on the pricing page.",
   },
   {
@@ -58,7 +58,8 @@ export const FAQ_ITEMS: readonly FaqItem[] = [
   {
     question: "Which platforms does it work with?",
     answer:
-      "cTrader works today. Support for more platforms is on the roadmap, but nothing besides cTrader is available now.",
+      "cTrader and MetaTrader 5. A cTrader account connects through cTrader's own page. A MetaTrader 5 demo account connects " +
+      "through ApexBridge, a small program you attach to one chart. Automation runs on demo accounts only in this release.",
   },
   {
     question: "Can I write my own rules?",

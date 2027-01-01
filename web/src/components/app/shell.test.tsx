@@ -55,6 +55,7 @@ vi.mock("@/lib/api", async (orig) => {
           operator: shellState.operator,
         } };
       }
+      if (path === "mt5/status") return { ok: true, data: { isCurrentBroker: false } };
       if (path === "ctrader/status" || path === "accounts") {
         return { ok: true, data: {
           connected: true, accounts: [{ ctid: 501, mode: "demo" }],
@@ -200,7 +201,7 @@ describe("application shell", () => {
   it("the status strip states the account, the mode and the automation state", async () => {
     render(<AppShell><p>page</p></AppShell>);
     const strip = await screen.findByRole("status", { name: "Platform status" });
-    expect(within(strip).getByText("Demo account")).toBeDefined();
+    expect(within(strip).getByText("cTrader · Demo account")).toBeDefined();
     expect(within(strip).getByText("#501")).toBeDefined();
     expect(within(strip).getByText("Running")).toBeDefined();
     // Demo-only is a property of the release, stated on every screen.

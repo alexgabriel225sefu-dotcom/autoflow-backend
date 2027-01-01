@@ -96,12 +96,12 @@ export function WaitlistForm({
             {/* This sentence is load-bearing, and a test enforces it.
                 The dropdown below names MetaTrader, and a reader who met
                 those names with no context could reasonably conclude the
-                product supports them. It does not. Saying what IS supported,
+                product supports all of them. Saying what IS supported,
                 in the same breath as the question, is what keeps a question
                 from reading as an offer. */}
             <p className="wl-ask-q">
-              Apex4Traders connects to cTrader today. We are asking so we know
-              what to support next — what do you trade on?
+              Apex4Traders connects to cTrader today and supports MetaTrader 5 demo accounts
+              through ApexBridge. Which platform do you trade on?
             </p>
             <div className="wl-row">
               <select

@@ -12,6 +12,8 @@ os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="mt5-session-lease-")
 
 from apex import config, user_store
 from apex.brokers import mt5_bridge as bridge
+from mt5_clock import confirmed
+confirmed(bridge)
 
 config.PAPER_TRADING = False
 uid = "portable-terminal"
@@ -60,7 +62,7 @@ with patch.object(bridge.time, "time", side_effect=lambda: clock[0]):
     assert bridge._outcome_for(uid, cmd) == "FILLED"
     assert sync("session-b")[1].startswith("ERR=session_conflict")
     clock[0] += bridge.SESSION_LEASE_SECONDS
-    assert sync("session-b") == (200, "OK\n")
+    assert sync("session-b") == (200, "OK\nHALTED=0\n")
     fresh = enqueue("next-decision")
     assert sync("session-a")[1].startswith("ERR=session_conflict")
     assert f"CMD={fresh}|" in sync("session-b")[1]
@@ -84,10 +86,58 @@ with patch.object(bridge.time, "time", side_effect=lambda: clock[0]):
         assert sync("session-loser")[1].startswith("ERR=session_conflict")
     assert f"CMD={command}|" in sync("session-winner")[1]
 
+    # A clean deinitialization releases the lease immediately for a new
+    # attachment using the same install id.
+    clean_uid = "clean-restart"
+    clean_secret = bridge.generate_secret(clean_uid)
+    def clean_sync(session, extra=""):
+        return bridge.handle_sync(
+            f"SECRET={clean_secret}\nINSTALL=clean-slot\nSESSION={session}\n"
+            "MODE=DEMO\nLOGIN=43\nSERVER=Demo-A\nSYMBOL=EURUSD\n" + extra)
+    assert clean_sync("old")[0] == 200
+    assert clean_sync("new")[0] == 409
+    assert clean_sync("old", "RELEASE=1\n") == (200, "OK\n")
+    assert clean_sync("new")[0] == 200
+
 ea = (Path(__file__).resolve().parents[1] / "mt5" / "ApexBridge.mq5").read_text()
 init = ea.split("int OnInit()", 1)[1].split("void OnDeinit", 1)[0]
 assert 'g_sessionId = NewSessionId();' in init and 'if(g_sessionId == "")' in init
 assert 'body += "SESSION=" + g_sessionId' in ea
-assert '#property version   "2.19"' in ea
+assert '#property version   "2.29"' in ea
+assert 'RELEASE=1' in ea and 'ReleaseSession();' in ea
 
 print("MT5 atomic session admission, takeover and in-flight fencing passed")
+
+# A different attachment can only recover an exact result from the prior
+# terminal's local receipt, after lease expiry. No inference from absence.
+from apex.platform import mt5_link
+with patch.object(bridge.time, "time", side_effect=lambda: clock[0]):
+    info = "EA_VERSION=2.29\n"
+    recovery = info + f"RECOVERY_SESSION=session-winner\nRECOVERY_ACK={command}|FILLED|1.2|77\n"
+    assert sync("restart", recovery)[0] == 409
+    assert not bridge._outcome_for(uid, command)
+    bridge._by_user.clear()
+    clock[0] += 100
+    assert mt5_link.public_status(uid)["needsReconciliation"]
+    for bad in (recovery.replace("winner", "other"), recovery.replace("FILLED", "NOT_SEEN"),
+                recovery.replace("FILLED", "UNKNOWN"), recovery.replace("1.2|", "nan|")):
+        assert f"RECOVER={command}\n" in sync("restart", bad)[1]
+        # An EA that is one version behind recovers the same way.
+        assert f"RECOVER={command}\n" in sync("restart", bad.replace("2.29", "2.28"))[1]
+        assert not bridge._outcome_for(uid, command)
+    assert sync("restart", recovery, mode="REAL")[0] == 409
+    assert sync("restart", recovery) == (200, "OK\nHALTED=0\n")
+    assert bridge._intent_result(uid, command)["ticket"] == "77"
+    status = mt5_link.public_status(uid)
+    assert not status["needsReconciliation"] and status["eaVersion"] == status["expectedEaVersion"]
+    assert status["lastSyncAt"] == clock[0]
+    clock[0] += 91
+    assert not mt5_link.public_status(uid)["connected"]
+
+for marker in ("GetTickCount64() < nextAttempt", "MathMin(60, MathMax(2, retryDelay * 2))",
+               "TERMINAL_CONNECTED", 'StringFind(resp, "OK\\n")', "status == 429",
+               "FileFlush(h)", "ReadReceipt(StringSubstr", 'endMarker != "END"',
+               "bytes > 1000001", "lots > maxLot", "SERIES_SYNCHRONIZED"):
+    assert marker in ea, marker
+assert ea.index("FileFlush(h)", ea.index("void AckCommand(")) < ea.index("MarkHandled(id);")
+assert ea.index('StringFind(resp, "OK\\n")') < ea.index('g_acks = "";', ea.index("void OnTimer()"))

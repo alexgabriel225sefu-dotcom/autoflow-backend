@@ -4,7 +4,7 @@ export const CONNECT_CTRADER_SAFELY: Article = {
   slug: "connect-ctrader-safely",
   title: "How to connect your cTrader account safely",
   description:
-    "Connect cTrader through OAuth: you sign in on cTrader's own page and approve access, so the platform never sees your broker password. How it works and what to check.",
+    "Connect cTrader through OAuth: you sign in on cTrader's own page and approve access, so the platform never sees your password. How it works and what to check.",
   summary:
     "Connect a cTrader account to a trading platform through cTrader's own authorisation (OAuth), not by typing your broker password into the platform. With OAuth you sign in on cTrader's page, approve a specific set of accounts and can withdraw that approval at any time. Apex4Traders connects this way and never asks for your broker password.",
   published: "2026-11-28",

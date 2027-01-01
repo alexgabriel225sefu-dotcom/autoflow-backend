@@ -56,10 +56,11 @@ from apex.platform import store as _store
 from apex.platform.weekend import CLOSED_MESSAGE as _WEEKEND_MESSAGE
 
 STOPPED = "stopped"
+STOPPING = "stopping"
 RUNNING = "running"
 PAUSED = "paused"
 BLOCKED = "blocked"
-STATES = (STOPPED, RUNNING, PAUSED, BLOCKED)
+STATES = (STOPPED, STOPPING, RUNNING, PAUSED, BLOCKED)
 LICENCE_BLOCK_REASON = (
     "the licence is not active, so automation is not running")
 LOOP_DOWN_REASON = "the loop is not running"
@@ -242,6 +243,30 @@ def _truthful_state(user_id, rec):
     return RUNNING, None
 
 
+def is_actually_running(user_id):
+    """True only when a loop is both marked RUNNING and truly alive.
+
+    Deliberately narrower than `status()`'s own `_truthful_state`: that
+    also downgrades RUNNING to BLOCKED for a licence that is not active,
+    which is right for what a browser shows, but wrong for the one thing
+    this function exists to answer — is there a live run whose broker it
+    would be unsafe to swap out from under it? A loop that is genuinely
+    still ticking is still a run worth protecting whether or not a licence
+    happens to be active at this exact moment; licence state is checked on
+    its own terms wherever that is the actual question.
+
+    The part this DOES need from `_truthful_state`'s reasoning: never read
+    `_read(user_id)["state"]` on its own. That field is what the client
+    last asked for, not what is actually happening — a container restart
+    (or any other way the in-process loop dies without an explicit stop())
+    leaves it RUNNING forever. Found in mt5_link.py's
+    connect()/activate()/disconnect(), which used to read exactly that raw
+    stored state and so refused to let a client switch to MT5 even once
+    their automation was not really running at all.
+    """
+    return _read(user_id).get("state") == RUNNING and _loop_alive(user_id)
+
+
 def status(user_id, *, weekend_reader=None):
     """Safe to hand a browser. Carries no token and no broker credential."""
     rec = _read(user_id)
@@ -373,7 +398,9 @@ def why(user_id, *, loop_reader=None, declines_reader=None,
     try:
         if declines_reader is None:
             from apex import trade_events
-            rows = trade_events.declines(str(user_id), limit=10)
+            active_broker = (rec.get("broker_kind") or "ctrader")
+            rows = trade_events.declines(str(user_id), limit=10,
+                                         broker=active_broker)
         else:
             rows = declines_reader(str(user_id))
         for r in rows or []:
@@ -836,6 +863,14 @@ def _allocation_balance(user_id):
     return None
 
 
+def _stop_interrupted_start(user_id, previous, revive):
+    current = _read(user_id)
+    state = current.get("state")
+    # A complete stop may have landed while the starter was blocked.
+    return (state == STOPPING or (revive and state != RUNNING)
+            or (state == STOPPED and current.get("updatedAt") != previous.get("updatedAt")))
+
+
 @mt5_transition.serialized(AutomationRefused)
 def start(user_id, rule_doc_id, *, starter=None, now=None,
           mode_lister=None, revive=False):
@@ -851,7 +886,16 @@ def start(user_id, rule_doc_id, *, starter=None, now=None,
     corr = uuid.uuid4().hex
 
     rec = _read(user_id)
-    if (rec.get("state") == RUNNING and rec.get("ruleDocId") == rule_doc_id
+    if rec.get("state") == STOPPING:
+        raise AutomationRefused("STOPPED_MEANWHILE", "automation is still stopping")
+    # Both guards below ask `is_actually_running`, not the raw stored state.
+    # The stored state alone can go stale forever: once the loop dies without
+    # an explicit stop() (a container restart, a crash) the record still says
+    # RUNNING, and a raw check would refuse every later Start with a stale
+    # ALREADY_RUNNING that nothing the client does can clear — the record
+    # display already calls this loop dead (`loopActive: false`), so the gate
+    # that blocks Start must agree with what the client is shown.
+    if (is_actually_running(user_id) and rec.get("ruleDocId") == rule_doc_id
             and not revive):
         # Idempotent on purpose: a double-tapped button, a retried request or
         # a second browser tab must not produce a second loop against one
@@ -864,7 +908,7 @@ def start(user_id, rule_doc_id, *, starter=None, now=None,
         # client exactly as stuck as the bug it is there to fix. Only this
         # guard is skipped; every check below still runs.
         return dict(status(user_id), started=False, alreadyRunning=True)
-    if rec.get("state") == RUNNING and not revive:
+    if is_actually_running(user_id) and not revive:
         # The SECOND idempotency guard, and it needs the same exemption as the
         # first. It catches starting a DIFFERENT rule while one runs, which is
         # a real refusal for a client — and it caught `supervise` too, so the
@@ -922,7 +966,7 @@ def start(user_id, rule_doc_id, *, starter=None, now=None,
     # and leave a loop trading under a record that says STOPPED. Asked again
     # now that this start holds the lock, which is the last point where a
     # concurrent stop is still visible before the engine is touched.
-    if revive and _read(user_id).get("state") != RUNNING:
+    if _stop_interrupted_start(user_id, rec, revive):
         if held:
             try:
                 user_store.release_claim(lock, corr)
@@ -1027,7 +1071,7 @@ def start(user_id, rule_doc_id, *, starter=None, now=None,
     # there. The engine has just been started; a stop that landed while it came
     # up has written STOPPED, and writing RUNNING now would erase it. Halt what
     # was just started rather than leave it trading.
-    if revive and _read(user_id).get("state") != RUNNING:
+    if _stop_interrupted_start(user_id, rec, revive):
         try:
             _halt(user_id, None)
         except Exception:                                   # noqa: BLE001
@@ -1541,14 +1585,9 @@ def stop(user_id, *, stopper=None):
     if rec.get("state") == STOPPED:
         return dict(status(user_id), stopped=False, alreadyStopped=True,
                     **_flatten_answer(rec))
-    # THE INTENT IS WRITTEN BEFORE THE LOOP IS HALTED, not after. It used to be
-    # the last step, so for the length of the halt the record still said RUNNING
-    # over a loop that was gone - which is exactly what the supervisor looks for
-    # and revives. A revive that landed in that gap brought the loop back and
-    # the late STOPPED write then reported "stopped" over a loop that was
-    # trading again. With STOPPED already on the record, the supervisor skips it.
+    # Keep starts and revives out while the halt is in progress.
     prior = dict(rec)
-    _write(user_id, dict(_STOPPED_RECORD))
+    _write(user_id, dict(rec, state=STOPPING))
     try:
         stopped_here = _halt(user_id, stopper)
     except Exception:
@@ -1556,7 +1595,7 @@ def stop(user_id, *, stopper=None):
         # back rather than report a stop that did not happen.
         _write(user_id, prior)
         raise
-    # A start that began before the record said STOPPED may still be bringing a
+    # A start that began before the record said STOPPING may still be bringing a
     # loop up, or about to write RUNNING back. Wait (bounded) for it to finish,
     # halt once more, and repair the record if it was overwritten.
     stopped_here = _settle_stop(user_id, stopper) or stopped_here
@@ -1612,7 +1651,7 @@ def stop_for_mt5_account(user_id, generation):
 
 
 def _settle_stop(user_id, stopper):
-    """After the record says STOPPED: make sure no start still in flight wins.
+    """After the record says STOPPING: make sure no start still in flight wins.
 
     Takes the start lock if it can within `_STOP_SETTLE_S` (a start holds it
     while the engine comes up), halts again, and checks the record still says
@@ -1639,9 +1678,10 @@ def _settle_stop(user_id, stopper):
                 stopped = bool(_halt(user_id, stopper)) or stopped
             except Exception:                               # noqa: BLE001
                 pass
-            if _read(user_id).get("state") == STOPPED:
+            if _read(user_id).get("state") == STOPPING:
                 break
-            _write(user_id, dict(_STOPPED_RECORD))
+            _write(user_id, dict(_STOPPED_RECORD, state=STOPPING))
+        _write(user_id, dict(_STOPPED_RECORD))
     finally:
         if token is True:
             try:

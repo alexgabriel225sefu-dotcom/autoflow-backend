@@ -4,7 +4,7 @@ export const PREVIEW_VS_RUN: Article = {
   slug: "preview-vs-run-what-each-does",
   title: "Preview vs run: what each does in Apex4Traders",
   description:
-    "A preview shows what a rule would decide right now and never places an order. A run evaluates the rule on a demo account on a schedule. How they differ and when to use each.",
+    "A preview shows what a rule would decide now and never places an order. A run checks the rule on a demo account on a schedule. When to use each.",
   summary:
     "A preview shows what your rule would decide on current data and never places an order. A run starts the automation on a connected demo account, which then evaluates the rule on its timeframe and can place demo orders within your limits. Use preview to check the logic and the explanation, and start a run only when you are happy with both.",
   published: "2026-11-28",

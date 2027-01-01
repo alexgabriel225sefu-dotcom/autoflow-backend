@@ -58,10 +58,15 @@ check("the same trade WAS allowed against the whole limit (the bug)",
       forex.floor_risk_ok(1, "XAUUSD", PRICE, stop_pips_2, TARGET,
                           hard_ceiling_usd=BAL * 0.03))
 
-print("\n3. a trade inside the 10% tolerance of the target needs no headroom")
-check("a normal-size trade is not blocked by an empty day budget",
-      forex.floor_risk_ok(1, "XAUUSD", PRICE, (TARGET / PV) * 1.05, TARGET,
+print("\n3. a trade inside the 10% tolerance of the target still needs headroom")
+check("a normal-size trade is blocked by an empty day budget",
+      not forex.floor_risk_ok(1, "XAUUSD", PRICE, (TARGET / PV) * 1.05, TARGET,
                           hard_ceiling_usd=0.0))
+
+check("even below target a trade must fit positive headroom",
+      not forex.floor_risk_ok(1, "XAUUSD", PRICE, 10 / PV, 20, hard_ceiling_usd=9))
+check("exact headroom is sufficient",
+      forex.floor_risk_ok(1, "XAUUSD", PRICE, 10 / PV, 20, hard_ceiling_usd=10))
 
 print()
 if check.failed:

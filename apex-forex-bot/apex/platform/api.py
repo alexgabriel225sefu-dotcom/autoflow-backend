@@ -46,6 +46,7 @@ from apex.platform import identity as _id
 from apex.platform import journal_store as _jstore
 from apex.platform import journal_notes as _jnotes
 from apex.platform import notifications as _notify
+from apex.platform import notification_delivery as _delivery
 from apex.platform import performance_read as _perfread
 from apex.platform import trades_read as _tradesread
 from apex.platform import preview as _preview
@@ -681,6 +682,12 @@ def _dispatch(method, route, headers, body, query=None):
         except (TypeError, ValueError) as e:
             return _err(400, "BAD_REQUEST", _safe_error(e))
 
+    if route in ("risk/shield", "risk/shield/resume"):
+        p = _authenticate(headers, fresh=method != "GET")
+        from apex.platform import risk_shield as _shield
+        return _shield.http(method, route, p.user_id,
+                            _body(body) if method != "GET" else None)
+
     if route == "risk" and method == "GET":
         p = _authenticate(headers)
         from apex.platform import risk_map as _risk_map
@@ -989,14 +996,22 @@ def _dispatch(method, route, headers, body, query=None):
         ctid = str(b.get("ctid") or "")
         no_account = None
         if not ctid:
-            try:
-                ctid = _selected_ctid_strict(p.user_id)
-            except Exception:                           # noqa: BLE001
-                ctid = ""
-                no_account = ("your selected account could not be read just "
-                              "now")
+            # A client that sent no ctid at all (an older build, or a retry
+            # of a stored request) still means "my active broker" — which is
+            # MT5's own sentinel once MT5 is active, never the cTrader
+            # selection a switched-away client no longer means.
+            from apex.platform import mt5_link as _mt5l
+            if _mt5l.broker_kind(p.user_id) == "mt5":
+                ctid = _read.MT5_ACCOUNT_ID
+            else:
+                try:
+                    ctid = _selected_ctid_strict(p.user_id)
+                except Exception:                       # noqa: BLE001
+                    ctid = ""
+                    no_account = ("your selected account could not be read just "
+                                  "now")
         if close and not ctid and no_account is None:
-            no_account = "no cTrader account is selected"
+            no_account = "no account is selected"
         return _ok(_panic.run(p.user_id, ctid=ctid, close_positions=close,
                               no_account_reason=no_account))
 
@@ -1041,6 +1056,8 @@ def _dispatch(method, route, headers, body, query=None):
                                      else None),
                 "stopSource": stop_source,
                 "stopLossPips": _num(q.get("stopLossPips"), "stopLossPips"),
+                "capitalAllocated": (_num(q.get("capitalAllocated"), "capitalAllocated")
+                                      if q.get("capitalAllocated") is not None else None),
             }
             from apex.platform import automation_setup as _setup
             try:
@@ -1080,7 +1097,17 @@ def _dispatch(method, route, headers, body, query=None):
             _id.require_verified_email(p)
             return _ok(_auto.resume(p.user_id))
         if action == "stop":
-            return _ok(_auto.stop(p.user_id))
+            out = _auto.stop(p.user_id)
+            # Opt-in sweep, reusing the same per-position close path as a
+            # manual close (position_close.close_demo) — the stop itself
+            # always runs and is never withheld by a sweep that fails.
+            if (_body(body) or {}).get("closePositions") is True:
+                from apex.platform import position_close as _pclose
+                try:
+                    out["closeAll"] = _pclose.close_all_open(p.user_id)
+                except _pclose.CloseRefused as e:
+                    out["closeAll"] = {"error": e.detail, "code": e.code}
+            return _ok(out)
         return _err(404, "NOT_FOUND", "no such automation action")
 
     # ── a setup waiting for the client's approval ───────────────────────
@@ -1132,6 +1159,32 @@ def _dispatch(method, route, headers, body, query=None):
             return _err(409, e.code, _safe_error(e.detail))
 
     # ── notifications ───────────────────────────────────────────────────
+    if route == "notification-channels" and method == "GET":
+        p = _authenticate(headers)
+        return _ok(_delivery.status(p.user_id, principal=p))
+
+    if route == "notification-channels/preferences" and method == "POST":
+        p = _authenticate(headers)
+        data = _body(body) or {}
+        if not isinstance(data, dict) or not isinstance(data.get("enabled"), bool):
+            return _err(400, "BAD_REQUEST", "enabled must be a boolean")
+        try:
+            return _ok(_delivery.set_preference(
+                p.user_id, data.get("channel"),
+                enabled=data.get("enabled"), principal=p))
+        except PermissionError as exc:
+            return _err(403, "CONTACT_NOT_VERIFIED", str(exc))
+
+    if route == "notification-channels/push-subscription" and method == "POST":
+        p = _authenticate(headers)
+        return _ok(_delivery.add_push_subscription(
+            p.user_id, (_body(body) or {}).get("subscription"), principal=p))
+
+    if route == "notification-channels/unsubscribe" and method == "POST":
+        p = _authenticate(headers)
+        return _ok(_delivery.unsubscribe(
+            p.user_id, (_body(body) or {}).get("channel")))
+
     if route == "notifications":
         p = _authenticate(headers)
         q = query or {}
@@ -1305,6 +1358,12 @@ def _dispatch(method, route, headers, body, query=None):
         _authenticate(headers)
         return _ok({"conditions": _cond.describe()})
 
+    # A sentence into builder fields, for review. Stores nothing, starts nothing.
+    if route == "rules/from-text":
+        _authenticate(headers)
+        from apex.platform import strategy_text as _text
+        return _text.http(method, _body(body) if method == "POST" else None)
+
     if route == "rules":
         p = _authenticate(headers)
         if method == "GET":
@@ -1425,9 +1484,19 @@ def _roadmap_analysis(route, payload, *, user_id=None):
         # that copy.  Backtest results are still account-scoped evidence, so
         # resolve the active document from the caller's store just like the
         # replay, forward and overfit routes do.
-        rule = _selected_rule(user_id, payload.get("ruleDocId"))
+        setup = payload.get("setup")
+        if setup is not None:
+            from apex.platform import automation_setup as _asetup
+            rule = _asetup.backtest_rule(user_id, setup)
+            payload = dict(payload, symbol=setup["symbols"][0], timeframe=setup["timeframe"])
+        else:
+            rule = _selected_rule(user_id, payload.get("ruleDocId"))
         if rule is None:
             return _err(409, "RULE_REQUIRED", "an active rule could not be read")
+        if payload.get("candles") is None:
+            from apex.platform import backtest_run as _btrun
+            _spend_broker_read(user_id)
+            return _ok(_btrun.latest(user_id, rule, payload))
         return _ok(_backtest.run(
             payload.get("candles"), initial_balance=payload.get("initialBalance"),
             spread_pips=float(payload.get("spreadPips") or 0),

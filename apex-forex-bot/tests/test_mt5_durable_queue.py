@@ -106,6 +106,8 @@ backend = SharedBackend()
 backend.install()
 
 from apex.brokers import mt5_bridge as mb  # noqa: E402
+from mt5_clock import confirmed
+confirmed(mb)
 from apex.platform import store as _store  # noqa: E402
 
 try:

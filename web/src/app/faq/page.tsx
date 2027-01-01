@@ -3,24 +3,14 @@ import Link from "next/link";
 import { ContentShell } from "@/components/marketing/content-shell";
 import { JsonLd } from "@/components/marketing/json-ld";
 import { FAQ_ITEMS } from "@/content/faq";
+import { pageMetadata } from "@/lib/page-metadata";
 import { faqPageLd } from "@/lib/json-ld";
 
 const TITLE = "FAQ: Apex4Traders questions answered";
 const DESCRIPTION =
-  "Answers about Apex4Traders: the 14-day free demo, connecting cTrader, rules, Risk Guard, the journal and what is not open in this release.";
+  "Answers about Apex4Traders: the 14-day free demo, connecting cTrader or MetaTrader 5, rules, Risk Guard, the journal and what is not open in this release.";
 
-export const metadata: Metadata = {
-  title: TITLE,
-  description: DESCRIPTION,
-  alternates: { canonical: "/faq" },
-  openGraph: {
-    type: "website",
-    url: "/faq",
-    siteName: "Apex4Traders",
-    title: TITLE,
-    description: DESCRIPTION,
-  },
-};
+export const metadata: Metadata = pageMetadata({ path: "/faq", title: TITLE, description: DESCRIPTION });
 
 export default function FaqPage() {
   return (

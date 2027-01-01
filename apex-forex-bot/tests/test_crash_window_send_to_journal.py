@@ -195,6 +195,14 @@ def restart():
 try:
     STORE.users[USER] = {"id": USER, "paper": True}
 
+    from unittest.mock import patch
+    with patch.object(UL.strategies, "get_session", return_value={"dailyPnL": -20}):
+        for source, floating, expected in (("broker", -15, -35), ("broker", 15, -20),
+                                           ("estimate", -15, -20)):
+            dash = {"equitySource": source, "floatingPnl": floating}
+            check(f"headroom accounts for {source} P&L {floating}",
+                  UL._daily_order_pnl(USER, dash) == expected)
+
     # ── 1. crash after the send, before the snapshot ───────────────────────
     print("\n[1] the process dies after the broker accepted the order")
     broker = Broker()
@@ -288,6 +296,20 @@ try:
             "stopLoss": 1.26, "initialStop": 1.26, "openedAt": "2026-11-02 08:00:00"}
     STORE.users[USER] = {"id": USER, "paper": True, "open_position_snapshot": dict(PREV)}
     broker = Broker()
+    def stop_during_intent(uid, cfg, pos):
+        result = real_persist(uid, cfg, pos)
+        if pos and pos.get("pending"):
+            STORE.users[uid]["active"] = False
+        return result
+
+    stopped = trade(broker, stop_during_intent)
+    check("stop during intent persistence prevents submission",
+          stopped.get("error") == "STOP_REQUESTED" and not broker.orders, str(stopped))
+    check("the aborted intent restores the previous snapshot",
+          STORE.users[USER].get("open_position_snapshot") == PREV)
+    STORE.users[USER]["active"] = True
+    STORE.kv.clear()
+    restart()
     out = trade(broker, real_persist)
     snap = STORE.users[USER].get("open_position_snapshot") or {}
     check("a filled order succeeded", out.get("ok") is True, str(out))

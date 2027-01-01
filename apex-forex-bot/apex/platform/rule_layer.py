@@ -30,7 +30,7 @@ def normalise_instrument(symbol: Any, *, price: float | None = None) -> Instrume
     pip = float(forex.pip_size(compact, price))
     units = float(forex.min_units(compact))
     label = forex.unit_label(compact)
-    contract = 100000.0 if label == "lot" else 1.0 if label == "oz" else None
+    contract = 100000.0 if label == "units" else 1.0 if label == "oz" else None
     digits = max(0, len(str(pip).rstrip("0").split(".")[-1])) if pip < 1 else 0
     return InstrumentSpec(
         name, pip, label, units, units, contract, digits, None,

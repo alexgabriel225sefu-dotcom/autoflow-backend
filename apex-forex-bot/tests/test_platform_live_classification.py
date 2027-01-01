@@ -70,6 +70,7 @@ def check(name, cond, detail=""):
 
 
 from apex import gates, user_store                          # noqa: E402
+from known_account import FLAT  # noqa: E402
 from apex.platform import ctrader_link as CTL               # noqa: E402
 from apex.platform import store as PS                       # noqa: E402
 
@@ -135,7 +136,7 @@ gates.live_entitlement = lambda uid, u=None: ("allowed", "stubbed for test")
 try:
     d_live, rid_live = gates.authorize_order(
         LIVE_USER, symbol="EURUSD", side="BUY", units=1000,
-        origin="test", dash={})
+        origin="test", dash=FLAT)
     check("it is DENIED", not d_live.allowed,
           f"{d_live.reason}: {d_live.detail}")
     check("and no idempotency claim was burned on the refusal",
@@ -156,7 +157,7 @@ try:
     # stopping demo trading would break the only thing that works today.
     d_demo, rid_demo = gates.authorize_order(
         DEMO_USER, symbol="EURUSD", side="BUY", units=1000,
-        origin="test", dash={})
+        origin="test", dash=FLAT)
     check("it is AUTHORIZED", d_demo.allowed,
           f"{d_demo.reason}: {d_demo.detail}")
     check("and it did get an idempotency claim", rid_demo is not None)
@@ -177,7 +178,7 @@ CTL._read_conn = _boom
 try:
     d_err, rid_err = gates.authorize_order(
         LIVE_USER, symbol="EURUSD", side="BUY", units=1000,
-        origin="test", dash={})
+        origin="test", dash=FLAT)
     check("an unreadable store denies the order", not d_err.allowed,
           f"{d_err.reason}")
     check("and says so by name", d_err.reason == "LIVE_CLASSIFY_FAILED",
@@ -205,7 +206,7 @@ def order(uid, units=1000, **kw):
     # `units` varies where the same demo order is placed twice: an identical
     # request inside the window is the idempotency ledger's to refuse.
     return gates.authorize_order(uid, symbol="EURUSD", side="BUY", units=units,
-                                 origin="test", dash={}, **kw)
+                                 origin="test", dash=FLAT, **kw)
 
 
 def reselect(uid, ctid, mode):

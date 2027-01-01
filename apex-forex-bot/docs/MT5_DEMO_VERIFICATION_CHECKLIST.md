@@ -218,3 +218,71 @@ server-side.
 4. Dacă un ordin livrat nu are confirmare, verifică pozițiile și istoricul la
    broker înainte de a rezolva incidentul. Nu șterge coada pentru a forța
    reconectarea. Conturile REAL și CONTEST rămân excluse.
+
+---
+
+## ApexBridge v2.28: broker time and account currency (DEMO account only)
+
+Steps 1 and 2 work before the server is deployed. Steps 3 to 6 need the server
+version that ships with v2.28. Keep a copy of the v2.23.1 `.ex5` for step 6.
+
+1. **Compile.** Open `ApexBridge.mq5` in MetaEditor and press F7.
+   - [ ] 0 errors. Write down any warnings.
+2. **Offset in the log.** Attach v2.28 to one chart and open the Experts tab.
+   - [ ] One line reads `ApexBridge: broker time is UTC+2.00h (7200s)`, or `+3.00h (10800s)`.
+   - [ ] It matches Market Watch time minus the current UTC time.
+   - [ ] Use a broker on +2 or +3 (most are +2 in winter, +3 in summer).
+3. **Accepted by the platform.** Wait for two syncs (about 20 seconds), then open Connect MT5.
+   - [ ] ApexBridge 2.28 is detected and there is no "New trades are paused" notice.
+4. **A bar closes on time.** Set the EA and the strategy to M5 and start automation.
+   - [ ] The chart's newest bar is the current five minutes in UTC, not hours away.
+   - [ ] The decision for a bar appears on the first check after it closes (up to 5 minutes later).
+5. **A recent deal.** Open and close a 0.01 lot trade, then open Performance or History.
+   - [ ] The deal is there within a minute, with the right UTC time.
+6. **v2.23.1 is refused.** Attach the old `.ex5` and wait for a sync.
+   - [ ] Connect MT5 and the dashboard say "Update ApexBridge to v2.28".
+   - [ ] A new trade is refused and nothing opens in MT5.
+   - [ ] When a signal fires, the journal shows the same reason.
+   - [ ] Closing a position, changing its stop and Emergency stop still work.
+   - [ ] Reattach v2.28: the notice disappears after two syncs.
+7. **Account currency.** Attach v2.28 to a demo account that is not in USD (for example EUR).
+   - [ ] Connect MT5 and the dashboard say "This account is in EUR" and that new trades are paused.
+   - [ ] A new trade is refused. Closing a position and changing its stop still work.
+   - [ ] Switch back to the USD demo account: the notice disappears after two syncs.
+8. **Stops use the symbol's decimals.** Open 0.01 lot of gold with a stop and a target, then move the stop.
+   - [ ] The stop and target in MT5 have two decimals (or your broker's own number for gold).
+   - [ ] Neither request is rejected with "invalid stops".
+9. **Paused by the loss limits.** On the Risk page set the daily loss limit to 0.5%, then let an open demo trade lose more than that.
+   - [ ] The Risk page says trading is paused and why, and one notification arrives.
+   - [ ] A new trade is refused. Closing the open trade and moving its stop still work.
+   - [ ] After removing and reattaching the EA, new trades are still refused.
+10. **Two charts, one terminal.** Attach the EA to two charts and close two positions from the platform, one right after the other.
+   - [ ] Both close within two syncs. If one had to wait, the Experts tab says so.
+11. **A lock left behind.** With the EA removed from every chart, open Tools > Global Variables, set `ApexBridgeExecutionLock` to 1, then attach the EA and close a position from the platform.
+   - [ ] The Experts tab says the EA freed a command lock, and the position closes.
+12. **All positions count.** On a hedging demo account, open two positions on EURUSD by hand in MetaTrader.
+   - [ ] Connect MT5 says there is more than one open position on EURUSD, and a new trade is refused.
+   - [ ] The Positions page shows both, and each can be closed from the platform.
+   - [ ] Close half of one position in MetaTrader: the Positions page shows the smaller size.
+
+---
+
+## ApexBridge v2.29: chart theme and panel (DEMO account only)
+
+Deploy the server version that ships with v2.29 before installing this EA. An older
+server does not list 2.29 among the versions that can recover an interrupted order.
+v2.28 keeps working: nothing about syncing or commands changed.
+
+1. **Look.** Attach v2.29 to a chart on the demo account.
+   - [ ] The chart takes the Apex4Traders colours and the panel says "Connected" after the first sync.
+   - [ ] The panel shows "Demo" and "None on" the chart's symbol.
+2. **Open position.** Open a demo trade with a stop and a target from the platform.
+   - [ ] The panel's size, stop, target and result match the Trade tab.
+   - [ ] The entry, stop and target lines sit on MetaTrader's own trade levels, also after scrolling and zooming.
+   - [ ] After moving the stop from the platform, the line and the panel follow.
+3. **Problems are visible.** Switch Algo Trading off, then on again.
+   - [ ] The panel says "Algo Trading is off", then "Connected".
+4. **Your own chart comes back.** Remove the EA from a chart with your own colours and objects.
+   - [ ] The colours and the grid return, and your objects are still there.
+5. **Off switch.** Set `ApexTheme` and `ApexPanel` to false.
+   - [ ] The chart keeps its own look and trades still work.

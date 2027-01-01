@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import tempfile
+from unittest.mock import patch as _patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -32,6 +33,19 @@ from apex.platform import identity as _ID        # noqa: E402
 from apex.platform import automation as _AUTO    # noqa: E402
 from apex.brokers import mt5_bridge as _MB       # noqa: E402
 from apex import user_store as _ustore           # noqa: E402
+from apex import user_loop as _UL                # noqa: E402
+
+
+def _mark_loop_alive(user_id):
+    """A stored RUNNING alone no longer blocks an MT5 switch — see
+    mt5_link._automation_blocks_mt5_change — so a test proving the block
+    fires must make the loop actually alive too, the same way a real
+    running account would be."""
+    _UL._loops[str(user_id)] = {"running": True}
+
+
+def _mark_loop_dead(user_id):
+    _UL._loops.pop(str(user_id), None)
 
 USER = "ffffffff-2222-4222-8222-ffffffffffff"
 _fails = []
@@ -124,18 +138,47 @@ check("mode is reported back", (body.get("mt5") or {}).get("mode") == "demo", bo
 check("broker_kind flipped to mt5 — user_loop will build an MT5Broker",
       _ustore.load(USER).get("broker_kind") == "mt5", _ustore.load(USER))
 
-print("\n[8] a RUNNING automation blocks activation even with a known mode")
+print("\n[8] a RUNNING automation, genuinely alive and trading through a "
+      "CONNECTED cTrader account, blocks activation even with a known mode")
 _ustore.update(USER, {"broker_kind": "ctrader"})  # back to a clean slate
 _AUTO._write(USER, {"state": _AUTO.RUNNING})
-status, body = _call("mt5/activate", method="POST")
+_mark_loop_alive(USER)
+with _patch("apex.platform.ctrader_link.public_status",
+            return_value={"connected": True}):
+    status, body = _call("mt5/activate", method="POST")
 check("409 AUTOMATION_RUNNING — never swap the broker under a running loop",
       status == 409 and (body.get("error") or {}).get("code") == "AUTOMATION_RUNNING",
       (status, body))
 check("broker_kind stayed on ctrader", _ustore.load(USER).get("broker_kind") == "ctrader")
 _AUTO._write(USER, {"state": _AUTO.STOPPED})
+_mark_loop_dead(USER)
 status, body = _call("mt5/activate", method="POST")
 check("activation succeeds again once automation is stopped",
       status == 200, (status, body))
+
+print("\n[8b] a stored RUNNING whose loop actually died (a container "
+      "restart, a crash) blocks nothing — the raw stored flag used to be "
+      "trusted on its own and refused every MT5 switch forever once the "
+      "two disagreed")
+_ustore.update(USER, {"broker_kind": "ctrader"})
+_AUTO._write(USER, {"state": _AUTO.RUNNING})
+_mark_loop_dead(USER)
+status, body = _call("mt5/activate", method="POST")
+check("activation succeeds — the stored flag alone is not enough to block it",
+      status == 200, (status, body))
+_AUTO._write(USER, {"state": _AUTO.STOPPED})
+
+print("\n[8c] a RUNNING, truly alive loop trading through cTrader blocks "
+      "nothing once cTrader itself is disconnected — nothing left to "
+      "protect by refusing the switch")
+_ustore.update(USER, {"broker_kind": "ctrader"})
+_AUTO._write(USER, {"state": _AUTO.RUNNING})
+_mark_loop_alive(USER)
+status, body = _call("mt5/activate", method="POST")
+check("activation succeeds — cTrader was never connected in this test env",
+      status == 200, (status, body))
+_AUTO._write(USER, {"state": _AUTO.STOPPED})
+_mark_loop_dead(USER)
 
 print("\n[9] disconnecting falls back to cTrader, not a half-linked MT5")
 status, body = _call("mt5/activate", method="POST")
@@ -161,12 +204,14 @@ _MB.handle_sync(f"SECRET={secret}\nSESSION=test-session\nINSTALL=test-install\nL
 status, body = _call("mt5/activate", method="POST")
 check("re-activated for this section", status == 200, (status, body))
 _AUTO._write(USER, {"state": _AUTO.RUNNING})
+_mark_loop_alive(USER)
 status, body = _call("mt5/disconnect", method="POST")
 check("409 AUTOMATION_RUNNING — never swap the broker under a running loop",
       status == 409 and (body.get("error") or {}).get("code") == "AUTOMATION_RUNNING",
       (status, body))
 check("broker_kind stayed on mt5", _ustore.load(USER).get("broker_kind") == "mt5")
 _AUTO._write(USER, {"state": _AUTO.STOPPED})
+_mark_loop_dead(USER)
 status, body = _call("mt5/disconnect", method="POST")
 check("disconnect succeeds again once automation is stopped",
       status == 200, (status, body))

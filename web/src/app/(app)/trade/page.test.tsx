@@ -108,6 +108,7 @@ function baseRoutes() {
     },
     symbols: BROKER,
     rules: RULES,
+    "mt5/status": ok({ isCurrentBroker: false }),
     "ctrader/status": demo,
     me: me(),
     automation: () => ok({ state: autoState, ruleDocId: null, mode: "demo" }),
@@ -156,6 +157,19 @@ beforeEach(() => { calls.length = 0; fireStartConfetti.mockClear(); baseRoutes()
 afterEach(() => { vi.clearAllMocks(); });
 
 describe("the choices", () => {
+  it("only offers current Market Watch instruments while MT5 is active", async () => {
+    routes["mt5/status"] = ok({ isCurrentBroker: true, connected: true, mode: "demo" });
+    routes.symbols = ok({ connected: true, status: "ok", accountId: "mt5", symbols: [
+      { id: "EURUSD", class: "forex", tradeable: true, reason: null },
+      { id: "XAUUSD", class: "metal", tradeable: true, reason: null },
+    ] });
+    await loaded();
+    await screen.findByText(/MT5 Market Watch lists 2 instruments/);
+    expect(screen.queryByRole("radio", { name: "USDJPY" })).toBeNull();
+    choose(/^XAUUSD$/);
+    expect(screen.getByRole("radio", { name: "XAUUSD" }).getAttribute("aria-checked")).toBe("true");
+  });
+
   it("offers every strategy the server lists, each with what it will not trade", async () => {
     await toStrategy();
     expect(screen.getByText(/Buys pullbacks inside a confirmed uptrend/)).toBeDefined();
@@ -287,7 +301,7 @@ describe("the minimum-size warning", () => {
   const MIN_LOT = (over: Record<string, unknown> = {}) => ok({
     connected: true, status: "ok", accountId: 7, mode: "demo",
     minLot: {
-      symbol: "XAUUSD", timeframe: "1h", minUnits: 1, unitLabel: "oz", units: 1,
+      symbol: "XAUUSD", timeframe: "1h", minUnits: 1, unitLabel: "oz", units: 1, lots: null,
       stopDistance: 100, targetUsd: 38.17, targetPct: 1, riskUsd: 97.4, riskPct: 2.55,
       exceeds: true, basis: "2.5 x ATR(14) on the last bars", ...over,
     },
@@ -347,7 +361,7 @@ describe("the starting stop and target", () => {
   const READ = (atrPips: number, over: Record<string, unknown> = {}) => ok({
     connected: true, status: "ok", accountId: 7, mode: "demo",
     minLot: {
-      symbol: "XAUUSD", timeframe: "1h", minUnits: 1, unitLabel: "oz", units: 1,
+      symbol: "XAUUSD", timeframe: "1h", minUnits: 1, unitLabel: "oz", units: 1, lots: null,
       stopDistance: 100, targetUsd: 38.17, targetPct: 1, riskUsd: 30, riskPct: 0.8,
       exceeds: false, basis: "2.5 x ATR(14) on the last bars", atrPips, ...over,
     },

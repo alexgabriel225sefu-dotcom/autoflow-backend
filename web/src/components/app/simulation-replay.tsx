@@ -11,6 +11,7 @@ import { TIMEFRAMES } from "@/components/app/rule-form";
 import {
   AccountHint, CandleReadStatus, SimulationFailure, SimulationHead, useCandleRead,
 } from "@/components/app/simulation-shared";
+import { InstrumentField } from "./instrument-field";
 
 const DISCLAIMER = "Backtest results are hypothetical and do not predict future performance.";
 
@@ -112,10 +113,10 @@ export function ReplayView() {
       <SimulationHead title="Strategy replay" detail="Read-only candle-by-candle inspection" reload={candles.reload} loading={candles.loading} />
       <p className="notice" role="note">{DISCLAIMER}</p>
       <section className="card">
+        <InstrumentField label="Symbol" value={symbol} extra={active?.symbols ?? []} onChange={(v) => setSymbol(v.toUpperCase())} />
         <div className="grid grid-3">
-          <label>Symbol<input className="input" value={symbol} onChange={(e) => setSymbol(e.target.value.toUpperCase())} /></label>
-          <label>Timeframe<select className="input" value={timeframe} onChange={(e) => setTimeframe(e.target.value)}>{TIMEFRAMES.map((t) => <option key={t}>{t}</option>)}</select></label>
-          <label>Past window<select className="input" value={days} onChange={(e) => setDays(Number(e.target.value))}><option value={1}>1 day</option><option value={7}>7 days</option><option value={30}>30 days</option></select></label>
+          <label className="field"><span>Timeframe</span><select value={timeframe} onChange={(e) => setTimeframe(e.target.value)}>{TIMEFRAMES.map((t) => <option key={t}>{t}</option>)}</select></label>
+          <label className="field"><span>Past window</span><select value={days} onChange={(e) => setDays(Number(e.target.value))}><option value={1}>1 day</option><option value={7}>7 days</option><option value={30}>30 days</option></select></label>
         </div>
         <AccountHint accounts={accounts} />
         {rules.loading && !rules.result ? <Spinner label="Reading active rule" /> : null}

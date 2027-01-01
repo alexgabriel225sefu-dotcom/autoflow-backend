@@ -21,7 +21,7 @@ os.environ.setdefault("PAPER_TRADING", "true")
 
 from apex import config, user_store
 from apex.brokers import mt5_bridge as bridge
-from apex.brokers.capabilities import capabilities_of, missing_capabilities
+from apex.brokers.capabilities import capabilities_of
 
 config.PAPER_TRADING = False
 
@@ -66,22 +66,23 @@ check("sl/tp are on the wire", "1.06000" in cmd["line"] and "1.16000" in cmd["li
 status, resp = sync()
 check("CMD= is dispatched", f"CMD={cmd['id']}|MODIFY|7|" in resp, resp)
 
-print("\n[2] a second amend BEFORE the first resolves replaces it in place, "
-      "not appended — a trailing stop that moves every tick must not pile up "
-      "one durable command per tick")
-ok2 = broker.amend_sltp(7, sl=1.07, tp=1.16, instrument="EURUSD")
-check("second amend also reports queued", ok2 is True)
-queue2, _ = bridge._load_durable_queue(uid)
-check("still exactly one MODIFY for this ticket", len(queue2) == 1, queue2)
-check("it carries the NEWEST sl, not the first", "1.07000" in queue2[0]["line"], queue2[0]["line"])
+print("\n[2] an amend after the first was delivered waits for its answer; amends "
+      "nobody has seen replace each other, so a trailing stop does not pile up")
 first_id = cmd["id"]
-check("the superseded command's id is gone", queue2[0]["id"] != first_id)
+for sl in (1.07, 1.071):
+    check("the next amend reports queued", broker.amend_sltp(7, sl=sl, tp=1.16, instrument="EURUSD"))
+queue2, _ = bridge._load_durable_queue(uid)
+check("the delivered one is kept, with only the newest behind it",
+      [c["id"] == first_id for c in queue2] == [True, False] and "1.07100" in queue2[1]["line"], queue2)
+cmd2 = queue2[1]
+status, resp = sync()
+check("the newer one is held back meanwhile",
+      f"CMD={first_id}|" in resp and f"CMD={cmd2['id']}|" not in resp, resp)
 
 print("\n[3] the EA's MODIFIED ack resolves the command generically through "
       "reconcile()'s terminal-ack handling — no MODIFY-specific code needed there")
-cmd2 = queue2[0]
-status, resp = sync()  # deliver cmd2 (CMD=) before the EA can ack it
-check("the replacement command is dispatched", f"CMD={cmd2['id']}|MODIFY|7|" in resp, resp)
+status, resp = sync(extra=f"ACK={first_id}|MODIFIED|0\n")
+check("then the newer one is dispatched", f"CMD={cmd2['id']}|MODIFY|7|" in resp, resp)
 status, resp = sync(extra=f"ACK={cmd2['id']}|MODIFIED|0\n")
 check("sync accepts the ack", status == 200, resp)
 check("outcome recorded", bridge._outcome_for(uid, cmd2["id"]) == "MODIFIED")
@@ -121,7 +122,7 @@ check("get_deal_history reports the SAME net for the same position",
 
 print("\n[6] min_units reads the EA's own SYMBOL_VOLUME_MIN/STEP (via SPEC=), "
       "converted to real units, for the attached symbol only")
-spec_sync = sync(extra="SPEC=100000.00|0.01|0.01|500.00|5\n")
+spec_sync = sync(extra="BID=1.08\nASK=1.09\nSPEC=100000.00|0.01|0.01|500.00|5\n")
 assert spec_sync[0] == 200
 mn = broker.min_units("EURUSD")
 check("reports the broker's real minimum in units", mn == 1000.0, mn)
@@ -132,18 +133,14 @@ print("\n[7] get_quote returns (bid, ask, last_sync) — the moment the price "
       "actually arrived, not the moment this was called")
 before = time.time()
 bid, ask, received_at = broker.get_quote("EURUSD")
-check("bid/ask match the synced state", (bid, ask) == broker.get_bid_ask("EURUSD"))
+check("bid/ask match the synced state", (bid, ask) == (1.08, 1.09) == broker.get_bid_ask("EURUSD"))
 check("received_at is the sync time, not now", received_at <= before, (received_at, before))
 
 print("\n[8] BrokerCapability: MT5Broker reports exactly what it now implements")
 mt5_caps = capabilities_of(broker)
 for name in ("amend_sltp", "get_closed_deal_pnl", "min_units", "get_quote",
-             "get_positions_pnl"):
+             "get_positions_pnl", "close_position_by_id"):
     check(f"MT5Broker reports {name}", name in mt5_caps, mt5_caps)
-mt5_missing = missing_capabilities(broker)
-for name in ("close_position_by_id",):
-    check(f"MT5Broker still reports {name} as missing (not this round's work)",
-          name in mt5_missing, mt5_missing)
 
 from apex.brokers.ctrader import CtraderBroker
 
@@ -159,7 +156,7 @@ ea = (Path(__file__).resolve().parents[1] / "mt5" / "ApexBridge.mq5").read_text(
 print("\n[9] EA source carries the MODIFY command and the version bump "
       "(compiled .ex5 verification is NOT possible in this environment — "
       "no MetaEditor/MetaTrader available; flagged as a manual step)")
-check("version bumped to 2.19", '#property version   "2.19"' in ea)
+check("version bumped to 2.29", '#property version   "2.29"' in ea)
 check("HandleCommand recognizes MODIFY", 'action == "MODIFY"' in ea)
 check("MODIFY dispatches PositionModify", "trade.PositionModify(ticket, sl, tp)" in ea)
 check("a successful modify acks MODIFIED", '"MODIFIED"' in ea)

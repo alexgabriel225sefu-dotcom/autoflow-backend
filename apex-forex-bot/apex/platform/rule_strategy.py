@@ -196,6 +196,11 @@ def decide(market, now=None):
 
     closed = _closed_candles(market.candles, bar_seconds, now)
     if not closed:
+        newest = (market.candles or [{}])[-1]
+        if newest.get("time") is None and newest.get("brokerTime") is not None:
+            from apex.brokers import mt5_bridge as _mb
+            return None, (_mb.open_block_reason(getattr(market, "user_id", ""))
+                          or _mb._CLOCK_MESSAGES["confirming"])
         return None, ("no candle on this frame has closed yet, and a rule is "
                       "judged on closed candles — holding until one does")
 

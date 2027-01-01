@@ -1,7 +1,8 @@
 """Forex domain math — pips, position sizing, leverage, market hours.
 
 Instruments use underscore notation: EUR_USD, GBP_JPY, XAU_USD …
-Account currency is assumed to be USD.
+Account currency is assumed to be USD. MT5 accounts in any other currency, or
+one not reported yet, are refused before sizing (mt5_bridge._currency_issue).
 """
 from datetime import datetime, timezone
 
@@ -138,16 +139,29 @@ def lots_to_units(lots: float, instrument: str) -> float:
 
 
 def unit_label(instrument: str) -> str:
-    """Human label for a manual-trade size, matching what lots_to_units actually
-    does: 'lot' for FX (100,000 units each), 'oz' for metals, 'unit' for
-    anything else a client names — those pass straight through as raw
-    quantities, not classic 100-unit-style lots."""
+    """Human label for a size expressed in broker UNITS (the shape every
+    real caller actually pairs this with — see `units_to_lots` below for
+    the separate lot-equivalent figure): 'units' for FX (100,000 units make
+    one lot, but the number itself is units, never a lot count), 'oz' for
+    metals (one unit already is one ounce), 'unit' for anything else a
+    client names."""
     s = _norm(instrument)
     if _is_fx(s) or s.endswith("JPY"):
-        return "lot"
+        return "units"
     if s[:3] in _METALS:
         return "oz"
     return "unit"
+
+
+def units_to_lots(units: float, instrument: str):
+    """The lot-equivalent of a broker-units size, or None where "lot" is not
+    a meaningful second figure (metals/other, where the unit IS the lot-like
+    quantity already and showing both would just repeat the same number).
+    Inverse of `lots_to_units`."""
+    s = _norm(instrument)
+    if _is_fx(s) or s.endswith("JPY"):
+        return float(units) / 100_000
+    return None
 
 
 def to_pips(price_distance: float, instrument: str, price: float = None) -> float:
@@ -261,14 +275,14 @@ def floor_risk_ok(units: float, instrument: str, price: float,
 
     `tolerance` absorbs ordinary lot-step rounding.
     """
+    if hard_ceiling_usd is not None:
+        # Even a trade inside the sizing target must fit the remaining day.
+        return bool(stop_pips and hard_ceiling_usd > 0 and
+                    floor_risk_at(units, instrument, price, stop_pips) <= hard_ceiling_usd)
     if not risk_budget_usd or risk_budget_usd <= 0 or not stop_pips:
         return True
-    loss = floor_risk_at(units, instrument, price, stop_pips)
-    if loss <= risk_budget_usd * (1.0 + tolerance):
-        return True
-    if hard_ceiling_usd and hard_ceiling_usd > 0:
-        return loss <= hard_ceiling_usd
-    return False
+    return floor_risk_at(units, instrument, price, stop_pips) <= risk_budget_usd * (1 + tolerance)
+
 
 
 def daily_loss_headroom_usd(start_balance: float, limit_pct: float,

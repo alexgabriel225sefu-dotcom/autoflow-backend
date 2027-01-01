@@ -292,6 +292,52 @@ function WhyNotOpen() {
   );
 }
 
+/** A long line of text with one phrase picked out. */
+function PointedWords() {
+  return (
+    <g>
+      {[200, 315, 430].map((y, i) => (
+        <path key={y} d={`M190 ${y} H${1010 - i * 140}`} {...line(0.3, 3)} strokeLinecap="round" />
+      ))}
+      <rect x={480} y={282} width={270} height={66} rx={14} {...line(0.7, 2)} fill="#15151A" />
+      <path d="M515 315 H715" {...line(0.75, 3)} strokeLinecap="round" />
+      <path d="M615 348 V520" {...dashed(0.45)} />
+      <RedDot x={615} y={520} />
+    </g>
+  );
+}
+
+/** Two answers that are known, and one circle that stays open. */
+function UnknownAnswer() {
+  return (
+    <g>
+      <path d="M150 315 H1050" {...line(0.18)} />
+      <circle cx={300} cy={315} r={90} {...line(0.55, 2)} fill="#111115" />
+      <path d="M262 318 l28 28 l50 -58" {...line(0.7, 3)} strokeLinecap="round" strokeLinejoin="round" />
+      <circle cx={600} cy={315} r={90} {...line(0.55, 2)} fill="#111115" />
+      <path d="M568 283 l64 64 M632 283 l-64 64" {...line(0.7, 3)} strokeLinecap="round" />
+      <circle cx={900} cy={315} r={90} {...dashed(0.6, 2)} fill="#111115" />
+      <RedDot x={900} y={315} />
+    </g>
+  );
+}
+
+/** One command passes the gate; its copy stops in front of it. */
+function OneCommand() {
+  return (
+    <g>
+      <rect x={170} y={190} width={220} height={90} rx={16} {...line(0.55, 2)} fill={CREAM} fillOpacity={0.05} />
+      <rect x={170} y={350} width={220} height={90} rx={16} {...dashed(0.35)} />
+      <path d="M390 235 H860" {...line(0.5, 2)} />
+      <path d="M390 395 H610" {...dashed(0.3)} />
+      <Gate x={650} y={235} h={130} />
+      <Gate x={650} y={395} h={130} closed />
+      <rect x={860} y={190} width={170} height={90} rx={16} {...line(0.55, 2)} />
+      <path d="M915 236 l20 20 l38 -44" {...line(0.7, 3)} strokeLinecap="round" strokeLinejoin="round" />
+    </g>
+  );
+}
+
 function Fallback() {
   return (
     <g>
@@ -316,6 +362,9 @@ const SCENES: Readonly<Record<string, () => ReactElement>> = {
   "preview-vs-run-what-each-does": PreviewVsRun,
   "risk-guard-explained": RiskGuard,
   "why-did-my-rule-not-open-a-trade": WhyNotOpen,
+  "why-our-ai-does-not-write-your-rule": PointedWords,
+  "unknown-is-never-a-no": UnknownAnswer,
+  "one-command-one-time-inside-apexbridge": OneCommand,
 };
 
 export function ArticleCover({ slug, className }: { slug: string; className?: string }) {

@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { legalMetadata } from "@/lib/page-metadata";
 import { CompanyBlock, DraftShell } from "@/components/legal/draft-shell";
 import { Pending } from "@/components/legal/pending";
 import { LEGAL_FACTS, hasFact } from "@/lib/legal-facts";
@@ -12,7 +13,11 @@ import {
   WITHDRAWAL_CONSENT_LABEL,
 } from "@/content/refund-policy";
 
-export const metadata: Metadata = { title: "Refund policy — Apex4Traders" };
+export const generateMetadata = (): Metadata => legalMetadata({
+  path: "/refunds",
+  title: "Refund policy | Apex4Traders",
+  description: "How refunds and the right of withdrawal work for an Apex4Traders licence.",
+});
 
 export const dynamic = "force-dynamic";
 

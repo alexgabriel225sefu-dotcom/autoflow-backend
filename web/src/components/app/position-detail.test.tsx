@@ -44,7 +44,7 @@ describe("PositionDetail — nothing is sent without confirmation", () => {
     mount();
     click("Close position");
     expect(calls.length).toBe(0);
-    expect(screen.queryByText(/Close EURUSD position 7 at market now\? This cannot be undone\./)).not.toBeNull();
+    expect(screen.queryByText(/Close BUY 1,000 units of EURUSD \(position 7\) at market now\? This cannot be undone\./)).not.toBeNull();
   });
 
   it("Cancel returns to the start and sends nothing", () => {
@@ -108,6 +108,18 @@ describe("PositionDetail — the server's answer, exactly as returned", () => {
     expect(screen.queryByRole("button", { name: "Close position" })).not.toBeNull();
   });
 
+  it("QUEUED (MT5): shown as pending, not closed, and the close button is gone "
+     + "so a second click cannot enqueue a second close", async () => {
+    answer = closeOk("QUEUED", "Close sent — waiting for the EA to confirm it.", { orderId: "abc123" });
+    await run();
+    await waitFor(() => expect(document.querySelector('[data-close-status="QUEUED"]')).not.toBeNull());
+    const t = document.querySelector('[data-close-status="QUEUED"]')!.textContent ?? "";
+    expect(t).toContain("Pending");
+    expect(t).toContain("Close sent — waiting for the EA to confirm it.");
+    expect(t).toMatch(/confirms on its next sync/);
+    expect(screen.queryByRole("button", { name: "Close position" })).toBeNull();
+  });
+
   it("an error is its code and message, never a success", async () => {
     answer = { ok: false, status: 409, code: "NOT_OWNER", message: "another instance owns this account" } as ApiResult<unknown>;
     await run();
@@ -127,7 +139,7 @@ describe("PositionDetail — there is no live close path", () => {
   it.each(["live", "unknown", "", undefined])("mode %s: no close button, and the honest sentence", (mode) => {
     mount({ mode: mode as string | undefined });
     expect(screen.queryByRole("button", { name: /Close position/ })).toBeNull();
-    expect(screen.queryByText("Closing from here is not available yet. Close it in cTrader.")).not.toBeNull();
+    expect(screen.queryByText("Closing from here is only available for a demo account.")).not.toBeNull();
     expect(calls.length).toBe(0);
   });
 

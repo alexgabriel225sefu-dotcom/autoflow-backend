@@ -73,6 +73,14 @@ function baseRoutes() {
       connected: true, accounts: [{ ctid: 501, mode: "demo" }],
       selected: { ctid: 501, mode: "demo" }, liveAllowed: false,
     } },
+    // Not linked by default, so every existing test above (all written
+    // before MT5 preference existed) keeps reading the cTrader selection,
+    // exactly as before.
+    "mt5/status": { ok: true, data: {
+      status: "ok", provider: "mt5", linked: false, connected: false,
+      lastSyncAgoSec: null, mode: null, isCurrentBroker: false,
+      canActivate: false, eaTimeframeMinutes: null, login: null, server: null,
+    } },
     automation: { ok: true, data: { state: "stopped", ruleDocId: null, mode: null, startedAt: null } },
   } as Record<string, unknown>;
 }
@@ -200,6 +208,86 @@ describe("Rule Detail — preview coupling", () => {
     expect(verdictShown()).toBe(false);
     expect(calls.some((c) => c.path.includes("/preview"))).toBe(false);
   });
+});
+
+describe("Rule Detail — which account is selected (MT5 vs cTrader)", () => {
+  /**
+   * `ctrader/status`'s own `selected` keeps reporting whatever cTrader
+   * account was chosen before a client switched to MT5 — activate() never
+   * touched that record (see mt5_link.py / ctrader_link.clear_selected_
+   * account). A page that reads it without separately checking which
+   * broker is actually active would ask a stale, no-longer-current cTrader
+   * account for candles instead of MT5's own sentinel.
+   */
+  it("prefers MT5's sentinel account over a stale cTrader selection", async () => {
+    // A stale cTrader selection (ctid 501) left over from before the
+    // switch to MT5 — exactly what a client who never had this fixed sees.
+    routes["ctrader/status"] = { ok: true, data: {
+      connected: true, accounts: [{ ctid: 501, mode: "demo" }],
+      selected: { ctid: 501, mode: "demo" }, liveAllowed: false,
+    } };
+    routes["mt5/status"] = { ok: true, data: {
+      status: "ok", provider: "mt5", linked: true, connected: true,
+      lastSyncAgoSec: 1, mode: "demo", isCurrentBroker: true,
+      canActivate: false, eaTimeframeMinutes: 5, login: "42", server: "Demo-A",
+    } };
+    routes["accounts/mt5/candles"] = { ok: true, data: {
+      connected: true, status: "ok", accountId: "mt5", mode: "demo",
+      candles: BARS, symbol: "EUR_USD", timeframe: "1h", count: 2, requested: 300,
+    } };
+    await renderPage();
+    await screen.findByRole("button", { name: /Fetch market data/ });
+    fireEvent.click(screen.getByRole("button", { name: /Fetch market data/ }));
+
+    await waitFor(() => expect(
+      calls.some((c) => c.path.startsWith("accounts/"))).toBe(true));
+    const candleCall = calls.find((c) => c.path.startsWith("accounts/"))!;
+    expect(candleCall.path).toMatch(/^accounts\/mt5\/candles/);
+    expect(calls.some((c) => c.path.startsWith("accounts/501/"))).toBe(false);
+    // The account shown on screen is MT5's, not the stale cTrader one.
+    expect(screen.getAllByText("#mt5").length).toBeGreaterThan(0);
+    expect(screen.queryByText("#501")).toBeNull();
+  });
+
+  it("falls back to the cTrader selection when MT5 is not the active broker",
+    async () => {
+      // mt5/status is linked but NOT the current broker (e.g. the client
+      // connected MT5 once but never activated it, or switched back to
+      // cTrader) — the stale-looking MT5 data here must not be preferred.
+      routes["mt5/status"] = { ok: true, data: {
+        status: "ok", provider: "mt5", linked: true, connected: true,
+        lastSyncAgoSec: 1, mode: "demo", isCurrentBroker: false,
+        canActivate: true, eaTimeframeMinutes: 5, login: "42", server: "Demo-A",
+      } };
+      routes["accounts/501/candles"] = { ok: true, data: {
+        connected: true, status: "ok", accountId: 501, mode: "demo",
+        candles: BARS, symbol: "EUR_USD", timeframe: "1h", count: 2, requested: 300,
+      } };
+      await renderPage();
+      await screen.findByRole("button", { name: /Fetch market data/ });
+      fireEvent.click(screen.getByRole("button", { name: /Fetch market data/ }));
+
+      await waitFor(() => expect(
+        calls.some((c) => c.path.startsWith("accounts/"))).toBe(true));
+      const candleCall = calls.find((c) => c.path.startsWith("accounts/"))!;
+      expect(candleCall.path).toMatch(/^accounts\/501\/candles/);
+    });
+
+  it("shows no account when MT5 is current but has not reported demo/live yet",
+    async () => {
+      // isCurrentBroker is true but mode is still null (no EA sync yet) —
+      // there is no account to read candles for, on either broker, and
+      // this must read as "no account selected", not fall through to a
+      // stale cTrader selection.
+      routes["mt5/status"] = { ok: true, data: {
+        status: "ok", provider: "mt5", linked: true, connected: false,
+        lastSyncAgoSec: null, mode: null, isCurrentBroker: true,
+        canActivate: false, eaTimeframeMinutes: null, login: null, server: null,
+      } };
+      await renderPage();
+      await screen.findByText(/Select a cTrader account to fetch market data/);
+      expect(calls.some((c) => c.path.startsWith("accounts/"))).toBe(false);
+    });
 });
 
 /**

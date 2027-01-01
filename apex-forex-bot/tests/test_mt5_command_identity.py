@@ -11,6 +11,8 @@ os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="mt5-command-identity-")
 
 from apex import config, user_store
 from apex.brokers import mt5_bridge as bridge
+from mt5_clock import confirmed
+confirmed(bridge)
 
 config.PAPER_TRADING = False
 uid = "id-owner"

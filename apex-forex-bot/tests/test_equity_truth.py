@@ -205,7 +205,7 @@ check("...and so is the broker's position id",
 check("the balance recorded is the broker's own post-close figure",
       '_bal_after = (_deal or {}).get("balance")' in _MULTI)
 check("...and the running balance advances even without it",
-      "paper_balance += float(est_pnl)" in _MULTI,
+      "paper_balance += float(_uncounted)" in _MULTI,
       "every other close path advances it; this one never did")
 check("the journal falls back to the reconciled side",
       'src.get("entrySide") or src.get("side")' in LOOP,

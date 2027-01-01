@@ -8,11 +8,12 @@ import { PressGlowListener } from "@/components/ui/press-glow-listener";
 
 // One typeface for the whole product, the landing page and the platform:
 // Poppins (SIL Open Font License, so free to self-host and ship). Weights are
-// the four the interface uses. Numbers and code keep Geist Mono below.
+// the four the interface uses, plus the light cut the landing page sets large.
+// Numbers and code keep Geist Mono below.
 const poppins = Poppins({
   variable: "--font-poppins",
   subsets: ["latin"],
-  weight: ["400", "500", "600", "700"],
+  weight: ["300", "400", "500", "600", "700"],
   display: "swap",
 });
 
@@ -35,7 +36,8 @@ export const metadata: Metadata = {
   // One public origin for search engines. Without it the same page is
   // reachable at the onrender.com address too, and the two compete.
   metadataBase: new URL(SITE_URL),
-  alternates: { canonical: "/" },
+  // No canonical here: every page would inherit it and name the homepage as
+  // its original. Each public page sets its own, see lib/page-metadata.ts.
   applicationName: "Apex4Traders",
   // The preview image is what a phone shows in Instagram, WhatsApp and the
   // browser share sheet. Without it the platform crops the small site icon,

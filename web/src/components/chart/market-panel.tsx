@@ -29,6 +29,7 @@ import { TIMEFRAMES } from "@/components/app/rule-form";
 import { SegmentedControl } from "@/components/app/segmented";
 import { isStale, positionOverlays, sameInstrument, type ChartMarker, type PositionOverlay } from "./chart-data";
 import { PriceChart, type Overlay } from "./price-chart";
+import { InstrumentSelect } from "@/components/app/instrument-field";
 
 /**
  * How often the chart (and its position lines) are re-read.
@@ -68,7 +69,7 @@ function useNow(active: boolean) {
 export function MarketPanel({
   ctid, mode, symbols, timeframe: initialTf, markers = [], onLoaded, title = "Market",
 }: {
-  /** The selected cTrader account, or null when none is selected. */
+  /** The selected account ID (including the MT5 sentinel), or null when none is selected. */
   ctid: number | string | null;
   mode?: "demo" | "live" | null;
   /** Instruments offered in the selector. Usually the rule's own. */
@@ -179,11 +180,11 @@ export function MarketPanel({
           <div className="grid grid-3">
             <label className="field" style={{ marginBottom: 0 }}>
               <span>Instrument</span>
-              <select value={symbol} onChange={(e) => setSymbol(e.target.value)} disabled={!symbols.length}>
+              <InstrumentSelect symbol={symbol}><select value={symbol} onChange={(e) => setSymbol(e.target.value)} disabled={!symbols.length}>
                 {symbols.length
                   ? symbols.map((s) => <option key={s} value={s}>{s}</option>)
                   : <option value="">No instrument on this rule</option>}
-              </select>
+              </select></InstrumentSelect>
             </label>
             <div className="field" style={{ marginBottom: 0 }}>
               <span>Timeframe</span>
@@ -255,7 +256,9 @@ export function MarketPanel({
               <div className={plain.tone === "short" ? "notice notice-warn" : "notice"} role="status">
                 <p style={{ fontWeight: 600 }}>{plain.label}</p>
                 {plain.detail ? <p className="muted" style={{ fontSize: ".82rem" }}>{plain.detail}</p> : null}
-                {read?.status === "reauth_required" ? (
+                {ctid === "mt5" ? (
+                  <Link className="btn btn-ghost btn-sm" href="/connect/mt5">Check MT5 bridge</Link>
+                ) : read?.status === "reauth_required" ? (
                   <Link className="btn btn-ghost btn-sm" href="/connect">Reconnect cTrader</Link>
                 ) : read?.status === "not_connected" ? (
                   /* /accounts, not /connect: this status also covers an
@@ -295,7 +298,7 @@ export function MarketPanel({
                 {/* Source and as-of, on screen. Numbers without a time and a
                     source are a screenshot, not data. */}
                 <p className="dim" style={{ fontSize: ".72rem", marginTop: ".35rem" }}>
-                  Source: cTrader account <span className="mono">#{shown.accountId}</span> ·{" "}
+                  Source: {shown.accountId === "mt5" ? "MT5" : <>cTrader account <span className="mono">#{shown.accountId}</span></>} ·{" "}
                   {read && forThisChart ? (
                     <>
                       {read.count} bars of {read.symbol} {read.timeframe}

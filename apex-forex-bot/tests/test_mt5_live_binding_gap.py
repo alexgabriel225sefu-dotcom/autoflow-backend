@@ -55,7 +55,7 @@ class MemStore:
     def install(self):
         import apex.user_store as us
         self.saved = {n: getattr(us, n) for n in (
-            "load", "update", "get_blob_strict", "set_blob", "del_blob",
+            "load", "read_fields_strict", "update", "get_blob_strict", "set_blob", "del_blob",
             "_eval", "_USE_REDIS", "claim_value", "release_claim")}
         us._USE_REDIS = True
         def claim(key, owner, ttl_s):
@@ -74,6 +74,8 @@ class MemStore:
         us.claim_value = claim
         us.release_claim = release
         us.load = lambda uid: dict(self.users.get(str(uid), {}))
+        us.read_fields_strict = lambda uid, *names: {
+            n: self.users.get(str(uid), {}).get(n) for n in names}
         us.update = (lambda uid, patch, **k:
                     self.users.setdefault(str(uid), {}).update(patch) or True)
         us.get_blob_strict = lambda k: self.kv.get(k)
@@ -102,6 +104,7 @@ store = MemStore()
 store.install()
 
 from apex import gates                                  # noqa: E402
+from known_account import FLAT  # noqa: E402
 from apex import user_store as us                        # noqa: E402
 from apex import user_loop                                # noqa: E402
 from apex.platform import mt5_link as _mt5link            # noqa: E402
@@ -130,7 +133,7 @@ try:
     us.update(USER, {"license_key": "test-licence"})
     d, rid = gates.authorize_order(
         USER, symbol="EURUSD", side="BUY", units=1000, origin="signal",
-        bound_account=None, bound_env="demo", bound_paper=False)
+        dash=FLAT, bound_account=None, bound_env="demo", bound_paper=False)
     check("a verified-demo MT5 order is authorized", bool(d), d.as_dict())
 
     print("\n[3] THE P0 ITSELF: the EA now reports a LIVE account. Before this "

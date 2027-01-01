@@ -550,8 +550,11 @@ def analyze(candles, symbol=None):
     divergence = detect_divergence(closes, rsi_values)
     structure = market_structure(candles)
     bb_last = bb_data[last]
+    # A flat market has no band to be placed in: unknown, not a crash that would
+    # abandon the tick and its stop management.
     bb_position = (f"{(price - bb_last['lower']) / (bb_last['upper'] - bb_last['lower']) * 100:.0f}"
-                   if bb_last.get("upper") and bb_last.get("lower") else None)
+                   if bb_last.get("upper") and bb_last.get("lower")
+                   and bb_last["upper"] > bb_last["lower"] else None)
 
     adx_data = adx(candles)
     obv_data = obv(candles)

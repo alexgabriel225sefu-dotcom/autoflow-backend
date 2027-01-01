@@ -64,6 +64,8 @@ describe("not linked yet", () => {
     await mount();
     fireEvent.click(await screen.findByRole("button", { name: /generate bridge secret/i }));
     expect(await screen.findByText("s3cr3t-abc")).toBeTruthy();
+    expect(screen.getByText("ApexBridge 2.29")).toBeTruthy();
+    expect(screen.getByText(/open market watch/i).textContent).toContain("once to any chart");
     expect(screen.getByText(/shown only once/i)).toBeTruthy();
     expect(screen.getByRole("button", { name: /regenerate/i })).toBeTruthy();
   });
@@ -131,7 +133,66 @@ describe("already the active broker", () => {
     };
     await mount();
     fireEvent.click(await screen.findByRole("button", { name: /disconnect mt5/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /yes, disconnect/i }));
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("Stop automation before disconnecting MT5.");
   });
+
+  it("asks for confirmation before revoking the EA's link, and explains "
+     + "what that means, rather than disconnecting on the first click", async () => {
+    routes["mt5/status"] = ACTIVE_DEMO;
+    await mount();
+    fireEvent.click(await screen.findByRole("button", { name: /disconnect mt5/i }));
+    // No request fired yet — the first click only opens the confirmation.
+    expect(calls.some((c) => c.path === "mt5/disconnect")).toBe(false);
+    expect(await screen.findByText(
+      /revokes the ea's link[\s\S]*no longer be able to sync[\s\S]*stop tracking any open mt5 positions/i,
+    )).toBeTruthy();
+    expect(screen.getByRole("button", { name: /yes, disconnect/i })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /cancel/i })).toBeTruthy();
+  });
+
+  it("Cancel backs out of the confirmation without disconnecting", async () => {
+    routes["mt5/status"] = ACTIVE_DEMO;
+    await mount();
+    fireEvent.click(await screen.findByRole("button", { name: /disconnect mt5/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /cancel/i }));
+    expect(calls.some((c) => c.path === "mt5/disconnect")).toBe(false);
+    expect(await screen.findByRole("button", { name: /disconnect mt5/i })).toBeTruthy();
+  });
+
+  it("confirming calls mt5/disconnect", async () => {
+    routes["mt5/status"] = ACTIVE_DEMO;
+    routes["mt5/disconnect"] = { ok: true, data: { mt5: { disconnected: true } } };
+    await mount();
+    fireEvent.click(await screen.findByRole("button", { name: /disconnect mt5/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /yes, disconnect/i }));
+    await act(async () => { await Promise.resolve(); });
+    expect(calls.some((c) => c.path === "mt5/disconnect" && c.method === "POST")).toBe(true);
+  });
+});
+
+it("shows stale sync time, upgrade guidance and unconfirmed execution", async () => {
+  routes["mt5/status"] = { ok: true, data: { ...ACTIVE_DEMO.data, connected: false,
+    lastSyncAgoSec: 91, lastSyncAt: 1000, eaVersion: "2.20", expectedEaVersion: "2.21",
+    needsReconciliation: true, accountMismatch: true } };
+  await mount();
+  for (const label of [/^Stale$/, /00:16:40 GMT/, /reattach version 2.21/,
+    /check positions and deal history/, /activated demo login/, /Experts log/]) {
+    expect(screen.getByText(label)).toBeTruthy();
+  }
+});
+
+it("says why new trades are paused", async () => {
+  routes["mt5/status"] = { ok: true, data: { ...ACTIVE_DEMO.data,
+    openBlockReason: "Update ApexBridge to v2.29. New trades are paused." } };
+  await mount();
+  expect(screen.getByRole("alert").textContent).toMatch(/Update ApexBridge to v2\.29/);
+  expect(screen.getByRole("alert").textContent).toMatch(/still close positions/);
+});
+
+it("distinguishes a linked terminal with no heartbeat", async () => {
+  routes["mt5/status"] = { ok: true, data: { ...NOT_LINKED.data, linked: true } };
+  await mount();
+  expect(screen.getByText("Disconnected")).toBeTruthy();
 });

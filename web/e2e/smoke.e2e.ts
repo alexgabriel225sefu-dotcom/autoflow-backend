@@ -34,13 +34,38 @@ test.beforeEach(async ({ page }) => {
 });
 
 test.describe("public pages", () => {
-  test("landing shows the cTrader partner and two Coming soon cards", async ({ page }) => {
+  test("landing opens once, then shows both platforms", async ({ page }) => {
     await page.goto("/");
-    await expect(page.getByRole("heading", { level: 1 })).toContainText("Trade like you planned");
-    const partners = page.locator("#partners");
-    await expect(partners.getByAltText("cTrader")).toBeVisible();
-    await expect(partners.getByText("Available now")).toHaveCount(1);
-    await expect(partners.getByText("Coming soon")).toHaveCount(2);
+    const doors = page.locator(".ld-opening");
+    await expect(doors).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(doors).toBeHidden();
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Trade by rules you can read.");
+    const platforms = page.locator("#platforms");
+    await expect(platforms.getByAltText("cTrader", { exact: true })).toBeVisible();
+    await expect(platforms.getByAltText("MetaTrader 5", { exact: true })).toBeVisible();
+    await page.reload();
+    await expect(doors).toBeHidden();
+  });
+
+  test("blog filters by topic and opens an article", async ({ page }) => {
+    await page.goto("/guide");
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("How it works, in plain words.");
+    await page.getByRole("button", { name: "Risk", exact: true }).click();
+    await expect(page.getByRole("link", { name: /Risk guard explained/ })).toBeVisible();
+    await expect(page.getByRole("link", { name: /Unknown is never a no/ })).toBeHidden();
+    await page.getByRole("button", { name: "All", exact: true }).click();
+    await page.getByRole("link", { name: /Unknown is never a no/ }).click();
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Unknown is never a no");
+  });
+
+  test("landing with reduced motion has no opening and hides nothing", async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.goto("/");
+    await expect(page.locator(".ld-opening")).toBeHidden();
+    const faded = await page.locator("[data-reveal]").evaluateAll(
+      (els) => els.filter((e) => getComputedStyle(e).opacity !== "1").length);
+    expect(faded).toBe(0);
   });
 
   for (const [path, heading] of [

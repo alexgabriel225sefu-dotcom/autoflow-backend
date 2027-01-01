@@ -150,6 +150,8 @@ from apex import user_store as us                       # noqa: E402
 from apex import ledger                                  # noqa: E402
 from apex.platform import mt5_link as _mt5link           # noqa: E402
 from apex.brokers import mt5_bridge as mb                # noqa: E402
+from mt5_clock import confirmed
+confirmed(mb)
 
 EA_SRC = (Path(ROOT) / "mt5" / "ApexBridge.mq5").read_text()
 
@@ -245,8 +247,8 @@ try:
     print("\n[2b] the EA only sends that explicit NOT_SEEN when its own "
           "shared state proves it never received or started the command "
           "— never a guess, and never while truly in flight")
-    check("CHECK= handling answers DUPLICATE for a handled id (unchanged)",
-          'g_acks += "ACK=" + id + "|DUPLICATE|0\\n";' in EA_SRC)
+    check("CHECK= replays a saved receipt or falls back to DUPLICATE",
+          'g_acks += (saved != "" ? saved : "ACK=" + id + "|DUPLICATE|0\\n");' in EA_SRC)
     check("CHECK= handling answers NOT_SEEN only when NEITHER handled NOR "
           "in-flight — an authoritative terminal-wide answer, not a guess",
           'else if(!GlobalVariableCheck(GV_IN_FLIGHT + id))' in EA_SRC
@@ -268,7 +270,7 @@ try:
           'AckRedeliverable(id, "WRONG_POSITION")' in EA_SRC)
     check("the EA reports v2.16 — this round is logic-only, no new "
           "wire fields",
-          '#property version   "2.19"' in EA_SRC)
+          '#property version   "2.29"' in EA_SRC)
 
     print("\n[3b] the server only marks a command delivered=True when it "
           "actually passes the symbol filter that decides the CMD= "
