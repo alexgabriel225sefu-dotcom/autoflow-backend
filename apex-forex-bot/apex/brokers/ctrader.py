@@ -1657,6 +1657,7 @@ class CtraderBroker:
                                       "position is open with no stop"}
                 return {"orderId": str(getattr(res.order, "orderId", "")),
                         "status": "SAFETY_CLOSED", "fillPrice": fill,
+                        "positionId": pid,
                         "exitFillPrice": (close_res or {}).get("fillPrice"),
                         "commissionUsd": (close_res or {}).get("commissionUsd", 0.0),
                         "reason": "could not attach stop-loss at the broker — "

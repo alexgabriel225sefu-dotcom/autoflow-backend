@@ -9,6 +9,9 @@ what they do not explain is cash.
 What cannot be explained yet (history unreadable, or not caught up with the
 positions) is left open and asked again: until then it counts as a trading
 result, which can only make the loss limits stricter.
+
+Nothing is reported before it is stored. A result that was counted but not stored
+would be counted again after a restart, so `unsaved` stops new trades instead.
 """
 import time
 
@@ -20,6 +23,11 @@ _WINDOW_MAX_S = 6 * 86400   # the longest window worth asking a broker for
 _CATCH_UP_S = 15 * 60       # how long a closing deal may lag the position list
 _COST_SHARE = 0.01          # a smaller unexplained drop is a cost, not a withdrawal
 _MAX_BOOKED = 50
+_CLOSE_KEYS = ("symbol", "side", "entryPrice", "exitPrice", "grossPnl", "commissionUsd")
+
+
+class _NotStored(Exception):
+    """The store did not confirm the write."""
 
 
 class CashLedger:
@@ -28,6 +36,7 @@ class CashLedger:
     def __init__(self, user_id, account):
         self.user_id, self.account = user_id, account
         self._late_since = None
+        self.unsaved = False    # True: the store refused the last write
         raw = (user_store.load(user_id) or {}).get(FIELD) if account else None
         self._s = dict(raw) if _valid(raw) and raw["account"] == account else None
 
@@ -41,10 +50,11 @@ class CashLedger:
 
         Returns {"cash", "traded", "partial"}: money moved in or out, the closing
         deals' result, and [(positionId, result)] for positions still open. None
-        when it cannot be explained yet.
+        when it cannot be explained, or stored, yet. Results of positions that are
+        gone wait in `closed` until the loop has counted them.
         """
         now = time.time()
-        if self.known and abs(balance - self._s["balance"]) < 0.01 \
+        if self.known and not self.unsaved and abs(balance - self._s["balance"]) < 0.01 \
                 and now - self._s["since"] < _REBASE_S:
             return {"cash": 0.0, "traded": 0.0, "partial": []}
         try:
@@ -53,16 +63,19 @@ class CashLedger:
             print(f"[Ledger:{self.user_id}] balance change not explained yet: "
                   f"{type(exc).__name__}: {exc}")
             return None
-        if not self.known:
-            self._save(fresh["base"], balance, now - 3600, fresh["open"],
-                       (self._s or {}).get("booked") or {})
+        try:
+            if self.known:
+                return self._explain(fresh, balance, now)
+            self._save(_totals(fresh["base"]), balance, now - 3600, fresh["open"],
+                       (self._s or {}).get("booked") or {}, self.closed)
             return {"cash": 0.0, "traded": 0.0, "partial": []}
-        return self._explain(fresh, balance, now)
+        except _NotStored:
+            return None
 
     def _read(self, broker, balance, now):
         """Positions and closing deals that belong to exactly this balance."""
-        deals = _deals(broker, self._s["since"], now) if self.known else None
-        base = (_deals(broker, now - 3600, now)
+        deals = _history(broker, self._s["since"], now) if self.known else None
+        base = (_history(broker, now - 3600, now)
                 if deals is None or now - self._s["since"] >= _REBASE_S else None)
         held = {str(p["positionId"]): float(p.get("units") or 0)
                 for p in broker.get_all_positions() or []}
@@ -71,7 +84,7 @@ class CashLedger:
         return {"base": base, "deals": deals, "open": held}
 
     def _explain(self, fresh, balance, now):
-        seen, held, deals = self._s["seen"], fresh["open"], fresh["deals"]
+        seen, held, deals = self._s["seen"], fresh["open"], _totals(fresh["deals"])
         moved = {}
         for pid, (net, units, cost) in deals.items():
             before = seen.get(pid) or (0.0, 0.0, 0.0)
@@ -98,23 +111,49 @@ class CashLedger:
         for pid, net in partial:
             row = booked.pop(pid, None) or {"net": 0.0, "since": self._s["since"]}
             booked[pid] = {"net": round(row["net"] + net, 2), "since": row["since"]}
-        self._late_since = None
+        closed = self.closed
+        for pid, (net, _) in moved.items():
+            if pid not in held:
+                earlier = (closed.get(pid) or {}).get("net", 0.0)
+                closed[pid] = {**{k: fresh["deals"][pid].get(k) for k in _CLOSE_KEYS},
+                               "net": round(earlier + net, 2)}
         if fresh["base"] is not None:
-            self._save(fresh["base"], balance, now - 3600, held, booked)
+            self._save(_totals(fresh["base"]), balance, now - 3600, held, booked, closed)
         else:
-            self._save(deals, balance, self._s["since"], held, booked)
+            self._save(deals, balance, self._s["since"], held, booked, closed)
+        self._late_since = None
         return {"cash": cash, "traded": traded, "partial": partial}
 
-    def _save(self, seen, balance, since, held, booked):
-        self._s = {"account": self.account, "balance": float(balance), "since": since,
-                   "seen": {pid: list(row) for pid, row in seen.items()}, "open": held,
-                   "booked": dict(list(booked.items())[-_MAX_BOOKED:])}
-        if not self.account:
-            return
+    def _save(self, seen, balance, since, held, booked, closed):
+        self._store({"account": self.account, "balance": float(balance), "since": since,
+                     "seen": {pid: list(row) for pid, row in seen.items()}, "open": held,
+                     "booked": dict(list(booked.items())[-_MAX_BOOKED:]), "closed": closed})
+
+    def _store(self, state):
+        """Make `state` current once it is stored, or raise and keep the old one."""
+        if self.account:
+            try:
+                user_store.update(self.user_id, {FIELD: state}, strict=True)
+            except Exception as exc:                              # noqa: BLE001
+                self.unsaved = True
+                print(f"[Ledger:{self.user_id}] not stored, no new trades until it is: "
+                      f"{type(exc).__name__}")
+                raise _NotStored from exc
+        self._s, self.unsaved = state, False
+
+    @property
+    def closed(self):
+        """{positionId: broker row + "net"} the loop has not counted yet."""
+        return dict((self._s or {}).get("closed") or {})
+
+    def counted(self, position_id):
+        """The loop has dealt with this closed position."""
+        state = {**self._s, "closed": {pid: row for pid, row in self.closed.items()
+                                       if pid != position_id}}
         try:
-            user_store.update(self.user_id, {FIELD: self._s})
-        except Exception as exc:                                  # noqa: BLE001
-            print(f"[Ledger:{self.user_id}] persist failed: {type(exc).__name__}")
+            self._store(state)
+        except _NotStored:
+            self._s = state     # counted in this process; reconcile stores it again
 
     def booked(self, position_id):
         """The part of this position's result the day already counts."""
@@ -150,10 +189,10 @@ def _history(broker, since, now):
     return reply["deals"]
 
 
-def _deals(broker, since, now):
+def _totals(rows):
     return {str(pid): (float(row["netPnl"]), float(row.get("units") or 0),
                        abs(float(row.get("commissionUsd") or 0)))
-            for pid, row in _history(broker, since, now).items()}
+            for pid, row in rows.items()}
 
 
 def _valid(raw):
