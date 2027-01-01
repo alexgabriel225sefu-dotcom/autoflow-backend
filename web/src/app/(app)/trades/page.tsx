@@ -5,6 +5,7 @@ import { useRead, whenSynced } from "@/lib/use-api";
 import { ErrorNotice, Spinner } from "@/components/app/state";
 import type { TradeRow, TradesRead } from "@/lib/api";
 import { formatMoney } from "@/components/app/currency-ticker";
+import { InstrumentSelect } from "@/components/app/instrument-field";
 
 /**
  * Closed trades, one row each, with the curve they make.
@@ -171,10 +172,10 @@ export default function TradesPage() {
             {symbols.length > 1 ? (
               <label className="muted" style={{ display: "block", marginBottom: "var(--sp-2)" }}>
                 Instrument{" "}
-                <select value={symbol} onChange={(e) => setSymbol(e.target.value)} aria-label="Instrument">
+                <InstrumentSelect symbol={symbol}><select value={symbol} onChange={(e) => setSymbol(e.target.value)} aria-label="Instrument">
                   <option value="all">All</option>
                   {symbols.map((s) => <option key={s} value={s}>{s}</option>)}
-                </select>
+                </select></InstrumentSelect>
               </label>
             ) : null}
             {ok.trades.length === 0 ? (

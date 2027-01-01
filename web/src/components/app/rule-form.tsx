@@ -15,6 +15,7 @@
 import type { ConditionSpec, RuleDoc } from "@/lib/api";
 import { ConditionEditor, defaultsFor, type ConditionValue } from "./condition-editor";
 import { AUTOMATION_LEVELS } from "./plain";
+import { InstrumentField } from "./instrument-field";
 
 export const TIMEFRAMES = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"];
 const DAY_LABELS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -348,15 +349,12 @@ export function RuleForm({
   basics: (
     <>
       <Section title="Basics">
-        <div className="grid grid-2">
           <label className="field"><span>Name</span>
             <input value={d.name} placeholder="EURUSD trend continuation"
                    onChange={(e) => set("name", e.target.value)} /></label>
-          <label className="field">
-            <span>Instruments <span className="hint">comma separated</span></span>
-            <input value={d.symbols} placeholder="EURUSD, XAUUSD"
-                   onChange={(e) => set("symbols", e.target.value)} /></label>
-        </div>
+          <InstrumentField label="Instruments" hint="choose below, or type them separated by commas"
+                           value={d.symbols} placeholder="EURUSD, XAUUSD" multiple
+                           onChange={(v) => set("symbols", v)} />
         <div className="grid grid-2">
           <label className="field"><span>Timeframe</span>
             <select value={d.timeframe} onChange={(e) => set("timeframe", e.target.value)}>

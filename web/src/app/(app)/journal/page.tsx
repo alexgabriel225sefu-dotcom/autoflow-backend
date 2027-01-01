@@ -8,6 +8,7 @@ import { collapseRepeated, plainDecision } from "@/components/app/plain";
 import type { CtraderStatus, JournalEntry, JournalPage } from "@/lib/api";
 import { downloadText, journalToCsv } from "./csv";
 import { JournalNote } from "@/components/app/journal-note";
+import { InstrumentField } from "@/components/app/instrument-field";
 
 const STATUSES = [
   "", "evaluated", "hold", "reject", "execution_requested", "order_sent",
@@ -95,11 +96,8 @@ function JournalScope({ account }: {
               ))}
             </select>
           </label>
-          <label className="field" style={{ marginBottom: 0 }}>
-            <span>Symbol</span>
-            <input value={symbol} placeholder="EURUSD"
-                   onChange={(e) => { setSymbol(e.target.value); setOffset(0); }} />
-          </label>
+          <InstrumentField label="Symbol" value={symbol} placeholder="EURUSD" clearable
+                           onChange={(v) => { setSymbol(v); setOffset(0); }} />
         </div>
       </section>
 
