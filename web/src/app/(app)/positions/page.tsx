@@ -27,7 +27,8 @@ function currentCell(p: Position) {
 }
 
 function distanceCell(value: number | null | undefined) {
-  return value === null || value === undefined ? null : <span className="sub">{value.toFixed(1)} pips</span>;
+  return value === null || value === undefined ? null
+    : <>{" "}<span className="cell-sub">{value.toFixed(1)} pips</span></>;
 }
 
 function stopCell(p: Position) {

@@ -1117,6 +1117,8 @@ body {
 .tbl tbody tr:last-child td { border-bottom: 0; }
 .tbl tbody tr:hover td { background: var(--a4t-surface-2); }
 .tbl .num { text-align: right; font-variant-numeric: tabular-nums; }
+/* A second figure under the main one in a cell: on its own line, so two numbers never read as one. */
+.cell-sub { display: block; font-size: .72rem; color: var(--a4t-muted); white-space: nowrap; }
 .tbl-kv th { width: 30%; text-transform: none; letter-spacing: .02em; font-size: .72rem; background: none; position: static; font-weight: 500; }
 .tbl-kv td { color: var(--a4t-text); }
 .tbl-kv td, .tbl-kv th { white-space: normal; }
