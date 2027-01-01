@@ -29,6 +29,7 @@ import { TIMEFRAMES } from "@/components/app/rule-form";
 import { SegmentedControl } from "@/components/app/segmented";
 import { isStale, positionOverlays, sameInstrument, type ChartMarker, type PositionOverlay } from "./chart-data";
 import { PriceChart, type Overlay } from "./price-chart";
+import { InstrumentSelect } from "@/components/app/instrument-field";
 
 /**
  * How often the chart (and its position lines) are re-read.
@@ -179,11 +180,11 @@ export function MarketPanel({
           <div className="grid grid-3">
             <label className="field" style={{ marginBottom: 0 }}>
               <span>Instrument</span>
-              <select value={symbol} onChange={(e) => setSymbol(e.target.value)} disabled={!symbols.length}>
+              <InstrumentSelect symbol={symbol}><select value={symbol} onChange={(e) => setSymbol(e.target.value)} disabled={!symbols.length}>
                 {symbols.length
                   ? symbols.map((s) => <option key={s} value={s}>{s}</option>)
                   : <option value="">No instrument on this rule</option>}
-              </select>
+              </select></InstrumentSelect>
             </label>
             <div className="field" style={{ marginBottom: 0 }}>
               <span>Timeframe</span>

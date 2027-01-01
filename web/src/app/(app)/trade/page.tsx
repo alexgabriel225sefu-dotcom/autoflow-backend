@@ -324,11 +324,11 @@ export default function TradePage() {
           {c.symbol ? (
             <div className="field">
               <span>Also record <span className="hint">not traded in this release</span></span>
-              <div className="chips" role="group" aria-label="Additional symbols">
+              <div className="chips chips-symbols" role="group" aria-label="Additional symbols">
                 {view.rows.filter((r) => r.tradeable && r.id !== c.symbol).map((r) => (
                   <button key={r.id} type="button" className="chip"
                           aria-pressed={c.also.includes(r.id)}
-                          onClick={() => toggleAlso(r.id)}>{r.id}</button>
+                          onClick={() => toggleAlso(r.id)}><InstrumentArt symbol={r.id} cls={r.class} />{r.id}</button>
                 ))}
               </div>
               <span className="field-note">

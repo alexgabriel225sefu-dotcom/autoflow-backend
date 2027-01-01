@@ -15,6 +15,7 @@ import {
   type ForwardEvent, type OverfitResult, type RiskGuardResult, type RuleLayerResult,
 } from "@/components/app/simulation-result-cards";
 import { BacktestResultCard, type BacktestResult } from "@/components/app/backtest-result";
+import { InstrumentField } from "./instrument-field";
 
 const DISCLAIMER = "Backtest results are hypothetical and do not predict future performance.";
 const Head = SimulationHead;
@@ -62,12 +63,12 @@ export function BacktestView() {
     <Failure result={rules.result} retry={rules.reload} />
     {rules.result?.ok && !list.length ? <p className="empty">No rule is available to backtest.</p> : null}
     {list.length ? <section className="card">
+      <InstrumentField label="Symbol" value={symbol} extra={selected?.symbols ?? []} onChange={(v) => setSymbol(v.toUpperCase())} />
       <div className="grid grid-3">
-        <label>Rule<select className="input" value={ruleId} onChange={(e) => { setRuleId(e.target.value); setSymbol(null); setTimeframe(null); }}>{list.map((r) => <option key={r.ruleDocId} value={r.ruleDocId}>{r.name}</option>)}</select></label>
-        <label>Symbol<input className="input" value={symbol} onChange={(e) => setSymbol(e.target.value.toUpperCase())} /></label>
-        <label>Timeframe<select className="input" value={timeframe} onChange={(e) => setTimeframe(e.target.value)}>{TIMEFRAMES.map((t) => <option key={t}>{t}</option>)}</select></label>
-        <label>History<select className="input" value={bars} onChange={(e) => setBars(e.target.value)}>{["250", "500", "1000"].map((n) => <option key={n} value={n}>{n} bars</option>)}</select></label>
-        {COST_FIELDS.map(([key, label]) => <label key={key}>{label} (pips)<input className="input" inputMode="decimal" value={costs[key]}
+        <label className="field"><span>Rule</span><select value={ruleId} onChange={(e) => { setRuleId(e.target.value); setSymbol(null); setTimeframe(null); }}>{list.map((r) => <option key={r.ruleDocId} value={r.ruleDocId}>{r.name}</option>)}</select></label>
+        <label className="field"><span>Timeframe</span><select value={timeframe} onChange={(e) => setTimeframe(e.target.value)}>{TIMEFRAMES.map((t) => <option key={t}>{t}</option>)}</select></label>
+        <label className="field"><span>History</span><select value={bars} onChange={(e) => setBars(e.target.value)}>{["250", "500", "1000"].map((n) => <option key={n} value={n}>{n} bars</option>)}</select></label>
+        {COST_FIELDS.map(([key, label]) => <label className="field" key={key}><span>{label} (pips)</span><input inputMode="decimal" value={costs[key]}
           placeholder={key.startsWith("swap") ? "not included" : undefined}
           onChange={(e) => setCosts((c) => ({ ...c, [key]: e.target.value }))} /></label>)}
       </div>

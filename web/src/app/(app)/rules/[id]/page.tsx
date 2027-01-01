@@ -19,6 +19,7 @@ import { TIMEFRAMES } from "@/components/app/rule-form";
 import { RuleHistory } from "@/components/app/rule-history";
 import { PriceChart } from "@/components/chart/price-chart";
 import type { ChartMarker } from "@/components/chart/chart-data";
+import { InstrumentSelect } from "@/components/app/instrument-field";
 
 /**
  * What a preview decided, as a first-class outcome.
@@ -368,9 +369,9 @@ export default function RuleDetail({ params }: { params: Promise<{ id: string }>
             <>
               <div className="grid grid-2">
                 <label className="field"><span>Instrument</span>
-                  <select value={sym} onChange={(e) => { setSymbol(e.target.value); setBars(null); setPreview(null); }}>
+                  <InstrumentSelect symbol={sym}><select value={sym} onChange={(e) => { setSymbol(e.target.value); setBars(null); setPreview(null); }}>
                     {ruleSymbols.map((s) => <option key={s} value={s}>{s}</option>)}
-                  </select></label>
+                  </select></InstrumentSelect></label>
                 <label className="field"><span>Timeframe</span>
                   <select value={tf} onChange={(e) => { setTimeframe(e.target.value); setBars(null); setPreview(null); }}>
                     {TIMEFRAMES.map((t) => <option key={t} value={t}>{t}</option>)}
