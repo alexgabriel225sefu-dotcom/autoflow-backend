@@ -83,7 +83,7 @@ export default function SignUpPage() {
             the backend refuses to connect an account or activate a rule
             until the address is confirmed. */}
         <p className="auth-lead" style={{ marginTop: "1.2rem" }}>
-          You will need to confirm it before connecting a cTrader account
+          You will need to confirm it before connecting an account
           or activating a rule.
         </p>
         <p className="auth-lead">
@@ -109,7 +109,7 @@ export default function SignUpPage() {
   return (
     <AuthShell
       title="Create your account."
-      lead="Rule-based automation on your own cTrader account."
+      lead="Rule-based automation on your own cTrader or MetaTrader 5 demo account."
       footer={<a href="/login">Already have an account?</a>}
     >
       {/* Before the form, not after it. Somebody entering an email address
@@ -129,8 +129,8 @@ export default function SignUpPage() {
         <AuthSubmit busy={busy} idle="Create account" busyLabel="Creating…" />
       </form>
       <p className="muted" style={{ fontSize: ".8rem", marginTop: "1.2rem" }}>
-        Apex4Traders executes rules you configure on a cTrader account you
-        connect yourself.
+        Apex4Traders executes rules you configure on an account you connect
+        yourself. Automation runs on demo accounts only.
       </p>
     </AuthShell>
   );

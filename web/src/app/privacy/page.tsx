@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { legalMetadata } from "@/lib/page-metadata";
 import { trustpilotConfig } from "@/lib/trustpilot";
 import Link from "next/link";
 import { BrandLockup } from "@/components/brand/logo";
@@ -8,7 +9,11 @@ import { ApprovedDate } from "@/components/legal/draft-shell";
 import { Pending } from "@/components/legal/pending";
 import { LEGAL_FACTS, hasFact } from "@/lib/legal-facts";
 
-export const metadata: Metadata = { title: "Privacy Policy — Apex4Traders" };
+export const generateMetadata = (): Metadata => legalMetadata({
+  path: "/privacy",
+  title: "Privacy Policy | Apex4Traders",
+  description: "What data Apex4Traders keeps about you, why it keeps it and how you can ask for it to be removed.",
+});
 
 /**
  * Privacy Policy.

@@ -38,7 +38,7 @@ const FOUNDER_FEATURES = [
 ];
 
 const DEMO_FEATURES = [
-  "Connect a cTrader demo account",
+  "Connect a cTrader or MetaTrader 5 demo account",
   "Build and preview rules",
   "Run automation on the demo account",
   "Full journal",

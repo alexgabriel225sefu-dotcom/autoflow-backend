@@ -4,7 +4,7 @@ export const NO_TRADE: Article = {
   slug: "why-did-my-rule-not-open-a-trade",
   title: "Why did my rule not open a trade? The reasons, in plain words",
   description:
-    "When a rule opens nothing, the journal gives a reason. The difference between a hold, a limit, a data gap and a configuration problem, and what to do about each.",
+    "When a rule opens nothing, the journal gives a reason. The difference between a hold, a limit, a data gap and a setup problem, and what to do about each.",
   summary:
     "A rule that opens nothing is usually working as written. A hold means the conditions were not met. A limit means something you set, such as a spread ceiling, the session or the open-position cap, stopped it. A data gap means there were not enough bars. A configuration error means the rule cannot run until you fix it. The journal names which one it was.",
   published: "2026-11-28",

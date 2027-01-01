@@ -15,13 +15,29 @@ export const ORGANIZATION_LD = {
   "@type": "Organization",
   name: "Apex4Traders",
   url: SITE_URL,
+  logo: `${SITE_URL}/apex4traders-logo.png`,
 } as const;
 
 export const WEBSITE_LD = {
   "@context": "https://schema.org",
   "@type": "WebSite",
   name: "Apex4Traders",
+  // How people type the name when they search for it.
+  alternateName: ["Apex 4 Traders", "Apex4 Traders", "apex4traders.com"],
   url: SITE_URL,
+} as const;
+
+/** The product. It states no price and no rating: neither is confirmed here. */
+export const SOFTWARE_LD = {
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  name: "Apex4Traders",
+  url: SITE_URL,
+  applicationCategory: "FinanceApplication",
+  operatingSystem: "Web",
+  description:
+    "Software that runs trading rules you configure, on a cTrader or MetaTrader 5 demo account. " +
+    "It is not financial advice and does not supply signals.",
 } as const;
 
 /** Built from the same array that renders /faq, so the two cannot drift. */

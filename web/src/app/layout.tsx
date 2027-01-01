@@ -36,7 +36,8 @@ export const metadata: Metadata = {
   // One public origin for search engines. Without it the same page is
   // reachable at the onrender.com address too, and the two compete.
   metadataBase: new URL(SITE_URL),
-  alternates: { canonical: "/" },
+  // No canonical here: every page would inherit it and name the homepage as
+  // its original. Each public page sets its own, see lib/page-metadata.ts.
   applicationName: "Apex4Traders",
   // The preview image is what a phone shows in Instagram, WhatsApp and the
   // browser share sheet. Without it the platform crops the small site icon,
