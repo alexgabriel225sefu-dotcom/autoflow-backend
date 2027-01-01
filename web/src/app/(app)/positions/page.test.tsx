@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 const reads: { path: string | null; interval: number }[] = [];
 let dealsFailure = false;
 let mt5Active = false;
+let protectedPosition = false;
 
 vi.mock("@/lib/api", () => ({
   api: vi.fn(async () => ({ ok: true, data: { status: "FILLED", sentence: "Position closed." } })),
@@ -34,6 +35,10 @@ vi.mock("@/lib/use-api", () => ({
           stopDistancePips: null, targetDistancePips: null,
           openTime: null, positionId: 7,
           warning: "UNPROTECTED: no stop-loss is attached",
+          ...(protectedPosition ? {
+            stopLoss: 1.05155, takeProfit: 1.05905, hasStop: true, warning: null,
+            stopDistancePips: 25.6, targetDistancePips: 49.4,
+          } : {}),
         }],
       } }, loading: false, lastSync: Date.now(), reload: vi.fn(),
     };
@@ -54,6 +59,17 @@ describe("positions read", () => {
   it("normalises cTrader milliseconds and refuses an impossible old timestamp", () => {
     expect(positionOpenTimeSeconds(1_761_600_000_000)).toBe(1_761_600_000);
     expect(positionOpenTimeSeconds(760_000_000)).toBeNull();
+  });
+
+  it("keeps the stop and target price apart from the distance in pips", () => {
+    protectedPosition = true;
+    const { container } = render(<PositionsPage />);
+    protectedPosition = false;
+    const row = container.querySelector(".tbl tbody tr")!;
+    const cells = [...row.querySelectorAll("td")].map((td) => td.textContent);
+    expect(cells).toContain("1.05155 25.6 pips");
+    expect(cells).toContain("1.05905 49.4 pips");
+    expect([...row.querySelectorAll(".cell-sub")].map((e) => e.textContent)).toEqual(["25.6 pips", "49.4 pips"]);
   });
 
   it("shows stale and unprotected values without offering a close action", () => {
