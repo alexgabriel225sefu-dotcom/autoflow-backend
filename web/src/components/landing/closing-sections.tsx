@@ -1,8 +1,8 @@
 import Link from "next/link";
 import type { ReactNode } from "react";
-import { articlePath } from "@/content/articles";
 import { supportMailto } from "@/lib/support";
-import { CTA } from "./hero";
+import { CTA } from "./site-header";
+import { TechnologyPosts } from "./technology-posts";
 
 export function ForBrokers() {
   return (
@@ -29,40 +29,7 @@ export function BlogTeaser() {
   return (
     <section className="ld-wrap" id="resources" aria-labelledby="blog-title">
       <h2 id="blog-title" data-reveal>We explain how it is built.</h2>
-      <div className="ld-posts">
-        <Link className="ld-post ld-post-big" data-reveal prefetch={false} href={articlePath("why-our-ai-does-not-write-your-rule")}>
-          <span className="ld-cover ld-cover-quote" aria-hidden="true">
-            <span>Buy EURUSD on the 1h chart when <b>RSI is below 30</b> and price is above the 200 EMA.</span>
-          </span>
-          <span className="ld-post-text">
-            <small>Technology, 5 min read</small>
-            <strong>Why our AI is not allowed to write your rule</strong>
-            <span>It can only point at words you typed. Here is how that works, and what happens when it gets it wrong.</span>
-          </span>
-        </Link>
-        <div className="ld-post-column">
-          <Link className="ld-post" data-reveal prefetch={false} href={articlePath("unknown-is-never-a-no")}>
-            <span className="ld-cover ld-cover-checks" aria-hidden="true">
-              <span>RSI below 30<i>Passed</i></span>
-              <span>Above 200 EMA<i>Not enough data</i></span>
-            </span>
-            <span className="ld-post-text">
-              <small>Technology, 4 min read</small>
-              <strong>Unknown is never a no</strong>
-            </span>
-          </Link>
-          <Link className="ld-post" data-reveal prefetch={false} href={articlePath("one-command-one-time-inside-apexbridge")}>
-            <span className="ld-cover ld-cover-commands" aria-hidden="true">
-              <span>BUY EURUSD, account 5012, expires in 90 s</span>
-              <span>BUY EURUSD, same command again</span>
-            </span>
-            <span className="ld-post-text">
-              <small>Technology, 6 min read</small>
-              <strong>One command, one time: inside ApexBridge</strong>
-            </span>
-          </Link>
-        </div>
-      </div>
+      <TechnologyPosts />
       <Link className="ld-btn ld-btn-ghost ld-more" href="/guide">Read the blog</Link>
     </section>
   );
@@ -127,14 +94,14 @@ export function LastCall() {
   );
 }
 
-export function LandingFooter() {
+export function LandingFooter({ onLanding = false }: { onLanding?: boolean }) {
   return (
     <footer className="ld-wrap ld-foot">
       {/* eslint-disable-next-line @next/next/no-img-element */}
       <img src="/apex4traders-logo-light.png" alt="Apex4Traders" width={1116} height={152} />
       <div>
         <nav aria-label="Footer">
-          <a href="#product">Platform</a>
+          {onLanding ? <a href="#product">Platform</a> : <Link href="/#product" prefetch={false}>Platform</Link>}
           <Link href="/guide">Blog</Link>
           <a href="/pricing">Pricing</a>
           <a href="/faq">FAQ</a>

@@ -37,7 +37,7 @@ export default function Landing() {
       <Plans waitlist={<WaitlistForm source="landing" />} />
       <Questions realOrders="Only on demo accounts in this release. Live trading is not available yet." />
       <LastCall />
-      <LandingFooter />
+      <LandingFooter onLanding />
       <ScrollMotion />
     </main>
   );
